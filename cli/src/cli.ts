@@ -14,7 +14,7 @@ import {
   getProjectsDir,
 } from './config.js'
 import { getCurrentVersion } from './upgrade.js'
-import { store } from './store.js'
+import { DEFAULT_ACCESS_ROLE, store } from './store.js'
 import botCommands from './cli-commands/bot.js'
 import credentialsCommands from './cli-commands/credentials.js'
 import maintenanceCommands from './cli-commands/maintenance.js'
@@ -99,8 +99,12 @@ cli
     'Automatically restart the bot on crash or OOM kill',
   )
   .option(
+    '--access-role <name>',
+    `Discord role granting access to this bot (case-insensitive, default: ${DEFAULT_ACCESS_ROLE}). Also ROADIE_ACCESS_ROLE. no-<name> blocks this bot; no-roadie blocks all bots`,
+  )
+  .option(
     '--allow-all-users',
-    'Allow all Discord users to start sessions without needing Roadie role or admin permissions (no-roadie role still blocks)',
+    'Allow all Discord users to start sessions without the access role or admin permissions (no-<access-role> and no-roadie still block)',
   )
   .option(
     '--context-provider <command>',
@@ -179,6 +183,7 @@ cli
       verbosity?: string
       mentionMode?: boolean
       enableFooterMentions?: boolean
+      accessRole?: string
       allowAllUsers?: boolean
       channelsConfig?: string
       promptConfig?: string
@@ -328,12 +333,19 @@ cli
           return parsed
         })()
 
+        if (options.accessRole !== undefined && (typeof options.accessRole !== 'string' || !options.accessRole.trim())) {
+          cliLogger.error('--access-role requires a non-empty Discord role name')
+          process.exit(EXIT_NO_RESTART)
+        }
+        const accessRole = options.accessRole ?? (process.env.ROADIE_ACCESS_ROLE || DEFAULT_ACCESS_ROLE)
+
         store.setState({
           ...(defaultVerbosity && {
             defaultVerbosity,
           }),
           ...(options.mentionMode && { defaultMentionMode: true }),
           ...(options.enableFooterMentions && { footerMentionsEnabled: true }),
+          accessRole,
           ...(options.allowAllUsers && { allowAllUsers: true }),
           ...(options.restrictDirectories && { restrictExternalDirectories: true }),
           ...(isolateShellsUser && { isolateShellsUser }),
@@ -400,7 +412,7 @@ cli
         }
         if (options.allowAllUsers) {
           cliLogger.log(
-            'Allow all users: any Discord member can start sessions (no-roadie role still blocks)',
+            'Allow all users: any Discord member can start sessions (per-bot deny role and no-roadie still block)',
           )
         }
         if (options.restrictDirectories) {

@@ -79,9 +79,9 @@ Roadie registers its slash commands in each server it is invited to. Channels ar
 Without a channel configuration file, Discord access works like this. A user needs **one** of:
 
 - **Server Owner**, **Manage Server** or **Administrator**
-- **A role named "Roadie"** (case-insensitive), the recommended way to grant team access
+- **The bot's access role** (case-insensitive, defaults to `roadie`), the recommended way to grant team access
 
-A role named **"no-roadie"** blocks a user, even a server owner. Other bots are ignored unless they have the "Roadie" role. A dedicated Discord server for your agents keeps sessions and permissions separate from everything else.
+To give bots in the same server different access roles, start each with `--access-role <name>` or `ROADIE_ACCESS_ROLE`. For example, `roadie --access-role builders` uses `builders` instead of `roadie`. The `no-builders` role blocks access to that bot, while `no-roadie` blocks access to all Roadie bots. Both deny roles override server permissions (including server ownership) and `--allow-all-users` when using Discord role-based access. Other bots also need permission to interact with Roadie.
 
 ### Slack
 
@@ -147,6 +147,7 @@ Service installs configure Roadie through the environment; nothing needs to touc
 | `ROADIE_BOT_TOKEN` | Discord bot token; the application ID is derived from it. The token stays in memory: the data directory records only the application ID, and a token saved there earlier for the same app is cleared. |
 | `ROADIE_SLACK_BOT_TOKEN`, `ROADIE_SLACK_SIGNING_SECRET` | Slack app credentials (see [Native Slack](docs/native-slack.md) for the rest). |
 | `ROADIE_CHANNELS_CONFIG` | The [channel and project file](#channels-and-projects). |
+| `ROADIE_ACCESS_ROLE` | Discord role granting access to this bot (default: `roadie`). Override with `--access-role`. |
 | `ROADIE_CONTEXT_PROVIDER` | Host command supplying context as JSON on stdin/stdout. Same as `--context-provider`. |
 | `ROADIE_PROMPT_CONFIG` | YAML/JSON [system prompt overrides](docs/prompt-config.md). Same as `--prompt-config`. |
 | `ROADIE_ISOLATE_SHELLS` | Unprivileged tool-shell user (Linux, opt-in). Same as `--isolate-shells`; see [Credential pools](docs/credential-pools.md#--isolate-shells-user-opt-in-os-isolation). |

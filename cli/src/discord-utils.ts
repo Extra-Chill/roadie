@@ -98,8 +98,8 @@ export function hasRoadieShellPermission(
 /**
  * Centralized permission check for Roadie bot access.
  * Returns true if the member has permission to use the bot:
- * - Server owner, Administrator, Manage Server, or "Roadie" role (case-insensitive).
- * Returns false if member is null or has the "no-roadie" role (overrides all).
+ * - Server owner, Administrator, Manage Server, or the configured access role (case-insensitive).
+ * With Discord role-based access, the per-bot deny role and "no-roadie" override all of these.
  */
 export function hasRoadieBotPermission(
   member: GuildMemberType | APIInteractionGuildMember | null,
@@ -110,8 +110,7 @@ export function hasRoadieBotPermission(
   }
   const hooked = hookCapability(member, 'sessions')
   if (hooked !== undefined) return hooked
-  const hasNoRoadieRole = hasRoleByName(member, 'no-roadie', guild)
-  if (hasNoRoadieRole) {
+  if (hasNoRoadieRole(member, guild)) {
     return false
   }
   if (store.getState().allowAllUsers) {
@@ -126,15 +125,13 @@ export function hasRoadieBotPermission(
   const isOwner = ownerId ? memberId === ownerId : false
   const isAdmin = memberPermissions.has(PermissionsBitField.Flags.Administrator)
   const canManageServer = memberPermissions.has(PermissionsBitField.Flags.ManageGuild)
-  const hasRoadieRole = hasRoleByName(member, 'roadie', guild)
-  return isOwner || isAdmin || canManageServer || hasRoadieRole
+  return isOwner || isAdmin || canManageServer || hasAnyRoleByName(member, guild, store.getState().accessRole)
 }
 
 /**
  * Stricter permission check that ignores allowAllUsers.
- * Use for admin-only commands that
- * configure shared state. Always requires owner, admin, manage
- * server, or Roadie role regardless of --allow-all-users flag.
+ * With Discord role-based access, shared-state commands require owner,
+ * Administrator, Manage Server, or the configured access role.
  */
 export function hasRoadieAdminPermission(
   member: GuildMemberType | APIInteractionGuildMember | null,
@@ -147,8 +144,7 @@ export function hasRoadieAdminPermission(
   if (channelId && !channelAllowsCapability(channelId, 'admin')) return false
   const hooked = hookCapability(member, 'admin')
   if (hooked !== undefined) return hooked
-  const hasNoRoadie = hasRoleByName(member, 'no-roadie', guild)
-  if (hasNoRoadie) {
+  if (hasNoRoadieRole(member, guild)) {
     return false
   }
   const memberPermissions =
@@ -160,8 +156,7 @@ export function hasRoadieAdminPermission(
   const isOwner = ownerId ? memberId === ownerId : false
   const isAdmin = memberPermissions.has(PermissionsBitField.Flags.Administrator)
   const canManageServer = memberPermissions.has(PermissionsBitField.Flags.ManageGuild)
-  const hasRoadieRole = hasRoleByName(member, 'roadie', guild)
-  return isOwner || isAdmin || canManageServer || hasRoadieRole
+  return isOwner || isAdmin || canManageServer || hasAnyRoleByName(member, guild, store.getState().accessRole)
 }
 
 /**
@@ -169,8 +164,8 @@ export function hasRoadieAdminPermission(
  * pool:shared): the person filter's `admin` capability when one is
  * configured, otherwise Discord Administrator or Manage Server (the guild
  * owner passes, as in every other Roadie permission gate). Unlike
- * hasRoadieAdminPermission this never accepts the "Roadie" role and ignores
- * allowAllUsers: the shared pool holds everyone's billing credentials.
+ * hasRoadieAdminPermission this never accepts the configured access role
+ * and ignores allowAllUsers: the shared pool holds everyone's billing credentials.
  * Uncached actors under a person filter are denied (fail closed).
  */
 export function hasCredentialPoolAdminPermission(
@@ -226,12 +221,12 @@ export function describeFetchError(cause: unknown): string {
   return parts.filter(Boolean).join(', ') || 'unknown error'
 }
 
-function hasRoleByName(
+function hasAnyRoleByName(
   member: GuildMemberType | APIInteractionGuildMember,
-  roleName: string,
-  guild?: Guild | null,
+  guild: Guild | null | undefined,
+  ...roleNames: string[]
 ): boolean {
-  const names = new Set([roleName.toLowerCase()])
+  const names = new Set(roleNames.map((name) => name.toLowerCase()))
 
   if (member instanceof GuildMember) {
     return member.roles.cache.some((role) => names.has(role.name.toLowerCase()))
@@ -252,16 +247,14 @@ function hasRoleByName(
 }
 
 /**
- * Check if the member has the "no-roadie" role that blocks bot access.
- * Separate from hasRoadieBotPermission so callers can show a specific error message.
+ * Check for the global or per-bot deny role so callers can distinguish a block
+ * from a missing access role.
  */
-export function hasNoRoadieRole(member: GuildMemberType | null): boolean {
-  if (!member?.roles?.cache) {
-    return false
-  }
-  return member.roles.cache.some(
-    (role) => role.name.toLowerCase() === 'no-roadie',
-  )
+export function hasNoRoadieRole(
+  member: GuildMemberType | APIInteractionGuildMember | null,
+  guild?: Guild | null,
+): boolean {
+  return !!member && hasAnyRoleByName(member, guild, 'no-roadie', `no-${store.getState().accessRole}`)
 }
 
 /**
