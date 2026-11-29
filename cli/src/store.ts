@@ -24,6 +24,8 @@ export type RegisteredUserCommand = {
   source?: 'command' | 'mcp' | 'skill'
 }
 
+export const DEFAULT_ACCESS_ROLE = 'roadie'
+
 export type RoadieState = {
   // ── Config state (set once at CLI startup, read everywhere) ──────────
 
@@ -59,9 +61,12 @@ export type RoadieState = {
   // Read by: discord-bot.ts (Client constructor default), cli-runner.ts (raw REST calls).
   allowedMentions: Array<'users' | 'roles' | 'everyone'>
 
-  // When true, all Discord users can start sessions and use commands without
-  // needing the Roadie role, Administrator, Manage Server, or being the owner.
-  // The "no-roadie" role still blocks access even when this is enabled.
+  // Discord role granting access to this bot, set by --access-role or ROADIE_ACCESS_ROLE.
+  accessRole: string
+
+  // When true, Discord users can start sessions without the access role,
+  // Administrator, Manage Server, or being the owner.
+  // The per-bot deny role and "no-roadie" still block access.
   // Changes: set once at startup from --allow-all-users CLI flag.
   // Read by: discord-utils.ts hasRoadieBotPermission().
   allowAllUsers: boolean
@@ -174,6 +179,7 @@ export const store = createStore<RoadieState>(() => ({
   defaultMentionMode: false,
   footerMentionsEnabled: false,
   allowedMentions: ['users'],
+  accessRole: DEFAULT_ACCESS_ROLE,
   allowAllUsers: false,
   restrictExternalDirectories: false,
   permissionTimeoutMs: 10 * 60 * 1000,

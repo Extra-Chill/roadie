@@ -47,9 +47,10 @@ has one tool, `tell_orchestrator`, and makes no decisions of its own.
 3. Give the bot View Channel, Connect and Speak on the voice channel, and its
    normal thread and message permissions on the text channels.
 4. Join the voice channel from your phone. Roadie joins for the first speaker
-   who passes the normal checks (identity `sessions` capability, Roadie role
-   and the voice channel's `who`), and leaves when they leave or move. One
-   voice session runs per guild; other speakers are ignored.
+   who passes the normal access checks (the identity `sessions` capability or
+   Discord permissions, including the configured access role) and the voice
+   channel's `who` policy. Roadie leaves when that speaker leaves or moves.
+   One voice session runs per guild; other speakers are ignored.
 
 ## What happens in a session
 

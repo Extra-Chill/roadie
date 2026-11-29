@@ -257,6 +257,62 @@ describe('hasRoadieAdminPermission', () => {
   })
 })
 
+describe.each([
+  ['hasRoadieBotPermission', hasRoadieBotPermission],
+  ['hasRoadieAdminPermission', hasRoadieAdminPermission],
+] as const)('%s with a configured access role', (_name, hasPermission) => {
+  afterEach(() => {
+    const { accessRole, allowAllUsers } = store.getInitialState()
+    store.setState({ accessRole, allowAllUsers })
+  })
+
+  test.each([
+    { roles: ['Builders'], expected: true },
+    { roles: ['Roadie'], expected: false },
+    { roles: ['Builders', 'no-testers'], expected: true },
+    { roles: ['Builders', 'No-Builders'], expected: false },
+    { roles: ['Builders', 'No-Roadie'], expected: false },
+  ])('evaluates $roles as $expected', ({ roles, expected }) => {
+    store.setState({ accessRole: 'builders' })
+    const guild = {
+      ownerId: 'owner-id',
+      roles: { cache: new Map(roles.map((name) => [name, { name }])) },
+    } as unknown as Guild
+    const member = {
+      user: { id: 'member-id' },
+      permissions: '0',
+      roles,
+    } as unknown as APIInteractionGuildMember
+
+    expect(hasPermission(member, guild)).toBe(expected)
+  })
+
+  test.each([
+    { id: 'owner-id', permissions: 0n },
+    { id: 'member-id', permissions: PermissionsBitField.Flags.Administrator },
+    { id: 'member-id', permissions: PermissionsBitField.Flags.ManageGuild },
+  ])('preserves privileged access unless a deny role is present ($id, $permissions)', ({ id, permissions }) => {
+    store.setState({ accessRole: 'builders' })
+    const guild = {
+      ownerId: 'owner-id',
+      roles: { cache: new Map([
+        ['local-deny', { name: 'no-builders' }],
+        ['global-deny', { name: 'no-roadie' }],
+      ]) },
+    } as unknown as Guild
+    const member = {
+      user: { id },
+      permissions: permissions.toString(),
+      roles: [],
+    } as unknown as APIInteractionGuildMember
+
+    expect(hasPermission(member, guild)).toBe(true)
+    store.setState({ allowAllUsers: true })
+    expect(hasPermission({ ...member, roles: ['local-deny'] }, guild)).toBe(false)
+    expect(hasPermission({ ...member, roles: ['global-deny'] }, guild)).toBe(false)
+  })
+})
+
 describe('resolveGuildMessageMember', () => {
   test('uses hydrated message member without fetching', async () => {
     const member = { id: 'member-id' }

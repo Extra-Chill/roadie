@@ -640,7 +640,7 @@ export async function startDiscordBot({
       }
 
       // Always ignore our own messages (unless CLI-injected prompt above).
-      // Without this, assigning the Roadie role to the bot itself would loop.
+      // Without this, assigning the access role to the bot itself would loop.
       if (isSelfBotMessage && !isCliInjectedPrompt) {
         return
       }
@@ -656,9 +656,8 @@ export async function startDiscordBot({
         recordDiscordParticipant(message.channel.id, { id: cliInjectedUserId, names: [promptMarker.username] })
       }
 
-      // Allow CLI-injected prompts from this Roadie bot through even when role
-      // reconciliation did not give the bot the "Roadie" role yet. Other bots
-      // still need Roadie permission so multi-agent orchestration stays opt-in.
+      // Allow CLI-injected prompts from this bot even without the access role.
+      // Other bots still need permission so multi-agent orchestration stays opt-in.
       const isInjectedSelfBotMessage =
         isCliInjectedPrompt && author?.id === discordClient.user?.id
 
@@ -702,7 +701,7 @@ export async function startDiscordBot({
       const forwarded = pairsForwards ? claimParkedForward(message) : undefined
 
       // Check mention mode BEFORE permission check for text channels.
-      // When mention mode is enabled, users without Roadie role can message
+      // When mention mode is enabled, users without access can message
       // without getting a permission error - we just silently ignore.
       const channel = incoming.channel
       const isDm = channel.type === ChannelType.DM
@@ -833,7 +832,7 @@ export async function startDiscordBot({
         if (hasNoRoadieRole(member)) {
           if (explicitIntake) return
           await message.reply({
-            content: `You have the **no-roadie** role which blocks bot access.\nRemove this role to use Roadie.`,
+            content: 'You have a role that blocks access to this bot. Ask a server admin to remove the blocking role.',
             flags: SILENT_MESSAGE_FLAGS,
           })
           return
@@ -858,7 +857,7 @@ export async function startDiscordBot({
               ? IDENTITY_LOOKUP_FAILED_MESSAGE
               : isIdentityConfigured()
               ? `You don't have permission to start sessions.\nAsk an admin to link and authorize your account.`
-              : `You don't have permission to start sessions.\nTo use Roadie, ask a server admin to give you the **Roadie** role.`,
+              : `You don't have permission to start sessions.\nTo use this bot, ask a server admin to give you the **${store.getState().accessRole}** role.`,
             flags: SILENT_MESSAGE_FLAGS,
           })
           return

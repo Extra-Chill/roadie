@@ -430,7 +430,7 @@ export function registerInteractionHandler({
 
           if (!hasRoadieBotPermission(interaction.member, interaction.guild)) {
             await replyOrEditInteraction(interaction,
-              `You don't have permission to use this command.\nTo use Roadie, ask a server admin to give you the **Roadie** role.`,
+              `You don't have permission to use this command.\nTo use this bot, ask a server admin to give you the **${store.getState().accessRole}** role.`,
             )
             return
           }
@@ -558,7 +558,7 @@ export function registerInteractionHandler({
         if (route && isComponentInteraction(interaction)) {
           if (!hasRoadieBotPermission(interaction.member, interaction.guild)) {
             await replyOrEditInteraction(interaction,
-              `You don't have permission to use this.\nTo use Roadie, ask a server admin to give you the **Roadie** role.`,
+              `You don't have permission to use this.\nTo use this bot, ask a server admin to give you the **${store.getState().accessRole}** role.`,
             )
             return
           }
