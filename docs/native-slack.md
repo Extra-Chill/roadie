@@ -148,7 +148,10 @@ A Connect click on that DM continues in the same DM.
 
 Native sends use the existing authenticated loopback `/roadie/send` endpoint.
 Set the same data/lock-port configuration and `ROADIE_SERVICE_TOKEN` for the
-caller. Credentials remain in the bot process:
+caller. Credentials remain in the bot process. Callers on another machine can
+reach the same endpoint through the send-only listener that
+`ROADIE_SEND_LISTEN=<host>:<port>` opens. It serves only `POST /roadie/send` and
+`GET /health` (see the README section on sending from other users and processes):
 
 ```sh
 roadie send --platform slack --channel CDEVELOPMENT --prompt 'Review this project'
