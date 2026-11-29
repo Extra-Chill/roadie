@@ -19,7 +19,7 @@ import {
 import * as schema from './schema.js'
 import { closeDb, getDb } from './db.js'
 import { getDataDir, setDataDir } from './config.js'
-import { parseSendListen, startHranaServer, stopHranaServer } from './hrana-server.js'
+import { isSendListenRetryPending, parseSendListen, startHranaServer, stopHranaServer } from './hrana-server.js'
 import { setRemoteSendRunner } from './remote-send.js'
 import { store } from './store.js'
 import { chooseAvailableLockPort } from './test-utils.js'
@@ -349,6 +349,27 @@ describe('ROADIE_SEND_LISTEN send-only listener', () => {
       } finally {
         restore()
       }
+    })
+  }, 30000)
+
+  test('an unbindable ROADIE_SEND_LISTEN keeps the main server up and stop cancels the retry', async () => {
+    await withServerEnv('send-listen-unbindable', async (root) => {
+      // TEST-NET-1 address: valid syntax, never assigned locally, so bind fails.
+      process.env.ROADIE_SEND_LISTEN = `192.0.2.1:${await freePort()}`
+      const started = await startHranaServer({ dbPath: path.join(root, 'db.sqlite') })
+      if (started instanceof Error) throw started
+      expect(isSendListenRetryPending()).toBe(true)
+
+      const health = await fetch(`${started}/health`)
+      expect(health.status).toBe(200)
+      expect(((await health.json()) as { status: string }).status).toBe('ok')
+
+      const client = createClient({ url: started, authToken: store.getState().gatewayToken ?? '' })
+      expect((await client.execute('SELECT 1 AS ok')).rows[0]?.ok).toBe(1)
+      client.close()
+
+      await stopHranaServer()
+      expect(isSendListenRetryPending()).toBe(false)
     })
   }, 30000)
 

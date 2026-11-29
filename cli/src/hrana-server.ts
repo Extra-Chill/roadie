@@ -45,6 +45,12 @@ const hranaLogger = createLogger(LogPrefix.DB)
 let db: Database.Database | null = null
 let server: http.Server | null = null
 let sendServer: http.Server | null = null
+let sendListenRetry: NodeJS.Timeout | null = null
+// Bumped on stop so an in-flight send-listener bind attempt knows it is stale.
+let sendListenGeneration = 0
+
+const SEND_LISTEN_RETRY_INITIAL_MS = 5_000
+const SEND_LISTEN_RETRY_MAX_MS = 30_000
 let hranaUrl: string | null = null
 let discordGatewayReady = false
 let lastChatPlatform = 'discord'
@@ -175,6 +181,40 @@ function closeServer(srv: http.Server): Promise<void> {
   })
 }
 
+/** True while a failed ROADIE_SEND_LISTEN bind is waiting to retry. */
+export function isSendListenRetryPending() {
+  return sendListenRetry !== null
+}
+
+/**
+ * Bind the optional send-only listener. A bind failure (tailnet address not up
+ * yet, port taken) never fails startup: it logs a warning naming the setting
+ * and retries with capped backoff until it binds or the server stops.
+ */
+async function startSendListener(address: SendListenAddress, delayMs = SEND_LISTEN_RETRY_INITIAL_MS) {
+  const generation = sendListenGeneration
+  const srv = http.createServer(sendOnlyHandler)
+  const started = await listen(srv, address.port, address.host)
+  if (generation !== sendListenGeneration) {
+    // The server stopped while this bind was in flight.
+    if (started === true) await closeServer(srv)
+    return
+  }
+  if (started === true) {
+    sendServer = srv
+    hranaLogger.log(`Send-only listener ready on ${address.host}:${address.port}`)
+    return
+  }
+  hranaLogger.warn(
+    `ROADIE_SEND_LISTEN ${address.host}:${address.port} could not bind (${started.code ?? 'error'}: ${started.message}); retrying in ${Math.round(delayMs / 1000)}s`,
+  )
+  sendListenRetry = setTimeout(() => {
+    sendListenRetry = null
+    void startSendListener(address, Math.min(delayMs * 2, SEND_LISTEN_RETRY_MAX_MS))
+  }, delayMs)
+  sendListenRetry.unref()
+}
+
 /**
  * Start the in-process Hrana v2 server on the fixed lock port.
  * Handles single-instance enforcement: if the port is occupied, kills the
@@ -258,22 +298,7 @@ export async function startHranaServer({
   }
   server = srv
 
-  if (sendListen) {
-    const sendSrv = http.createServer(sendOnlyHandler)
-    const sendStarted = await listen(sendSrv, sendListen.port, sendListen.host)
-    if (sendStarted instanceof Error) {
-      await closeServer(srv)
-      server = null
-      database.close()
-      db = null
-      return new ServerStartError({
-        port: sendListen.port,
-        reason: `ROADIE_SEND_LISTEN ${sendListen.host}:${sendListen.port} failed: ${sendStarted.message}`,
-      })
-    }
-    sendServer = sendSrv
-    hranaLogger.log(`Send-only listener ready on ${sendListen.host}:${sendListen.port}`)
-  }
+  if (sendListen) await startSendListener(sendListen)
 
   hranaUrl = `http://127.0.0.1:${port}`
   hranaLogger.log(`Hrana server ready at ${hranaUrl}`)
@@ -284,6 +309,11 @@ export async function startHranaServer({
  * Stop the Hrana server and close the database.
  */
 export async function stopHranaServer() {
+  sendListenGeneration++
+  if (sendListenRetry) {
+    clearTimeout(sendListenRetry)
+    sendListenRetry = null
+  }
   if (sendServer) {
     await closeServer(sendServer)
     sendServer = null
