@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.90.0] - 2026-11-29
+
+### Added
+- add configurable per-bot access roles
+
 ## [0.89.2] - 2026-11-26
 
 ### Fixed
