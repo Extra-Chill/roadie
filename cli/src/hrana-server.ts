@@ -5,7 +5,8 @@
 // Protocol logic is implemented in the `libsqlproxy` package.
 // This file handles: server lifecycle, single-instance enforcement,
 // auth, and roadie-specific endpoints (/health, /roadie/send,
-// /roadie/agent/*).
+// /roadie/agent/*). ROADIE_SEND_LISTEN optionally opens a second, send-only
+// listener (/roadie/send and /health) on another address.
 //
 // Hrana v2 protocol spec ("Hrana over HTTP"):
 //   https://github.com/tursodatabase/libsql/blob/main/docs/HTTP_V2_SPEC.md
@@ -24,7 +25,7 @@ import {
 } from 'libsqlproxy'
 import { createLogger, LogPrefix } from './logger.js'
 import { ServerStartError, FetchError } from './errors.js'
-import { getLockPort, getDataDir, readRoadieSecret } from './config.js'
+import { getLockPort, getDataDir, getRoadieEnv, readRoadieSecret } from './config.js'
 import {
   buildRemoteSendArgs,
   getRemoteSendRunner,
@@ -43,6 +44,7 @@ const hranaLogger = createLogger(LogPrefix.DB)
 
 let db: Database.Database | null = null
 let server: http.Server | null = null
+let sendServer: http.Server | null = null
 let hranaUrl: string | null = null
 let discordGatewayReady = false
 let lastChatPlatform = 'discord'
@@ -112,6 +114,67 @@ function ensureServiceAuthTokenInStore(): string {
   return token
 }
 
+export type SendListenAddress = { host: string; port: number }
+
+/**
+ * Parse ROADIE_SEND_LISTEN (`<host>:<port>`, IPv6 as `[addr]:<port>`).
+ * Returns undefined when unset, an Error naming the setting when invalid.
+ */
+export function parseSendListen(raw: string | undefined): SendListenAddress | Error | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined
+  const value = raw.trim()
+  const invalid = (reason: string) =>
+    new Error(`Invalid ROADIE_SEND_LISTEN "${raw}": ${reason} (expected <host>:<port>, e.g. 100.64.0.1:29989)`)
+  const match = /^\[([^\]]+)\]:(\d+)$/.exec(value) ?? /^([^:\s[\]]+):(\d+)$/.exec(value)
+  if (!match) return invalid('not in <host>:<port> form')
+  const port = Number(match[2])
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return invalid('port must be 1-65535')
+  return { host: match[1]!, port }
+}
+
+function writeHealth(res: http.ServerResponse) {
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({
+    status: 'ok',
+    pid: process.pid,
+    wrapperPid: getWrapperPid(),
+    discordReady: discordGatewayReady,
+    chatPlatform: readyChatPlatforms.size ? [...readyChatPlatforms].join(',') : lastChatPlatform,
+    chatReady: readyChatPlatforms.size > 0,
+    chatPlatforms: [...readyChatPlatforms],
+    failedPlatforms: getFailedChatPlatforms(),
+  }))
+}
+
+// Send-only listener: exposes cross-user send to other hosts without the
+// database proxy or agent endpoints.
+const sendOnlyHandler: http.RequestListener = async (req, res) => {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname
+  if (pathname === '/health' && req.method === 'GET') {
+    writeHealth(res)
+    return
+  }
+  if (pathname === '/roadie/send') {
+    await handleRemoteSend(req, res)
+    return
+  }
+  res.writeHead(404)
+  res.end()
+}
+
+function listen(srv: http.Server, port: number, host: string): Promise<NodeJS.ErrnoException | true> {
+  return new Promise((resolve) => {
+    srv.once('error', resolve)
+    srv.listen(port, host, () => resolve(true))
+  })
+}
+
+function closeServer(srv: http.Server): Promise<void> {
+  return new Promise((resolve) => {
+    srv.close(() => resolve())
+  })
+}
+
 /**
  * Start the in-process Hrana v2 server on the fixed lock port.
  * Handles single-instance enforcement: if the port is occupied, kills the
@@ -126,6 +189,8 @@ export async function startHranaServer({
 
   const port = getLockPort()
   const bindHost = '127.0.0.1'
+  const sendListen = parseSendListen(getRoadieEnv('ROADIE_SEND_LISTEN'))
+  if (sendListen instanceof Error) return sendListen
   const serviceAuthToken = ensureServiceAuthTokenInStore()
   // Mints per-session agent tokens for tool shells (see agent-token.ts).
   const agentTokenSecret = ensureAgentTokenSecret()
@@ -152,17 +217,7 @@ export async function startHranaServer({
     const pathname = new URL(req.url || '/', 'http://localhost').pathname
     // Health check — no auth required
     if (pathname === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({
-        status: 'ok',
-        pid: process.pid,
-        wrapperPid: getWrapperPid(),
-        discordReady: discordGatewayReady,
-        chatPlatform: readyChatPlatforms.size ? [...readyChatPlatforms].join(',') : lastChatPlatform,
-        chatReady: readyChatPlatforms.size > 0,
-        chatPlatforms: [...readyChatPlatforms],
-        failedPlatforms: getFailedChatPlatforms(),
-      }))
+      writeHealth(res)
       return
     }
     // Scoped agent endpoints for tool shells: typed JSON operations the bot
@@ -191,30 +246,33 @@ export async function startHranaServer({
     res.end()
   }
 
-  const started = await new Promise<ServerStartError | true>((resolve) => {
-    const srv = http.createServer(handler)
-
-    srv.on('error', (err) => {
-      const code = 'code' in err ? err.code : undefined
-      resolve(
-        new ServerStartError({
-          port,
-          reason:
-            code === 'EADDRINUSE'
-              ? `Port ${port} still in use after eviction`
-              : err.message,
-        }),
-      )
-    })
-    srv.listen(port, bindHost, () => {
-      server = srv
-      resolve(true)
-    })
-  })
+  const srv = http.createServer(handler)
+  const started = await listen(srv, port, bindHost)
   if (started instanceof Error) {
     database.close()
     db = null
-    return started
+    return new ServerStartError({
+      port,
+      reason: started.code === 'EADDRINUSE' ? `Port ${port} still in use after eviction` : started.message,
+    })
+  }
+  server = srv
+
+  if (sendListen) {
+    const sendSrv = http.createServer(sendOnlyHandler)
+    const sendStarted = await listen(sendSrv, sendListen.port, sendListen.host)
+    if (sendStarted instanceof Error) {
+      await closeServer(srv)
+      server = null
+      database.close()
+      db = null
+      return new ServerStartError({
+        port: sendListen.port,
+        reason: `ROADIE_SEND_LISTEN ${sendListen.host}:${sendListen.port} failed: ${sendStarted.message}`,
+      })
+    }
+    sendServer = sendSrv
+    hranaLogger.log(`Send-only listener ready on ${sendListen.host}:${sendListen.port}`)
   }
 
   hranaUrl = `http://127.0.0.1:${port}`
@@ -226,13 +284,13 @@ export async function startHranaServer({
  * Stop the Hrana server and close the database.
  */
 export async function stopHranaServer() {
+  if (sendServer) {
+    await closeServer(sendServer)
+    sendServer = null
+  }
   if (server) {
     hranaLogger.log('Stopping hrana server...')
-    await new Promise<void>((resolve) => {
-      server!.close(() => {
-        resolve()
-      })
-    })
+    await closeServer(server)
     server = null
   }
   if (db) {
