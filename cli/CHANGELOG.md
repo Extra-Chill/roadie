@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.91.0] - 2026-12-01
+
+### Added
+- add ROADIE_SEND_LISTEN send-only listener for remote roadie send
+
 ## [0.90.0] - 2026-11-29
 
 ### Added
