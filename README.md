@@ -155,6 +155,7 @@ Service installs configure Roadie through the environment; nothing needs to touc
 | `ROADIE_SERVICE_TOKEN` | Send token (any secret string). Lets other OS users send through the running bot. Unset, the send endpoint is off. |
 | `ROADIE_DATA_DIR` | Data directory (default `~/.roadie`). Same as `--data-dir`. |
 | `ROADIE_LOCK_PORT` | Port of the local endpoint (bound to `127.0.0.1`). |
+| `ROADIE_SEND_LISTEN` | `<host>:<port>` (IPv6 as `[addr]:<port>`) for an extra send-only listener, e.g. a tailnet IP. Serves only `POST /roadie/send` and `GET /health` (see [Sending from other users and processes](#sending-from-other-users-and-processes)). Unset, no extra listener. |
 | `ROADIE_MANAGED` | `1`: the host owns installation and upgrades. |
 | `ROADIE_PLUGINS` | Plugins to load (comma-separated). Same as `--plugin`. |
 | `ROADIE_SHELL_ENV` | Extra agent tool-shell variables as a JSON object of `NAME=template` pairs (see [Shell env](#shell-env)). Same as `--shell-env`. |
@@ -164,6 +165,8 @@ Service installs configure Roadie through the environment; nothing needs to touc
 A user that holds the send token but cannot open the data directory can still run `roadie send`. It posts the options to the running bot (`POST /roadie/send` on the local endpoint), which runs the send as the bot user and streams the output back; `--file` attachments are uploaded with the request. Grant access by sharing the token file, for example through a group with read permission.
 
 The send token only sends. It cannot open the bot's database, so it cannot read stored credentials. A prompt still drives the agent and its tools, so share it as deliberately as shell access. `--pre-run`, which runs a shell command directly, is not available over the endpoint.
+
+The local endpoint only listens on `127.0.0.1`. To accept sends from another machine (for example a CI or workflow runner on your tailnet), set `ROADIE_SEND_LISTEN=<host>:<port>`, such as `ROADIE_SEND_LISTEN=100.64.0.1:29989`. The bot then opens a second listener on that address that serves only `POST /roadie/send`, with the same send-token check, and `GET /health`; every other path, including the database proxy (`/v2`) and the agent endpoints (`/roadie/agent/*`), returns 404 there. The send endpoint stays off unless `ROADIE_SERVICE_TOKEN` is set. Remote callers post the same JSON body with `Authorization: Bearer <send token>`. An invalid value (not `<host>:<port>`, or a port outside 1-65535) stops startup with an error naming `ROADIE_SEND_LISTEN`. A valid address that cannot be bound yet, for example because Tailscale is not up at boot, does not stop the bot: it logs a warning naming `ROADIE_SEND_LISTEN`, the address and the error, then retries with backoff (up to every 30 seconds) until the bind succeeds. The listener and any pending retry stop when the bot stops. Traffic is plain HTTP, so bind it to a private network address, not a public interface.
 
 ### Service contract
 

@@ -19,7 +19,8 @@ import {
 import * as schema from './schema.js'
 import { closeDb, getDb } from './db.js'
 import { getDataDir, setDataDir } from './config.js'
-import { startHranaServer, stopHranaServer } from './hrana-server.js'
+import { isSendListenRetryPending, parseSendListen, startHranaServer, stopHranaServer } from './hrana-server.js'
+import { setRemoteSendRunner } from './remote-send.js'
 import { store } from './store.js'
 import { chooseAvailableLockPort } from './test-utils.js'
 import { getThreadIdBySessionId, upsertSessionSleep, getSessionSleep, setBotToken, getBotToken } from './database.js'
@@ -240,3 +241,144 @@ test('default IPC credential persists privately across a service restart', async
     fs.rmSync(root, { recursive: true, force: true })
   }
 }, 30000)
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = http.createServer()
+    probe.on('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address()
+      probe.close(() => {
+        if (address && typeof address === 'object') resolve(address.port)
+        else reject(new Error('no port'))
+      })
+    })
+  })
+}
+
+test('parseSendListen accepts host:port and rejects malformed values naming the setting', () => {
+  expect(parseSendListen(undefined)).toBeUndefined()
+  expect(parseSendListen('')).toBeUndefined()
+  expect(parseSendListen('100.64.0.1:29989')).toEqual({ host: '100.64.0.1', port: 29989 })
+  expect(parseSendListen('[fd7a::1]:8080')).toEqual({ host: 'fd7a::1', port: 8080 })
+  for (const bad of ['100.64.0.1', ':80', 'host:0', 'host:70000', 'host:abc', 'a b:80']) {
+    const parsed = parseSendListen(bad)
+    expect(parsed).toBeInstanceOf(Error)
+    expect((parsed as Error).message).toContain('ROADIE_SEND_LISTEN')
+  }
+})
+
+describe('ROADIE_SEND_LISTEN send-only listener', () => {
+  const keys = ['ROADIE_DB_AUTH_TOKEN', 'ROADIE_DB_AUTH_TOKEN_FILE', 'ROADIE_LOCK_PORT', 'ROADIE_SEND_LISTEN', 'ROADIE_SERVICE_TOKEN', 'ROADIE_SERVICE_TOKEN_FILE']
+
+  async function withServerEnv(key: string, run: (root: string) => Promise<void>) {
+    const originalDir = getDataDir()
+    const originalToken = store.getState().gatewayToken
+    const previous = Object.fromEntries(keys.map((name) => [name, process.env[name]]))
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `roadie-${key}-`))
+    try {
+      setDataDir(root)
+      for (const name of keys) delete process.env[name]
+      process.env.ROADIE_LOCK_PORT = String(await chooseAvailableLockPort({ key }))
+      store.setState({ gatewayToken: null })
+      await run(root)
+    } finally {
+      await stopHranaServer()
+      store.setState({ gatewayToken: originalToken })
+      setDataDir(originalDir)
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  test('serves only /roadie/send and /health; the lock-port server keeps /v2', async () => {
+    await withServerEnv('send-listen', async (root) => {
+      const sendPort = await freePort()
+      process.env.ROADIE_SEND_LISTEN = `127.0.0.1:${sendPort}`
+      process.env.ROADIE_SERVICE_TOKEN = 'send-listen-token'
+      const calls: string[][] = []
+      const restore = setRemoteSendRunner(async (args, emit) => {
+        calls.push(args)
+        emit({ stream: 'stdout', data: 'sent\n' })
+        return 0
+      })
+      try {
+        const started = await startHranaServer({ dbPath: path.join(root, 'db.sqlite') })
+        if (started instanceof Error) throw started
+        const sendBase = `http://127.0.0.1:${sendPort}`
+        const body = JSON.stringify({ options: { prompt: 'hello', channel: '123' } })
+
+        const unauthorized = await fetch(`${sendBase}/roadie/send`, { method: 'POST', body })
+        expect(unauthorized.status).toBe(401)
+        expect(calls).toHaveLength(0)
+
+        const accepted = await fetch(`${sendBase}/roadie/send`, {
+          method: 'POST',
+          headers: { authorization: 'Bearer send-listen-token' },
+          body,
+        })
+        expect(accepted.status).toBe(200)
+        const events = (await accepted.text()).trim().split('\n').map((line) => JSON.parse(line))
+        expect(events.at(-1)).toEqual({ exit: 0 })
+        expect(calls).toEqual([['send', '--prompt=hello', '--channel=123']])
+
+        const health = await fetch(`${sendBase}/health`)
+        expect(health.status).toBe(200)
+        expect(((await health.json()) as { status: string }).status).toBe('ok')
+
+        const gatewayToken = store.getState().gatewayToken ?? ''
+        for (const route of ['/v2', '/v2/pipeline', '/roadie/agent/session', '/']) {
+          const response = await fetch(`${sendBase}${route}`, {
+            method: 'POST',
+            headers: { authorization: `Bearer ${gatewayToken}` },
+            body: '{}',
+          })
+          expect(response.status, route).toBe(404)
+          await response.arrayBuffer()
+        }
+
+        const client = createClient({ url: started, authToken: gatewayToken })
+        expect((await client.execute('SELECT 1 AS ok')).rows[0]?.ok).toBe(1)
+        client.close()
+
+        await stopHranaServer()
+        await expect(fetch(`${sendBase}/health`)).rejects.toThrow()
+      } finally {
+        restore()
+      }
+    })
+  }, 30000)
+
+  test('an unbindable ROADIE_SEND_LISTEN keeps the main server up and stop cancels the retry', async () => {
+    await withServerEnv('send-listen-unbindable', async (root) => {
+      // TEST-NET-1 address: valid syntax, never assigned locally, so bind fails.
+      process.env.ROADIE_SEND_LISTEN = `192.0.2.1:${await freePort()}`
+      const started = await startHranaServer({ dbPath: path.join(root, 'db.sqlite') })
+      if (started instanceof Error) throw started
+      expect(isSendListenRetryPending()).toBe(true)
+
+      const health = await fetch(`${started}/health`)
+      expect(health.status).toBe(200)
+      expect(((await health.json()) as { status: string }).status).toBe('ok')
+
+      const client = createClient({ url: started, authToken: store.getState().gatewayToken ?? '' })
+      expect((await client.execute('SELECT 1 AS ok')).rows[0]?.ok).toBe(1)
+      client.close()
+
+      await stopHranaServer()
+      expect(isSendListenRetryPending()).toBe(false)
+    })
+  }, 30000)
+
+  test('an invalid ROADIE_SEND_LISTEN fails startup naming the setting', async () => {
+    await withServerEnv('send-listen-invalid', async (root) => {
+      process.env.ROADIE_SEND_LISTEN = 'not-a-host-port'
+      const started = await startHranaServer({ dbPath: path.join(root, 'db.sqlite') })
+      expect(started).toBeInstanceOf(Error)
+      expect((started as Error).message).toContain('ROADIE_SEND_LISTEN')
+    })
+  }, 30000)
+})
