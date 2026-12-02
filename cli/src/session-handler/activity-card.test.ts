@@ -6,8 +6,7 @@ import { ComponentType } from 'discord.js'
 import type { ChatActivityCards, ChatThread } from '../chat-platform/types.js'
 import {
   ActivityCardController,
-  activityHeader,
-  activityStatusLine,
+  activitySummary,
   type ActivityEntry,
   type ActivitySnapshot,
 } from './activity-card.js'
@@ -64,14 +63,12 @@ describe('ActivityCardController', () => {
 
     // Edits are throttled: only the initial send so far.
     expect(calls.map((call) => call.op)).toEqual(['send'])
-    expect(activityHeader(calls[0]!.snapshot)).toBe('### ⚙️ Franklin is working…')
-    expect(activityStatusLine(calls[0]!.snapshot)).toBe('-# 1 step · latest: bash `ls`')
+    expect(activitySummary(calls[0]!.snapshot)).toBe('⚙️ **Franklin** is working · 1 step · latest: bash `ls`')
 
     await controller.settle()
     expect(calls.map((call) => call.op)).toEqual(['send', 'update'])
     const finished = calls[1]!.snapshot
-    expect(activityHeader(finished)).toBe('### ✓ Franklin worked · 3 steps')
-    expect(activityStatusLine(finished)).toMatch(/^-# 2 bash · 1 thinking · (<1s|\d+ms)$/)
+    expect(activitySummary(finished)).toMatch(/^✓ \*\*Franklin\*\* worked · 3 steps · 2 bash · 1 thinking · (<1s|\d+ms)$/)
 
     // The next run opens a new card.
     await controller.add('d', bash('echo next'))
@@ -94,15 +91,17 @@ describe('ActivityCardController', () => {
     controller.dispose()
   })
 
-  test('platforms without cards get one plain summary per run', async () => {
+  test('platforms without cards post a short run as lines, a longer one as a summary', async () => {
     const { chat, notices } = fakeChat(undefined)
     const controller = new ActivityCardController({ chat, agentName: () => 'Franklin' })
     expect(await controller.add('a', bash('ls'))).toBeUndefined()
     await controller.add('b', bash('pwd'))
     expect(notices).toEqual([])
     await controller.settle()
-    expect(notices).toHaveLength(1)
-    expect(notices[0]).toMatch(/^-# ✓ Franklin worked · 2 steps · 2 bash · /)
+    expect(notices).toEqual(['-# ┣ bash _ls_\n-# ┗ bash _pwd_'])
+    for (const key of ['c', 'd', 'e']) await controller.add(key, bash(key))
+    await controller.settle()
+    expect(notices[1]).toMatch(/^-# ✓ \*\*Franklin\*\* worked · 3 steps · 3 bash · /)
   })
 })
 
@@ -111,21 +110,28 @@ describe('renderActivityCard', () => {
     agentName: 'Franklin',
     startedAt: 0,
     finishedAt: 48_000,
-    entries: [bash('ls'), bash('pwd')],
+    entries: [bash('ls'), bash('pwd'), bash('git status')],
   }
 
-  test('collapsed and expanded views', () => {
+  test('a short run is its plain lines; from three steps it is a one-line card', () => {
+    const short = renderActivityCard({ ...snapshot, entries: snapshot.entries.slice(0, 2) }, { expanded: false })
+    expect(short.components).toEqual([{ type: ComponentType.TextDisplay, content: '-# ┣ bash _ls_\n-# ┗ bash _pwd_' }])
+
     const collapsed = renderActivityCard(snapshot, { expanded: false })
-    const collapsedJson = JSON.stringify(collapsed.components)
-    expect(collapsed.components[0]).toMatchObject({ type: ComponentType.Container, accent_color: 0x3ba55c })
-    expect(collapsedJson).toContain('### ✓ Franklin worked · 2 steps\\n-# 2 bash · 48s')
-    expect(collapsedJson).toContain(ACTIVITY_CARD_EXPAND_ID)
-    expect(collapsedJson).not.toContain('┣')
+    expect(collapsed.components).toEqual([{
+      type: ComponentType.Container,
+      accent_color: 0x3ba55c,
+      components: [{
+        type: ComponentType.Section,
+        components: [{ type: ComponentType.TextDisplay, content: '-# ✓ **Franklin** worked · 3 steps · 3 bash · 48s' }],
+        accessory: expect.objectContaining({ custom_id: ACTIVITY_CARD_EXPAND_ID, label: 'Expand' }),
+      }],
+    }])
     expect(collapsed.files).toEqual([])
 
     const expanded = renderActivityCard(snapshot, { expanded: true })
     const expandedJson = JSON.stringify(expanded.components)
-    expect(expandedJson).toContain('-# ┣ bash _ls_\\n-# ┗ bash _pwd_')
+    expect(expandedJson).toContain('-# ┣ bash _ls_\\n-# ┣ bash _pwd_\\n-# ┗ bash _git status_')
     expect(expandedJson).toContain(ACTIVITY_CARD_COLLAPSE_ID)
 
     const working = renderActivityCard({ ...snapshot, finishedAt: undefined }, { expanded: false })

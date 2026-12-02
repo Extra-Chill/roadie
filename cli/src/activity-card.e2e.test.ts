@@ -1,7 +1,7 @@
 // E2e test for `collapsed` verbosity activity cards (#488) on the Discord
-// digital twin: a multi-tool run becomes one Components V2 card, the next text
-// reply settles it, the following run opens a new card, and Expand/Collapse
-// re-render the card's log in place.
+// digital twin: a three-tool run becomes one one-line Components V2 card, the
+// next text reply settles it, a following one-tool run shows as its plain
+// line, and Expand/Collapse re-render the card's log in place.
 
 import { describe, test, expect } from 'vitest'
 import { ComponentType, MessageFlags, type APIMessage } from 'discord.js'
@@ -123,28 +123,28 @@ describe.skipIf(!findPi())('collapsed verbosity: activity cards', () => {
     const botMessages = messages.filter((message) => message.author.id === ctx.discord.botUserId)
     const cards = botMessages.filter(isActivityCard)
 
-    // Three bash calls -> one card; the reply closes it; one more bash -> a new card.
-    expect(cards).toHaveLength(2)
-    const [firstCard, secondCard] = cards as [APIMessage, APIMessage]
-    // No tool line was posted as its own message.
-    expect(botMessages.filter((message) => !isActivityCard(message) && message.content.includes('┣'))).toEqual([])
+    // Three bash calls -> one card; the reply closes it; one more bash -> its plain line.
+    expect(cards).toHaveLength(1)
+    const [firstCard] = cards as [APIMessage]
+    const lineMessages = botMessages.filter((message) => !isActivityCard(message) && getMessageVisibleText(message).includes('┣'))
+    expect(lineMessages).toHaveLength(0)
+    const shortRun = botMessages.find((message) => !isActivityCard(message) && getMessageVisibleText(message).includes('activity-four'))
+    expect(shortRun && getMessageVisibleText(shortRun)).toMatch(/^-# ┗ bash .*activity-four/)
+    expect(JSON.stringify(shortRun?.components)).not.toContain('activity_card:')
 
     const order = (predicate: (message: APIMessage) => boolean) => botMessages.findIndex(predicate)
     const firstReplyIndex = order((message) => message.content.includes(FIRST_REPLY))
     const finalReplyIndex = order((message) => message.content.includes(FINAL_REPLY))
     expect(order((message) => message.id === firstCard.id)).toBeLessThan(firstReplyIndex)
-    expect(firstReplyIndex).toBeLessThan(order((message) => message.id === secondCard.id))
-    expect(order((message) => message.id === secondCard.id)).toBeLessThan(finalReplyIndex)
+    expect(firstReplyIndex).toBeLessThan(order((message) => message.id === shortRun?.id))
+    expect(order((message) => message.id === shortRun?.id)).toBeLessThan(finalReplyIndex)
 
-    for (const card of cards) {
-      expect((card.flags ?? 0) & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2)
-      expect(accentColor(card)).toBe(ACTIVITY_FINISHED_ACCENT)
-      expect(cardButtonId(card)).toBe(ACTIVITY_CARD_EXPAND_ID)
-    }
+    expect((firstCard.flags ?? 0) & MessageFlags.IsComponentsV2).toBe(MessageFlags.IsComponentsV2)
+    expect(accentColor(firstCard)).toBe(ACTIVITY_FINISHED_ACCENT)
+    expect(cardButtonId(firstCard)).toBe(ACTIVITY_CARD_EXPAND_ID)
+    // One line: the summary, with the button beside it.
     const firstText = getMessageVisibleText(firstCard)
-    expect(firstText).toMatch(/^### ✓ .+ worked · 3 steps\n-# 3 bash · \S+$/)
-    expect(firstText).not.toContain('┣')
-    expect(getMessageVisibleText(secondCard)).toMatch(/^### ✓ .+ worked · 1 step\n-# 1 bash · \S+$/)
+    expect(firstText).toMatch(/^-# ✓ \*\*.+\*\* worked · 3 steps · 3 bash · \S+$/)
 
     const readCard = async () => (await th.getMessages()).find((message) => message.id === firstCard.id)
 
@@ -153,8 +153,8 @@ describe.skipIf(!findPi())('collapsed verbosity: activity cards', () => {
     await th.waitForInteractionAck({ interactionId: expand.id, timeout: 4_000 })
     const expanded = await waitForCard({ getMessage: readCard, predicate: (message) => cardButtonId(message) === ACTIVITY_CARD_COLLAPSE_ID })
     const expandedLines = getMessageVisibleText(expanded).split('\n')
-    expect(expandedLines.slice(0, 3)).toEqual([expect.stringMatching(/^### ✓ .+ worked · 3 steps$/), expect.stringMatching(/^-# 3 bash/), '---'])
-    const logLines = expandedLines.slice(3)
+    expect(expandedLines.slice(0, 2)).toEqual([firstText, '---'])
+    const logLines = expandedLines.slice(2)
     expect(logLines).toHaveLength(3)
     expect(logLines.slice(0, 2).every((line) => line.startsWith('-# ┣ bash'))).toBe(true)
     expect(logLines[2]).toMatch(/^-# ┗ bash/)

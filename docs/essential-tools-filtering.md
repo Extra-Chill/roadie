@@ -29,8 +29,8 @@ The first layer that sets a level wins:
 
 ### Activity cards (`collapsed`)
 
-On Discord the card is a Components V2 container (`cli/src/activity-cards.ts`). While the run works it shows `⚙️ <Agent> is working…` with `N steps · latest: <tool> <arg>` (blurple accent). When the next text reply arrives, or the run ends, it settles to `✓ <Agent> worked · N steps` with counts by kind and the duration (green accent). `<Agent>` is the bot's display name. Card edits are throttled to one per 1.5 seconds per thread to respect Discord rate limits.
+On Discord each run is one Components V2 message (`cli/src/activity-cards.ts`). While the run has fewer than three steps, the message is just its `┣` lines, as `tools_and_text` would show them; a card would take more room than they do. At the third step the same message becomes a card: one subtext line with an **Expand** button beside it, in a container with an accent bar. While the run works the line reads `⚙️ <Agent> is working · N steps · latest: <tool> <arg>` (blurple accent). When the next text reply arrives, or the run ends, it settles to `✓ <Agent> worked · N steps · <counts by kind> · <duration>` (green accent). `<Agent>` is the bot's display name. Edits are throttled to one per 1.5 seconds per thread to respect Discord rate limits.
 
 The card's **Expand** button re-renders it, for everyone in the thread, with the run's log: the same `formatPart` lines `tools_and_text` would post, ending in `┗`. When the log exceeds the Components V2 text limit, the card shows the latest lines and attaches the full log as `activity-log.md`. **Collapse** restores the compact view. Card snapshots are stored in `activity_cards` by message id for 14 days; a click on an older or unknown card gets a private "no longer available" reply.
 
-Platforms without activity cards (Slack) post one plain summary line per run instead.
+Platforms without activity cards (Slack) post each run when it settles: the lines of a run shorter than three steps, or the one-line summary of a longer one.

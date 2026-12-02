@@ -19,7 +19,7 @@ import type { ActivitySnapshot } from '../session-handler/activity-card.js'
  * Activity cards (`collapsed` verbosity): one rich message per run of
  * tool/thinking parts. The platform renders and stores the snapshot so its
  * own Expand/Collapse control can re-render it later. Platforms without it
- * get one plain summary line per run instead.
+ * get the run's lines or a one-line summary when it settles.
  */
 export type ChatActivityCards = {
   send(snapshot: ActivitySnapshot): Promise<Error | ChatMessage>
@@ -70,7 +70,7 @@ export type ChatThread = {
   readonly interactions: ChatInteractions
   /** Rich activity cards for `collapsed` verbosity; see `ChatActivityCards`. */
   readonly activityCards?: ChatActivityCards
-  /** Name the activity card header uses (`<name> is working…`). Defaults to Roadie. */
+  /** Name the activity card summary uses (`<name> is working`). Defaults to Roadie. */
   readonly agentName?: string
   readonly capabilities: { rename: boolean; typing: boolean }
   footerMentionUserId(sessionUserId?: string): Promise<string | undefined>
