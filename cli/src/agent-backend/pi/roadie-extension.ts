@@ -168,7 +168,7 @@ type Context = {
   }
 }
 type ToolSchema = { name: string; description: string; parameters: Record<string, unknown> }
-type ToolOutput = { content: Array<{ type: 'text'; text: string }>; details: { title?: string } }
+type ToolOutput = { content: ContentPart[]; details: { title?: string } }
 type UiInputOptions = { signal?: AbortSignal }
 type RecoveryMessage = { role: string; content?: unknown; timestamp?: number; stopReason?: string }
 type ExtensionApi = {
@@ -493,13 +493,17 @@ async function registerNativeServer(pi: ExtensionApi, input: {
             }
           },
         })
-        const text = outcome.result.content
-          .map((part) => (part.type === 'text' && typeof part.text === 'string' ? part.text : `[${part.type} content]`))
-          .join('\n')
         const note = outcome.notes.length > 0 ? `\n\n[Roadie] ${outcome.notes.join('; ')}.` : ''
-        if (outcome.result.isError) throw new Error(`${text || 'The MCP tool call failed'}${note}`)
+        if (outcome.result.isError) {
+          const text = nativeToolResultContent(outcome.result)
+            .map((part) => (part.type === 'text' ? part.text : '[image content]'))
+            .join('\n')
+          throw new Error(`${text || 'The MCP tool call failed'}${note}`)
+        }
+        const content = nativeToolResultContent(outcome.result)
+        if (note) content.push({ type: 'text', text: note.trimStart() })
         return {
-          content: [{ type: 'text', text: `${text}${note}` }],
+          content: content.length > 0 ? content : [{ type: 'text', text: '' }],
           details: { title: `${tool.name} (mcp: ${displayServerName(name)})` },
         }
       },
@@ -507,6 +511,54 @@ async function registerNativeServer(pi: ExtensionApi, input: {
   }
   native.set(name, registration)
   return 'native'
+}
+
+/**
+ * Pi content for a native `tools/call` result (#498).
+ *
+ * Image blocks pass through as image parts so the model sees them. Text
+ * blocks stay text. Embedded text resources keep their text, resource links
+ * their URI, and anything Pi can't represent (audio, blobs) becomes a
+ * `[type content]` placeholder. When the result has no text of its own, the
+ * structured fields that came with it are kept as JSON text: an image
+ * block's `_meta` and the result's `structuredContent`. Otherwise the model
+ * would get a bare image with no URL, caption, or dimensions.
+ */
+export function nativeToolResultContent(result: Pick<NativeCallResult, 'content' | 'structuredContent'>): ContentPart[] {
+  const parts: ContentPart[] = []
+  const metas: unknown[] = []
+  for (const block of result.content) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push({ type: 'text', text: block.text })
+      continue
+    }
+    if (block.type === 'image' && typeof block.data === 'string' && block.data !== '' && typeof block.mimeType === 'string') {
+      parts.push({ type: 'image', data: block.data, mimeType: block.mimeType })
+      if (isNonEmptyRecord(block._meta)) metas.push(block._meta)
+      continue
+    }
+    if (block.type === 'resource' && isNonEmptyRecord(block.resource) && typeof block.resource.text === 'string') {
+      parts.push({ type: 'text', text: block.resource.text })
+      continue
+    }
+    if (block.type === 'resource_link' && typeof block.uri === 'string') {
+      parts.push({ type: 'text', text: `[resource_link ${block.uri}]` })
+      continue
+    }
+    parts.push({ type: 'text', text: `[${block.type} content]` })
+  }
+  const hasText = result.content.some((block) => block.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
+  if (!hasText) {
+    for (const meta of metas) parts.push({ type: 'text', text: JSON.stringify(meta) })
+    if (result.structuredContent !== undefined && result.structuredContent !== null) {
+      parts.push({ type: 'text', text: JSON.stringify(result.structuredContent) })
+    }
+  }
+  return parts
+}
+
+function isNonEmptyRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && Object.keys(value as object).length > 0
 }
 
 /** Tools cannot be unregistered; withdrawing re-registers them hidden. */
