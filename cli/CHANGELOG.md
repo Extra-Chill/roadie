@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.92.0] - 2026-12-02
+
+### Added
+- persisted global default in /verbosity, one resolution order, collapsed as built-in default
+
 ## [0.91.2] - 2026-12-02
 
 ### Fixed
