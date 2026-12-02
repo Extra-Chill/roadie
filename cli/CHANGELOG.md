@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.93.1] - 2026-12-02
+
+### Fixed
+- pass native MCP image content through to the model
+
 ## [0.93.0] - 2026-12-02
 
 ### Added
