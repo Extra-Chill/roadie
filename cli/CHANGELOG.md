@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.91.2] - 2026-12-02
+
+### Fixed
+- keep built-in person MCP tools across token rotation
+
 ## [0.91.1] - 2026-12-02
 
 ### Changed
