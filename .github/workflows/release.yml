@@ -41,4 +41,8 @@ jobs:
     uses: Extra-Chill/homeboy-action/.github/workflows/release.yml@v2
     with:
       dry-run: ${{ inputs.dry-run || false }}
+      # Refresh the Roadie pin in wp-coding-agents on release instead of
+      # waiting for its hourly cron (#500).
+      dispatch-repo: Extra-Chill/wp-coding-agents
+      dispatch-event: upstream-released
     secrets: inherit
