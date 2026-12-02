@@ -22,6 +22,7 @@ import {
   injectionGuardSessionPatterns,
   injectionGuardWildcardMatch,
   nativeMcpToolName,
+  nativeToolResultContent,
   runNativeToolCall,
   type NativeToolAsk,
 } from './roadie-extension.js'
@@ -415,6 +416,102 @@ describe('native MCP tool names', () => {
     expect(nativeMcpToolName('rpm_abc123def456_wordpress', 'search')).toBe('mcp__rpm_abc123def456_wordpress__search')
     // Non-alphanumerics fold to _, like Pi's own naming.
     expect(nativeMcpToolName('srv', 'buy-plan')).toBe('mcp__srv__buy_plan')
+  })
+})
+
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR9sAAAAASUVORK5CYII='
+
+describe('native MCP tool result content (#498)', () => {
+  test('passes image blocks through as image parts next to their text', () => {
+    const fields = { url: 'https://cdn.example.test/flyer.jpg', caption: 'Doors at 7', slide_count: 2 }
+    expect(nativeToolResultContent({
+      content: [
+        { type: 'image', data: PNG, mimeType: 'image/png', _meta: fields },
+        { type: 'text', text: JSON.stringify(fields) },
+      ],
+    })).toEqual([
+      { type: 'image', data: PNG, mimeType: 'image/png' },
+      { type: 'text', text: JSON.stringify(fields) },
+    ])
+  })
+
+  test('keeps an image block\'s _meta and structuredContent as text when no text came with it', () => {
+    expect(nativeToolResultContent({
+      content: [{ type: 'image', data: PNG, mimeType: 'image/jpeg', _meta: { url: 'https://cdn.example.test/a.jpg', width: 1080 } }],
+      structuredContent: { permalink: 'https://www.example.test/p/abc/' },
+    })).toEqual([
+      { type: 'image', data: PNG, mimeType: 'image/jpeg' },
+      { type: 'text', text: '{"url":"https://cdn.example.test/a.jpg","width":1080}' },
+      { type: 'text', text: '{"permalink":"https://www.example.test/p/abc/"}' },
+    ])
+  })
+
+  test('does not duplicate structuredContent when the server already sent text', () => {
+    expect(nativeToolResultContent({
+      content: [{ type: 'text', text: '{"ok":true}' }],
+      structuredContent: { ok: true },
+    })).toEqual([{ type: 'text', text: '{"ok":true}' }])
+  })
+
+  test('keeps resource text and links, and labels blocks Pi cannot show', () => {
+    expect(nativeToolResultContent({
+      content: [
+        { type: 'resource', resource: { uri: 'file:///a.txt', text: 'hello' } },
+        { type: 'resource_link', uri: 'https://example.test/doc', name: 'doc' },
+        { type: 'audio', data: 'AAAA', mimeType: 'audio/wav' },
+        { type: 'image', data: '', mimeType: 'image/png' },
+        { type: 'text', text: 'done' },
+      ],
+    })).toEqual([
+      { type: 'text', text: 'hello' },
+      { type: 'text', text: '[resource_link https://example.test/doc]' },
+      { type: 'text', text: '[audio content]' },
+      { type: 'text', text: '[image content]' },
+      { type: 'text', text: 'done' },
+    ])
+  })
+
+  test('a registered native tool returns the image to the model, not "[image content]"', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-mcp-image-'))
+    const file = path.join(directory, 'mcp.json')
+    const server = 'rpm_abc123def456_extrachill'
+    const toolName = nativeMcpToolName(server, 'ability-call')
+    fs.writeFileSync(file, JSON.stringify({ [server]: { url: 'https://example.com/mcp', headers: { Authorization: 'Bearer A' }, enabled: true } }))
+    const fields = { url: 'https://cdn.example.test/flyer.jpg', final_url: 'https://cdn.example.test/flyer.jpg?x=1', caption: 'Doors at 7' }
+    const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
+      const request = JSON.parse(init.body as string)
+      const result = request.method === 'server/discover'
+        ? { supportedVersions: ['2026-07-28'] }
+        : request.method === 'tools/list'
+          ? { tools: [{ name: 'ability-call', inputSchema: { type: 'object', properties: {} } }] }
+          : { content: [{ type: 'image', data: PNG, mimeType: 'image/png', _meta: fields }, { type: 'text', text: JSON.stringify(fields) }] }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }))
+    })
+    const handlers = new Map<string, (event: { systemPrompt: string }) => Promise<unknown>>()
+    type Tool = { name: string; execute: (...args: any[]) => Promise<unknown> }
+    const tools = new Map<string, Tool>()
+    vi.stubEnv('ROADIE_PI_MCP_FILE', file)
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      roadieExtension({
+        on: (name: string, handler: (event: { systemPrompt: string }) => Promise<unknown>) => handlers.set(name, handler),
+        getAllTools: () => [...tools.values()],
+        registerTool: vi.fn((tool: Tool) => tools.set(tool.name, tool)),
+        unregisterMcpServer: vi.fn(),
+        registerMcpServer: vi.fn(),
+      } as unknown as Parameters<typeof roadieExtension>[0])
+      await handlers.get('before_agent_start')!({ systemPrompt: '' })
+      const output = await tools.get(toolName)!.execute('call', {}, undefined, undefined, { ui: {} }) as { content: Array<Record<string, unknown>> }
+      expect(output.content).toEqual([
+        { type: 'image', data: PNG, mimeType: 'image/png' },
+        { type: 'text', text: JSON.stringify(fields) },
+      ])
+      expect(JSON.stringify(output.content)).not.toContain('[image content]')
+    } finally {
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 
