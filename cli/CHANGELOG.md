@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.93.0] - 2026-12-02
+
+### Added
+- one-line card, and runs under three steps show as plain lines
+
 ## [0.92.1] - 2026-12-02
 
 ### Fixed
