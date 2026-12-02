@@ -10,6 +10,7 @@ import type { ExtensionContext, SessionBeforeCompactEvent, SessionBeforeCompactR
 import roadieExtension from './roadie-extension.js'
 import { decidePermission } from './backend.js'
 import {
+  BUILTIN_RECONNECT_TIMING,
   FORM_TITLE,
   MAX_FORM_ROUNDS,
   ROADIE_INJECTION_GUARD_DIR_ENV,
@@ -217,6 +218,124 @@ describe('person MCP token rotation between turns', () => {
       await expect(call()).resolves.toMatchObject({ content: [{ text: 'found' }] })
       expect(calls).toEqual(['Bearer A', 'Bearer B', 'Bearer C'])
     } finally {
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('person MCP token rotation on the built-in client (#490)', () => {
+  // Pi's built-in MCP, as it behaves: a re-registered config is handled
+  // asynchronously, hiding the server's tools until the new connection lists them.
+  function fakeBuiltinPi(reconnectMs: number) {
+    const handlers = new Map<string, (event: { systemPrompt: string }) => Promise<unknown>>()
+    const exposure = new Map<string, string>()
+    const configs: Array<Record<string, unknown>> = []
+    const registerMcpServer = vi.fn((name: string, config: Record<string, unknown>) => {
+      configs.push(config)
+      const toolName = nativeMcpToolName(name, 'extrachill_ability_call')
+      setTimeout(() => {
+        const reconnect = exposure.has(toolName)
+        if (reconnect) exposure.set(toolName, 'hidden')
+        setTimeout(() => exposure.set(toolName, 'direct'), reconnect ? reconnectMs : 0)
+      }, 0)
+    })
+    const pi = {
+      on: (name: string, handler: (event: { systemPrompt: string }) => Promise<unknown>) => handlers.set(name, handler),
+      getAllTools: () => [...exposure].map(([name, value]) => ({ name, exposure: value })),
+      registerTool: vi.fn(),
+      registerMcpServer,
+      unregisterMcpServer: vi.fn(),
+    }
+    const turn = () => handlers.get('before_agent_start')!({ systemPrompt: '' })
+    const visible = () => pi.getAllTools().filter((tool) => tool.exposure !== 'hidden').map((tool) => tool.name)
+    return { pi, turn, visible, configs, registerMcpServer }
+  }
+
+  test('a rotated token reconnects before the run starts and does not rediscover', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-mcp-builtin-'))
+    const file = path.join(directory, 'mcp.json')
+    const server = 'rpm_34273144a2e9_extrachill'
+    const toolName = nativeMcpToolName(server, 'extrachill_ability_call')
+    const writeConfig = (token: string, url = 'https://example.com/mcp') => fs.writeFileSync(file, JSON.stringify({
+      [server]: { url, headers: { Authorization: `Bearer ${token}` }, enabled: true },
+    }))
+    // The WordPress MCP adapter rejects server/discover without a session.
+    const discovers: string[] = []
+    const fetchMock = vi.fn(async (url: unknown) => {
+      discovers.push(String(url))
+      return new Response('{}', { status: 400 })
+    })
+    vi.stubEnv('ROADIE_PI_MCP_FILE', file)
+    vi.stubGlobal('fetch', fetchMock)
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const { pi, turn, visible, configs, registerMcpServer } = fakeBuiltinPi(120)
+      writeConfig('A')
+      roadieExtension(pi as unknown as Parameters<typeof roadieExtension>[0])
+      await turn()
+      await vi.waitFor(() => expect(visible()).toEqual([toolName]))
+      expect(discovers).toEqual(['https://example.com/mcp'])
+
+      for (const token of ['B', 'C']) {
+        writeConfig(token)
+        await turn()
+        // The run starts only once the reconnected tools are callable again.
+        expect(visible()).toEqual([toolName])
+      }
+      expect(configs.map((config) => (config.headers as Record<string, string>).Authorization)).toEqual(['Bearer A', 'Bearer B', 'Bearer C'])
+      expect(pi.unregisterMcpServer).not.toHaveBeenCalled()
+      expect(discovers).toEqual(['https://example.com/mcp'])
+
+      // A new endpoint is probed again.
+      writeConfig('D', 'https://example.com/new-mcp')
+      await turn()
+      expect(visible()).toEqual([toolName])
+      expect(registerMcpServer).toHaveBeenCalledTimes(4)
+      expect(discovers).toEqual(['https://example.com/mcp', 'https://example.com/new-mcp'])
+
+      // An unchanged config is left alone.
+      await turn()
+      expect(registerMcpServer).toHaveBeenCalledTimes(4)
+    } finally {
+      errors.mockRestore()
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('a server that never comes back delays the run by the timeout only', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-mcp-builtin-'))
+    const file = path.join(directory, 'mcp.json')
+    const server = 'rpm_34273144a2e9_extrachill'
+    const toolName = nativeMcpToolName(server, 'extrachill_ability_call')
+    const writeConfig = (token: string) => fs.writeFileSync(file, JSON.stringify({
+      [server]: { url: 'https://example.com/mcp', headers: { Authorization: `Bearer ${token}` }, enabled: true },
+    }))
+    const timing = { ...BUILTIN_RECONNECT_TIMING }
+    Object.assign(BUILTIN_RECONNECT_TIMING, { teardownGraceMs: 100, reconnectTimeoutMs: 200 })
+    vi.stubEnv('ROADIE_PI_MCP_FILE', file)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 401 })))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const { pi, turn, visible } = fakeBuiltinPi(60_000)
+      writeConfig('A')
+      roadieExtension(pi as unknown as Parameters<typeof roadieExtension>[0])
+      await turn()
+      await vi.waitFor(() => expect(visible()).toEqual([toolName]))
+      writeConfig('B')
+      const started = Date.now()
+      await turn()
+      const waited = Date.now() - started
+      expect(waited).toBeGreaterThanOrEqual(150)
+      expect(waited).toBeLessThan(2000)
+      expect(visible()).toEqual([])
+      expect(errors.mock.calls.flat().join('\n')).toContain('tools not back 200ms after reconnecting')
+    } finally {
+      Object.assign(BUILTIN_RECONNECT_TIMING, timing)
+      errors.mockRestore()
       vi.unstubAllGlobals()
       vi.unstubAllEnvs()
       fs.rmSync(directory, { recursive: true, force: true })
