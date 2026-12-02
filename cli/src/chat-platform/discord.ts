@@ -17,6 +17,14 @@ import { pendingFileUploadContexts, showFileUploadButton } from '../commands/fil
 import { DiscordOperationError } from '../errors.js'
 import { rewriteDiscordMentions } from '../discord-mentions.js'
 import type { ChatThread } from './types.js'
+import { createDiscordActivityCards } from '../activity-cards.js'
+
+/** The bot's display name where the conversation lives, for activity card headers. */
+function botDisplayName(channel: ThreadChannel | TextChannel | DMChannel | PartialDMChannel): string | undefined {
+  const guildMe = 'guild' in channel ? channel.guild?.members.me?.displayName : undefined
+  const user = channel.client.user
+  return guildMe || user?.displayName || user?.username || undefined
+}
 
 function flagsFor(notify: boolean | undefined): number {
   return notify ? NOTIFY_MESSAGE_FLAGS : SILENT_MESSAGE_FLAGS
@@ -26,6 +34,10 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
   return {
     platform: 'discord',
     capabilities: { rename: true, typing: true },
+    activityCards: createDiscordActivityCards(thread),
+    get agentName() {
+      return botDisplayName(thread)
+    },
     footerMentionUserId: (sessionUserId) => resolveThreadFooterMentionUserId({ thread, sessionUserId }),
     interactions: {
       permission: (input) => showPermissionButtons({ thread, ...input }),
@@ -170,6 +182,10 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
     platform: 'discord',
     capabilities: { rename: false, typing: true },
     interactions: base.interactions,
+    activityCards: createDiscordActivityCards(channel),
+    get agentName() {
+      return botDisplayName(channel)
+    },
     footerMentionUserId: async (sessionUserId) => {
       const botUserId = channel.client.user?.id
       return sessionUserId && sessionUserId !== botUserId ? sessionUserId : undefined

@@ -123,6 +123,20 @@ export const part_messages = sqliteCore.sqliteTable('part_messages', {
   created_at: datetime('created_at').default(orm.sql`CURRENT_TIMESTAMP`),
 })
 
+// Activity cards (`collapsed` verbosity): one Components V2 message per run of
+// tool/thinking parts. The snapshot outlives the run so Expand/Collapse can
+// re-render the card later; keyed by the card's message id.
+export const activity_cards = sqliteCore.sqliteTable('activity_cards', {
+  message_id: sqliteCore.text('message_id').primaryKey().notNull(),
+  thread_id: sqliteCore.text('thread_id').notNull(),
+  snapshot_json: sqliteCore.text('snapshot_json').notNull(),
+  expanded: sqliteCore.integer('expanded', { mode: 'boolean' }).notNull().default(false),
+  created_at: datetime('created_at').default(orm.sql`CURRENT_TIMESTAMP`),
+  updated_at: datetime('updated_at').default(orm.sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
+}, (table) => [
+  sqliteCore.index('activity_cards_created_at_idx').on(table.created_at),
+])
+
 export const bot_tokens = sqliteCore.sqliteTable('bot_tokens', {
   app_id: sqliteCore.text('app_id').primaryKey().notNull(),
   token: sqliteCore.text('token').notNull(),
@@ -260,9 +274,12 @@ export const session_agents = sqliteCore.sqliteTable('session_agents', {
   created_at: datetime('created_at').default(orm.sql`CURRENT_TIMESTAMP`),
 })
 
+/** Every channel verbosity level, in the order `/verbosity` and docs list them. */
+export const VERBOSITY_LEVELS = ['tools_and_text', 'collapsed', 'text_and_essential_tools', 'text_only'] as const
+
 export const channel_verbosity = sqliteCore.sqliteTable('channel_verbosity', {
   channel_id: sqliteCore.text('channel_id').primaryKey().notNull().references(() => channel_directories.channel_id, { onUpdate: 'cascade' }),
-  verbosity: sqliteCore.text('verbosity', { enum: ['tools_and_text', 'text_and_essential_tools', 'text_only'] }).notNull().default('tools_and_text'),
+  verbosity: sqliteCore.text('verbosity', { enum: VERBOSITY_LEVELS }).notNull().default('tools_and_text'),
   updated_at: datetime('updated_at').default(orm.sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
 })
 
@@ -411,6 +428,7 @@ export const relations = defineRelations({
   thread_queue_items,
   session_events,
   part_messages,
+  activity_cards,
   bot_tokens,
   bot_api_keys,
   thread_workspaces,

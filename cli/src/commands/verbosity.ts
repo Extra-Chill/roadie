@@ -2,6 +2,8 @@
 // Shows a dropdown to set output verbosity level for sessions in a channel.
 // 'text_and_essential_tools' (default): shows text and essential tools (edits, custom MCP tools)
 // 'tools_and_text': shows all output including tool executions
+// 'collapsed': text replies stay; each run of tool/thinking parts between
+//   replies becomes one expandable activity card
 // 'text_only': only shows text responses
 
 import {
@@ -33,6 +35,11 @@ const VERBOSITY_OPTIONS: Array<{
     value: 'tools_and_text',
     label: 'Tools and text',
     description: 'All output including tool executions and status messages',
+  },
+  {
+    value: 'collapsed',
+    label: 'Collapsed',
+    description: 'Text + one expandable activity card per run of tools.',
   },
   {
     value: 'text_and_essential_tools',

@@ -197,6 +197,7 @@ import {
 } from './ingress-input.js'
 import { cleanupPendingUiForThread, pendingPermissions } from './pending-ui.js'
 import { isEssentialToolPart } from './essential-tools.js'
+import { ActivityCardController, describeActivityPart, type ActivityEntry } from './activity-card.js'
 import { resolveAutoThreadRename } from './thread-name.js'
 import {
   delay,
@@ -271,6 +272,9 @@ export class ThreadSessionRuntime {
   private readonly interactiveUi: InteractiveUi
   // Local per-thread message queue (persistence, drain, question handoff).
   private readonly messageQueue: MessageQueue
+  // `collapsed` verbosity: the open activity card for the current run of
+  // tool/thinking parts (#488).
+  private readonly activity: ActivityCardController
 
   // Notification throttles for retry/context notices.
   private lastDisplayedContextPercentage = 0
@@ -342,6 +346,10 @@ export class ThreadSessionRuntime {
     this.appId = opts.appId
     this.thread = opts.thread ?? opts.chat
     this.chat = opts.chat ?? createDiscordChatThread(opts.thread)
+    this.activity = new ActivityCardController({
+      chat: this.chat,
+      agentName: () => this.chat.agentName || 'Roadie',
+    })
     this.sentPartIdsBootstrap = this.bootstrapSentPartIds().catch((error) => {
       logger.warn(
         `[PART BOOTSTRAP] Failed to load sent part ids for thread ${this.threadId}:`,
@@ -733,6 +741,7 @@ export class ThreadSessionRuntime {
     // action buttons, file uploads, html actions).
     cleanupPendingUiForThread(this.thread.id)
     this.chat.interactions.dispose()
+    this.activity.dispose()
   }
 
   private compactEventForEventBuffer(
@@ -1216,6 +1225,13 @@ export class ThreadSessionRuntime {
         return { ...t, sentPartIds: newIds }
       })
     }
+    // The thinking line sits in an activity card: drop it there and let the
+    // normal flush post the text.
+    if (this.activity.has(part.id)) {
+      this.activity.remove(part.id)
+      unmark()
+      return
+    }
     const db = await getDb()
     const row = await db.query.part_messages.findFirst({
       where: { part_id: part.id },
@@ -1401,6 +1417,17 @@ export class ThreadSessionRuntime {
         return
       }
     }
+    if (verbosity === 'collapsed' && part.kind !== 'text') {
+      const line = formatPart(part)
+      if (!line.trim()) return
+      await this.addActivityEntry({
+        key: part.id,
+        partId: part.id,
+        entry: { line, ...describeActivityPart(part), step: true },
+        repulseTyping,
+      })
+      return
+    }
 
     const formatted = formatPart(part)
     const quote =
@@ -1423,6 +1450,8 @@ export class ThreadSessionRuntime {
       newIds.add(part.id)
       return { ...t, sentPartIds: newIds }
     })
+    // A text reply closes the open activity card; the next run opens a new one.
+    await this.activity.settle()
 
     const kind = sessionPartKind(part)
     const sendResult = await this.chat.sendPart(content, {
@@ -1446,6 +1475,42 @@ export class ThreadSessionRuntime {
     }
     this.lastSentPartKind = kind
     await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.thread.id })
+    if (repulseTyping) {
+      this.typing.requestTypingRepulse()
+    }
+  }
+
+  /**
+   * `collapsed` verbosity: add a line to the open activity card instead of
+   * posting it as its own message. With `partId`, the part is marked sent
+   * and mapped to the card message like any posted part.
+   */
+  private async addActivityEntry({
+    key,
+    partId,
+    entry,
+    repulseTyping = true,
+  }: {
+    key: string
+    partId?: string
+    entry: ActivityEntry
+    repulseTyping?: boolean
+  }): Promise<void> {
+    if (this.activity.has(key)) return
+    if (partId) {
+      if (this.state?.sentPartIds.has(partId)) return
+      threadState.updateThread(this.threadId, (t) => {
+        const newIds = new Set(t.sentPartIds)
+        newIds.add(partId)
+        return { ...t, sentPartIds: newIds }
+      })
+    }
+    const messageId = await this.activity.add(key, entry)
+    // The card is its own message: the next text needs no blank lead line.
+    this.lastSentPartKind = undefined
+    if (partId && messageId) {
+      await setPartMessage({ partId, messageId, threadId: this.thread.id })
+    }
     if (repulseTyping) {
       this.typing.requestTypingRepulse()
     }
@@ -1728,7 +1793,16 @@ export class ThreadSessionRuntime {
 
       if (part.subagent && !this.state?.sentPartIds.has(part.id)) {
         const taskDisplay = formatTaskToolTitle(part)
-        if (taskDisplay && (await this.getVerbosity()) !== 'text_only') {
+        const taskVerbosity = await this.getVerbosity()
+        if (taskDisplay && taskVerbosity === 'collapsed') {
+          await this.addActivityEntry({
+            key: part.id,
+            partId: part.id,
+            entry: { line: taskDisplay, ...describeActivityPart(part), step: true },
+          })
+          return
+        }
+        if (taskDisplay && taskVerbosity !== 'text_only') {
           threadState.updateThread(this.threadId, (t) => {
             const newIds = new Set(t.sentPartIds)
             newIds.add(part.id)
@@ -1846,6 +1920,14 @@ export class ThreadSessionRuntime {
             return ` (${pct.toFixed(1)}%)`
           })()
           const chunk = asSubtext(`${STATUS_PREFIX}${part.tool} returned ${formattedTokens} tokens${percentageSuffix}`)
+          if (await this.getVerbosity() === 'collapsed') {
+            await this.addActivityEntry({
+              key: `large-output:${part.id}`,
+              entry: { line: chunk, kind: 'status', step: false },
+              repulseTyping: false,
+            })
+            return
+          }
           const largeOutputResult = await this.chat.sendNotice(chunk)
           if (largeOutputResult instanceof Error) {
             discordLogger.error('Failed to send large output notice:', largeOutputResult)
@@ -1903,6 +1985,14 @@ export class ThreadSessionRuntime {
 
     const content = formatPart(part, subtaskInfo.label)
     if (!content.trim() || this.state?.sentPartIds.has(part.id)) {
+      return
+    }
+    if (verbosity === 'collapsed') {
+      await this.addActivityEntry({
+        key: part.id,
+        partId: part.id,
+        entry: { line: content, ...describeActivityPart(part), step: true },
+      })
       return
     }
     const kind = sessionPartKind(part)
@@ -1969,6 +2059,7 @@ export class ThreadSessionRuntime {
 
       // The run ended; anything still marked pending was taken or dropped.
       this.clearPendingDeliveries()
+      await this.activity.settle()
       const shouldDrainQueuedMessages = doesLatestUserTurnHaveNaturalCompletion({
         events: this.eventBuffer,
         sessionId: idleSessionId,
@@ -2079,6 +2170,8 @@ export class ThreadSessionRuntime {
       repulseTyping: false,
     })
     await this.unquoteFinalTextPart()
+    // A run that ends on tools still settles its activity card.
+    await this.activity.settle()
 
     await this.maybeNotifyPromptCacheClear({
       sessionId,
@@ -2158,6 +2251,7 @@ export class ThreadSessionRuntime {
       formatSessionErrorFromProps(event.error),
     )
     logger.error(`Sending error to thread: ${errorMessage}`)
+    await this.activity.settle()
     await this.chat.sendMessage(`✗ session error: ${errorMessage}`, { notify: true })
     await this.persistEventBufferDebounced.flush()
 

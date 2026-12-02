@@ -317,7 +317,7 @@ The most common Discord slash commands (Slack exposes the session commands throu
 | `/off`, `/on` | Pause or resume replies in this conversation; paused messages remain context |
 | `/channel bind\|behavior\|unbind` | Enable a channel, change its response behavior, or stop responses while keeping history; see [Application bindings](docs/application-bindings.md) |
 | `/tasks [all]` | List scheduled tasks; optionally include completed, cancelled and failed tasks |
-| `/verbosity` | Set channel output verbosity |
+| `/verbosity` | Set channel output verbosity: `tools_and_text`, `collapsed` (one expandable activity card per run of tools), `text_and_essential_tools` or `text_only`; see [Essential tool filtering](docs/essential-tools-filtering.md) |
 | `/session-id` | Show the current session ID |
 | `/remove-project` | Remove Discord channels for a project |
 | `/fork [prompt] [from] [channel]` | Branch the session into a new thread; the original keeps running |

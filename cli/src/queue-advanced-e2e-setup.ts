@@ -967,6 +967,7 @@ export function setupQueueAdvancedSuite({
   restrictExternalDirectories = false,
   extraMatchers = [],
   isolateShellsUser,
+  verbosity = 'tools_and_text',
 }: {
   channelId: string
   channelName: string
@@ -984,6 +985,8 @@ export function setupQueueAdvancedSuite({
   // (or CAP_SETUID/CAP_SETGID), setpriv, and an existing user; callers gate on
   // that before enabling it.
   isolateShellsUser?: string
+  // Channel verbosity the suite runs under.
+  verbosity?: VerbosityLevel
 }): QueueAdvancedContext {
   const ctx: QueueAdvancedContext = {
     directories: undefined as unknown as ReturnType<typeof createRunDirectories>,
@@ -1084,9 +1087,9 @@ export function setupQueueAdvancedSuite({
       directory: ctx.directories.projectDirectory,
       channelType: 'text',
     })
-    await setChannelVerbosity(channelId, 'tools_and_text')
+    await setChannelVerbosity(channelId, verbosity)
     const channelVerbosity = await getChannelVerbosity(channelId)
-    expect(channelVerbosity).toBe('tools_and_text')
+    expect(channelVerbosity).toBe(verbosity)
 
     ctx.botClient = createDiscordJsClient({ restUrl: ctx.discord.restUrl })
     await startDiscordBot({
