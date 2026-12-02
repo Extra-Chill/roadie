@@ -330,7 +330,7 @@ export function buildStaticSlashCommands() {
       .toJSON(),
     new SlashCommandBuilder()
       .setName('verbosity')
-      .setDescription(truncateCommandDescription('Set output verbosity for this channel'))
+      .setDescription(truncateCommandDescription('Show or set output verbosity for this channel or globally'))
       .setDMPermission(false)
       .toJSON(),
     new SlashCommandBuilder()

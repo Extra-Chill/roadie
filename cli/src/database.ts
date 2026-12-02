@@ -766,12 +766,29 @@ export async function setThreadWorkingDirectory({
   ] as const)
 }
 
-export async function getChannelVerbosity(channelId: string): Promise<VerbosityLevel> {
+/** Where a channel's effective verbosity comes from, highest priority first. */
+export type VerbositySource = 'policy' | 'channel' | 'global' | 'default'
+
+/**
+ * Resolve a channel's verbosity: channel policy (thread → channel → category
+ * → "*") > `/verbosity` channel override > `/verbosity` global default >
+ * `--verbosity` flag / built-in default.
+ */
+export async function resolveChannelVerbosity(
+  channelId: string,
+): Promise<{ level: VerbosityLevel; source: VerbositySource }> {
   const fromPolicy = channelPolicyOverrides(channelId).verbosity
-  if (fromPolicy) return fromPolicy
+  if (fromPolicy) return { level: fromPolicy, source: 'policy' }
   const db = await getDb()
   const row = await db.query.channel_verbosity.findFirst({ where: { channel_id: channelId } })
-  return row?.verbosity ?? store.getState().defaultVerbosity
+  if (row) return { level: row.verbosity, source: 'channel' }
+  const global = await getGlobalVerbosity()
+  if (global) return { level: global, source: 'global' }
+  return { level: store.getState().defaultVerbosity, source: 'default' }
+}
+
+export async function getChannelVerbosity(channelId: string): Promise<VerbosityLevel> {
+  return (await resolveChannelVerbosity(channelId)).level
 }
 
 export async function setChannelVerbosity(channelId: string, verbosity: VerbosityLevel) {
@@ -779,6 +796,23 @@ export async function setChannelVerbosity(channelId: string, verbosity: Verbosit
   await db.insert(schema.channel_verbosity)
     .values({ channel_id: channelId, verbosity })
     .onConflictDoUpdate({ target: schema.channel_verbosity.channel_id, set: { verbosity, updated_at: new Date() } })
+}
+
+export async function clearChannelVerbosity(channelId: string) {
+  const db = await getDb()
+  await db.delete(schema.channel_verbosity).where(orm.eq(schema.channel_verbosity.channel_id, channelId))
+}
+
+export async function getGlobalVerbosity(): Promise<VerbosityLevel | undefined> {
+  const db = await getDb()
+  return (await db.query.global_verbosity.findFirst({ where: { id: 1 } }))?.verbosity
+}
+
+export async function setGlobalVerbosity(verbosity: VerbosityLevel) {
+  const db = await getDb()
+  await db.insert(schema.global_verbosity)
+    .values({ id: 1, verbosity })
+    .onConflictDoUpdate({ target: schema.global_verbosity.id, set: { verbosity, updated_at: new Date() } })
 }
 
 export async function getChannelDirectory(channelId: string): Promise<{ directory: string } | undefined> {

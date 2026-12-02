@@ -1,9 +1,12 @@
 // /verbosity command.
-// Shows a dropdown to set output verbosity level for sessions in a channel.
-// 'text_and_essential_tools' (default): shows text and essential tools (edits, custom MCP tools)
+// Shows the effective verbosity for this channel and where it comes from, and
+// sets it at two scopes: this channel, or the global default.
+// Resolution: channel policy > channel override > global default >
+// --verbosity flag > built-in default (`collapsed`).
 // 'tools_and_text': shows all output including tool executions
-// 'collapsed': text replies stay; each run of tool/thinking parts between
-//   replies becomes one expandable activity card
+// 'collapsed' (built-in default): text replies stay; each run of tool/thinking
+//   parts between replies becomes one expandable activity card
+// 'text_and_essential_tools': shows text and essential tools (edits, custom MCP tools)
 // 'text_only': only shows text responses
 
 import {
@@ -16,11 +19,14 @@ import {
   type ThreadChannel,
 } from 'discord.js'
 import {
-  getChannelVerbosity,
+  clearChannelVerbosity,
+  getGlobalVerbosity,
+  resolveChannelVerbosity,
   setChannelVerbosity,
+  setGlobalVerbosity,
+  type VerbositySource,
   type VerbosityLevel,
 } from '../database.js'
-import { getDb } from '../db.js'
 import { store } from '../store.js'
 import { createLogger, LogPrefix } from '../logger.js'
 
@@ -70,26 +76,74 @@ function resolveChannelId(channel: ChatInputCommandInteraction['channel']): stri
   return channel.id
 }
 
-/**
- * Check if there is a per-channel verbosity override in the DB.
- * Returns the override value if it exists, null otherwise.
- */
-async function getChannelVerbosityOverride(
-  channelId: string,
-): Promise<VerbosityLevel | null> {
-  const db = await getDb()
-  const row = await db.query.channel_verbosity.findFirst({
-    where: { channel_id: channelId },
-  })
-  if (row?.verbosity) {
-    return row.verbosity
+const CHANNEL_SELECT_PREFIX = 'verbosity_select:channel:'
+const GLOBAL_SELECT_ID = 'verbosity_select:global'
+/** Channel menu value that removes the channel override. */
+const INHERIT_VALUE = 'inherit'
+
+const SOURCE_LABELS: Record<VerbositySource, string> = {
+  policy: 'channel policy',
+  channel: 'channel override',
+  global: 'global default',
+  default: 'built-in default',
+}
+
+function describeLevel(level: VerbosityLevel): string {
+  return VERBOSITY_OPTIONS.find((o) => o.value === level)?.description || ''
+}
+
+async function verbosityPanel(channelId: string) {
+  const { level, source } = await resolveChannelVerbosity(channelId)
+  const global = await getGlobalVerbosity()
+  const globalLevel = global ?? store.getState().defaultVerbosity
+
+  const channelMenu = new StringSelectMenuBuilder()
+    .setCustomId(`${CHANNEL_SELECT_PREFIX}${channelId}`)
+    .setPlaceholder('This channel')
+    .addOptions([
+      ...VERBOSITY_OPTIONS.map((opt) => ({
+        label: `This channel: ${opt.label}`,
+        value: opt.value,
+        description: opt.description,
+        default: source === 'channel' && opt.value === level,
+      })),
+      {
+        label: 'This channel: follow global default',
+        value: INHERIT_VALUE,
+        description: 'Remove this channel\'s override.',
+        default: source === 'global' || source === 'default',
+      },
+    ])
+  const globalMenu = new StringSelectMenuBuilder()
+    .setCustomId(GLOBAL_SELECT_ID)
+    .setPlaceholder('Global default')
+    .addOptions(VERBOSITY_OPTIONS.map((opt) => ({
+      label: `Global default: ${opt.label}`,
+      value: opt.value,
+      description: opt.description,
+      default: opt.value === globalLevel,
+    })))
+
+  const lines = [
+    '**Verbosity**',
+    `Current here: \`${level}\` (${SOURCE_LABELS[source]})`,
+    `Global default: \`${globalLevel}\`${global ? '' : ' (built-in)'}`,
+  ]
+  if (source === 'policy') {
+    lines.push('-# Channel policy (channels.yaml) sets this channel and wins over /verbosity.')
   }
-  return null
+  return {
+    content: lines.join('\n'),
+    components: [
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(channelMenu),
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(globalMenu),
+    ],
+  }
 }
 
 /**
- * Handle the /verbosity slash command.
- * Shows a dropdown with the current verbosity level and available options.
+ * Handle the /verbosity slash command: show the effective level and its
+ * source, with one menu for this channel and one for the global default.
  */
 export async function handleVerbosityCommand({
   command,
@@ -108,72 +162,63 @@ export async function handleVerbosityCommand({
     return
   }
 
-  const override = await getChannelVerbosityOverride(channelId)
-  const currentLevel = override || store.getState().defaultVerbosity
-  const source = override ? 'channel override' : 'global default'
-
-  const options = VERBOSITY_OPTIONS.map((opt) => ({
-    label: opt.label,
-    value: opt.value,
-    description: opt.description,
-    default: opt.value === currentLevel,
-  }))
-
-  const selectMenu = new StringSelectMenuBuilder()
-    .setCustomId(`verbosity_select:${channelId}`)
-    .setPlaceholder('Select verbosity level')
-    .addOptions(options)
-
-  const actionRow =
-    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu)
-
-  await command.reply({
-    content: `**Verbosity**\nCurrent: \`${currentLevel}\` (${source})`,
-    components: [actionRow],
-  })
+  await command.reply(await verbosityPanel(channelId))
 }
 
 /**
- * Handle the verbosity select menu interaction.
- * Sets the selected verbosity level for the channel.
+ * Handle a /verbosity menu selection: set or clear the channel override, or
+ * set the global default.
  */
 export async function handleVerbositySelectMenu(
   interaction: StringSelectMenuInteraction,
 ): Promise<void> {
-  const customId = interaction.customId
-  if (!customId.startsWith('verbosity_select:')) {
-    return
-  }
-
   // The interaction listener already acknowledged the selection (deferUpdate).
+  const customId = interaction.customId
+  const value = interaction.values[0]
+  if (!value) {
+    await interaction.editReply({ content: 'No level selected.', components: [] })
+    return
+  }
 
-  const channelId = customId.replace('verbosity_select:', '')
-  const level = interaction.values[0] as VerbosityLevel | undefined
-
-  if (!level) {
+  if (customId === GLOBAL_SELECT_ID) {
+    const level = VERBOSITY_OPTIONS.find((o) => o.value === value)?.value
+    if (!level) return
+    await setGlobalVerbosity(level)
+    verbosityLogger.log(`[VERBOSITY] Set global default to ${level}`)
     await interaction.editReply({
-      content: 'No level selected.',
+      content: `Global default verbosity set to \`${level}\`.\n${describeLevel(level)}\nApplies immediately to every channel without its own override or policy.`,
       components: [],
     })
     return
   }
 
-  const currentLevel = await getChannelVerbosity(channelId)
-  if (currentLevel === level) {
+  if (!customId.startsWith(CHANNEL_SELECT_PREFIX)) {
+    await interaction.editReply({ content: 'This menu is out of date. Run /verbosity again.', components: [] })
+    return
+  }
+  const channelId = customId.slice(CHANNEL_SELECT_PREFIX.length)
+
+  if (value === INHERIT_VALUE) {
+    await clearChannelVerbosity(channelId)
+    const { level, source } = await resolveChannelVerbosity(channelId)
+    verbosityLogger.log(`[VERBOSITY] Cleared channel ${channelId} override`)
     await interaction.editReply({
-      content: `Verbosity is already \`${level}\` for this channel.`,
+      content: `This channel now follows the ${SOURCE_LABELS[source]}: \`${level}\`.`,
       components: [],
     })
     return
   }
 
+  const level = VERBOSITY_OPTIONS.find((o) => o.value === value)?.value
+  if (!level) return
   await setChannelVerbosity(channelId, level)
   verbosityLogger.log(`[VERBOSITY] Set channel ${channelId} to ${level}`)
-
-  const description = VERBOSITY_OPTIONS.find((o) => o.value === level)?.description || ''
-
+  const { source } = await resolveChannelVerbosity(channelId)
+  const policyNote = source === 'policy'
+    ? '\n-# Channel policy (channels.yaml) still sets this channel, so the policy level applies.'
+    : ''
   await interaction.editReply({
-    content: `Verbosity set to \`${level}\` for this channel.\n${description}\nApplies immediately, including active sessions.`,
+    content: `Verbosity set to \`${level}\` for this channel.\n${describeLevel(level)}\nApplies immediately, including active sessions.${policyNote}`,
     components: [],
   })
 }
