@@ -173,7 +173,7 @@ type UiInputOptions = { signal?: AbortSignal }
 type RecoveryMessage = { role: string; content?: unknown; timestamp?: number; stopReason?: string }
 type ExtensionApi = {
   on(event: 'session_before_compact', handler: (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => Promise<SessionBeforeCompactResult | undefined>): void
-  getAllTools(): Array<{ name: string }>
+  getAllTools(): Array<{ name: string; exposure?: string }>
   sendUserMessage(content: string, options: { deliverAs: 'followUp' }): void
   on(event: 'context', handler: (event: { messages: RecoveryMessage[] }) => Promise<{ messages: RecoveryMessage[] }>): void
   on(event: 'message_end', handler: (event: { message: RecoveryMessage }) => Promise<{ message: RecoveryMessage } | undefined>): void
@@ -217,11 +217,12 @@ function readToolSchemas(): ToolSchema[] {
  * `mcp__<server>__<tool>` names, so Roadie's per-person permission scoping
  * applies unchanged, and form elicitation can be answered. Anything else —
  * discover failing (including method-not-found), a server without the
- * revision, stdio servers — keeps the built-in registration.
+ * revision, stdio servers — keeps the built-in registration. A URL whose
+ * discover failed is not probed again in this process (`noNative`).
  */
-async function syncMcpServers(pi: ExtensionApi, registered: Map<string, string>, native: Map<string, NativeRegistration>): Promise<void> {
+async function syncMcpServers(pi: ExtensionApi, registered: Map<string, string>, native: Map<string, NativeRegistration>, noNative: Set<string>): Promise<void> {
   // Serial: overlapping syncs (load, then an early run) must not double-register.
-  syncChain = syncChain.catch(() => {}).then(() => syncMcpServersOnce(pi, registered, native))
+  syncChain = syncChain.catch(() => {}).then(() => syncMcpServersOnce(pi, registered, native, noNative))
   try {
     await syncChain
   } catch {
@@ -230,7 +231,7 @@ async function syncMcpServers(pi: ExtensionApi, registered: Map<string, string>,
 }
 let syncChain: Promise<void> = Promise.resolve()
 
-async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, string>, native: Map<string, NativeRegistration>): Promise<void> {
+async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, string>, native: Map<string, NativeRegistration>, noNative: Set<string>): Promise<void> {
   const file = process.env['ROADIE_PI_MCP_FILE']
   if (!file) return
   let servers: Record<string, McpServerConfig> = {}
@@ -240,6 +241,9 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
     return
   }
   const version = process.env['ROADIE_VERSION'] || '0.0.0'
+  // Built-in servers re-registered with live tools: Pi hides their tools and
+  // reconnects, so the run waits for them to return (see waitForBuiltinTools).
+  const reconnecting: Array<{ name: string; tools: string[] }> = []
   for (const [name, config] of Object.entries(servers)) {
     const key = JSON.stringify(config)
     if (registered.get(name) === key || native.get(name)?.configKey === key) continue
@@ -258,10 +262,12 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
       existing.configKey = key
       continue
     }
-    if (candidate) {
+    if (candidate && !noNative.has(candidate.url)) {
       const discover = await discoverServer({ url: candidate.url, headers: candidate.headers, version })
       if (discover instanceof Error || !supportsNativeProtocol(discover)) {
         // No 2026-07-28 (or discover unavailable): Pi's built-in client, as before.
+        // Remembered per URL: rotating credentials must not re-probe every turn.
+        noNative.add(candidate.url)
         console.error(`[roadie-mcp] ${name}: native protocol unavailable (${discover instanceof Error ? discover.message : 'revision not advertised'}); using the built-in MCP client`)
       } else {
         const how = await registerNativeServer(pi, { name, configKey: key, url: candidate.url, headers: candidate.headers, version, native, replaceBuiltin: registered.has(name) })
@@ -272,9 +278,14 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
     withdrawNativeTools(pi, name, native)
     native.delete(name)
     if (!pi.registerMcpServer || !pi.unregisterMcpServer) continue
+    const live = registered.has(name) ? visibleServerTools(pi, name) : []
     pi.registerMcpServer(name, config)
     registered.set(name, key)
+    // Pi's client takes its headers when it connects, so a rotated token still
+    // needs this reconnect; the wait below keeps it from showing as missing tools.
+    if (live.length > 0) reconnecting.push({ name, tools: live })
   }
+  await Promise.all(reconnecting.map((server) => waitForBuiltinTools(pi, server)))
   for (const name of [...registered.keys()]) {
     if (!(name in servers)) {
       pi.unregisterMcpServer?.(name)
@@ -283,6 +294,41 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
   }
   for (const name of [...native.keys()]) {
     if (!(name in servers)) withdrawNativeTools(pi, name, native)
+  }
+}
+
+/** Built-in MCP tools of `server` the model can currently call. */
+function visibleServerTools(pi: ExtensionApi, server: string): string[] {
+  const prefix = mcpToolName(server, '')
+  return pi.getAllTools().filter((tool) => tool.name.startsWith(prefix) && tool.exposure !== 'hidden').map((tool) => tool.name)
+}
+
+export const BUILTIN_RECONNECT_TIMING = { pollMs: 25, teardownGraceMs: 2000, reconnectTimeoutMs: 15000 }
+
+/**
+ * Wait out Pi's teardown of a re-registered built-in server. Pi handles the
+ * change asynchronously: it hides the server's tools, closes the connection
+ * and registers the tools again once the new connection lists them. It waits
+ * for direct servers only before a session's first run, so a run starting in
+ * that window would find the tools missing ("Tool ... not found").
+ */
+async function waitForBuiltinTools(pi: ExtensionApi, server: { name: string; tools: string[] }): Promise<void> {
+  const { pollMs, teardownGraceMs, reconnectTimeoutMs } = BUILTIN_RECONNECT_TIMING
+  const visible = () => new Set(visibleServerTools(pi, server.name))
+  const until = async (done: () => boolean, ms: number) => {
+    for (const deadline = Date.now() + ms; !done(); await new Promise((resolve) => setTimeout(resolve, pollMs))) {
+      if (Date.now() >= deadline) return false
+    }
+    return true
+  }
+  // First see the teardown start, so the old tools do not count as reconnected.
+  const tornDown = await until(() => {
+    const now = visible()
+    return server.tools.some((tool) => !now.has(tool))
+  }, teardownGraceMs)
+  if (!tornDown) return
+  if (!await until(() => visible().size > 0, reconnectTimeoutMs)) {
+    console.error(`[roadie-mcp] ${server.name}: tools not back ${reconnectTimeoutMs}ms after reconnecting; starting the run without them`)
   }
 }
 
@@ -853,7 +899,8 @@ export default function roadieExtension(pi: ExtensionApi) {
   // tools; the rest use Pi's built-in MCP. Async: at load it settles in the
   // background, and every run awaits it in before_agent_start first.
   const nativeServers = new Map<string, NativeRegistration>()
-  void syncMcpServers(pi, mcpServers, nativeServers)
+  const noNativeUrls = new Set<string>()
+  void syncMcpServers(pi, mcpServers, nativeServers, noNativeUrls)
 
   // The backend's `noReply` prompts arrive here (an extension command runs
   // immediately, even mid-turn): the payload is the JSON-encoded message, and
@@ -936,7 +983,7 @@ export default function roadieExtension(pi: ExtensionApi) {
   }
 
   pi.on('before_agent_start', async (event) => {
-    await syncMcpServers(pi, mcpServers, nativeServers)
+    await syncMcpServers(pi, mcpServers, nativeServers, noNativeUrls)
     const file = process.env['ROADIE_PI_SYSTEM_FILE']
     if (!file) return undefined
     let roadie = ''
