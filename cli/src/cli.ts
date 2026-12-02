@@ -85,7 +85,7 @@ cli
   .option('--install-url', 'Print the bot install URL and exit')
   .option(
     '--verbosity <level>',
-    `Default verbosity for all channels (${VERBOSITY_LEVELS.join(', ')})`,
+    `Fallback verbosity when no channel policy or /verbosity setting applies (${VERBOSITY_LEVELS.join(', ')}; default: collapsed)`,
   )
   .option(
     '--mention-mode',

@@ -283,6 +283,13 @@ export const channel_verbosity = sqliteCore.sqliteTable('channel_verbosity', {
   updated_at: datetime('updated_at').default(orm.sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
 })
 
+/** The install-wide default verbosity set with `/verbosity` (one row, id 1). */
+export const global_verbosity = sqliteCore.sqliteTable('global_verbosity', {
+  id: sqliteCore.integer('id', { mode: 'number' }).primaryKey().notNull(),
+  verbosity: sqliteCore.text('verbosity', { enum: VERBOSITY_LEVELS }).notNull(),
+  updated_at: datetime('updated_at').default(orm.sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
+})
+
 export const global_models = sqliteCore.sqliteTable('global_models', {
   app_id: sqliteCore.text('app_id').primaryKey().notNull().references(() => bot_tokens.app_id, { onUpdate: 'cascade' }),
   model_id: sqliteCore.text('model_id').notNull(),
@@ -439,6 +446,7 @@ export const relations = defineRelations({
   channel_agents,
   session_agents,
   channel_verbosity,
+  global_verbosity,
   global_models,
   scheduled_tasks,
   scheduled_task_runs,

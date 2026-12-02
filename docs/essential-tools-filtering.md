@@ -4,16 +4,28 @@
 
 Pi's bash input schema accepts `command` and optional `timeout` in seconds. Bash visibility does not depend on extra input fields or inferred side effects.
 
-`cli/src/session-handler/thread-session-runtime.ts` applies this filtering to streamed messages and tool notifications. `text_only` hides all tools; `tools_and_text` shows all tools. Channel verbosity is configurable through `/verbosity`, the channel policy `verbosity` field, or the `--verbosity` default.
+`cli/src/session-handler/thread-session-runtime.ts` applies this filtering to streamed messages and tool notifications. `text_only` hides all tools; `tools_and_text` shows all tools.
 
 ## Verbosity levels
 
 | Level | Behavior |
 |---|---|
 | `tools_and_text` | Every tool, thinking and status line is posted as its own subtext message. |
-| `collapsed` | Text replies post as usual. Each run of tool, thinking, subtask and status lines between two replies becomes one activity card instead. |
+| `collapsed` (default) | Text replies post as usual. Each run of tool, thinking, subtask and status lines between two replies becomes one activity card instead. |
 | `text_and_essential_tools` | Text plus essential tools (filtered as above). |
 | `text_only` | Text replies only. |
+
+## Where a channel's verbosity comes from
+
+The first layer that sets a level wins:
+
+1. **Channel policy**: the `verbosity` field in the channels config, resolved thread → channel → category → `"*"`. A `"*"` entry sets every channel and overrides `/verbosity`.
+2. **Channel override**: `/verbosity` → "This channel".
+3. **Global default**: `/verbosity` → "Global default". Stored in the `global_verbosity` table, so it survives restarts.
+4. **`--verbosity` flag** on the `roadie` command.
+5. **Built-in default**: `collapsed`.
+
+`/verbosity` shows the level in effect for the channel and which layer set it. Its channel menu also offers "follow global default", which removes the channel override.
 
 ### Activity cards (`collapsed`)
 

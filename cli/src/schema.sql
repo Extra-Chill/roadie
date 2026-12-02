@@ -129,6 +129,12 @@ CREATE TABLE IF NOT EXISTS `global_models` (
 	CONSTRAINT `fk_global_models_app_id_bot_tokens_app_id_fk` FOREIGN KEY (`app_id`) REFERENCES `bot_tokens`(`app_id`) ON UPDATE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS `global_verbosity` (
+	`id` integer PRIMARY KEY,
+	`verbosity` text NOT NULL,
+	`updated_at` datetime DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS `guild_categories` (
 	`guild_id` text PRIMARY KEY,
 	`category_id` text,

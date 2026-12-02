@@ -656,7 +656,7 @@ describe.skipIf(!findPi())('native Slack', () => {
     ).toMatchInlineSnapshot(`
       [
         "Permission: once",
-        "> native permission answered",
+        "native permission answered",
       ]
     `)
     expect(fs.readFileSync(path.join(project, 'actor-proof.txt'), 'utf8')).toBe(`slack:${userId}`)

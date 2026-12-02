@@ -35,10 +35,10 @@ export type RoadieState = {
   // Read by: database paths, heap snapshot dir, log file path, hrana server.
   dataDir: string | null
 
-  // Default output verbosity for sessions when no channel-level override
-  // exists in the DB. Controls which tool outputs are shown in Discord.
+  // Fallback verbosity when no channel policy, `/verbosity` channel override,
+  // or `/verbosity` global default applies. Built-in default: `collapsed`.
   // Changes: set once at startup from --verbosity CLI flag.
-  // Read by: database.ts (fallback in getChannelVerbosity), message formatting.
+  // Read by: database.ts (last layer of resolveChannelVerbosity).
   defaultVerbosity: VerbosityLevel
 
   // When true, the bot only responds to messages that @mention it in text
@@ -175,7 +175,7 @@ export type RoadieState = {
 
 export const store = createStore<RoadieState>(() => ({
   dataDir: null,
-  defaultVerbosity: 'text_and_essential_tools',
+  defaultVerbosity: 'collapsed',
   defaultMentionMode: false,
   footerMentionsEnabled: false,
   allowedMentions: ['users'],
