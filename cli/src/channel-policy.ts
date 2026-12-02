@@ -38,6 +38,7 @@ import { z } from 'zod'
 import { getRoadieEnv } from './config.js'
 import { createLogger, LogPrefix } from './logger.js'
 import type { Capability } from './identity.js'
+import { VERBOSITY_LEVELS } from './schema.js'
 
 const logger = createLogger(LogPrefix.DISCORD)
 
@@ -66,7 +67,7 @@ const policySchema = z
     directory: z.string().min(1).optional(),
     agent: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
-    verbosity: z.enum(['tools_and_text', 'text_and_essential_tools', 'text_only']).optional(),
+    verbosity: z.enum(VERBOSITY_LEVELS).optional(),
     capabilities: z.array(z.enum(['sessions', 'shell', 'admin'])).optional(),
     permissions: z.array(z.string().min(1)).optional(),
   })

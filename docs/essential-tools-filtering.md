@@ -4,4 +4,21 @@
 
 Pi's bash input schema accepts `command` and optional `timeout` in seconds. Bash visibility does not depend on extra input fields or inferred side effects.
 
-`cli/src/session-handler/thread-session-runtime.ts` applies this filtering to streamed messages and tool notifications. `text_only` hides all tools; `tools_and_text` shows all tools. Channel verbosity is configurable through `/verbosity`.
+`cli/src/session-handler/thread-session-runtime.ts` applies this filtering to streamed messages and tool notifications. `text_only` hides all tools; `tools_and_text` shows all tools. Channel verbosity is configurable through `/verbosity`, the channel policy `verbosity` field, or the `--verbosity` default.
+
+## Verbosity levels
+
+| Level | Behavior |
+|---|---|
+| `tools_and_text` | Every tool, thinking and status line is posted as its own subtext message. |
+| `collapsed` | Text replies post as usual. Each run of tool, thinking, subtask and status lines between two replies becomes one activity card instead. |
+| `text_and_essential_tools` | Text plus essential tools (filtered as above). |
+| `text_only` | Text replies only. |
+
+### Activity cards (`collapsed`)
+
+On Discord the card is a Components V2 container (`cli/src/activity-cards.ts`). While the run works it shows `⚙️ <Agent> is working…` with `N steps · latest: <tool> <arg>` (blurple accent). When the next text reply arrives, or the run ends, it settles to `✓ <Agent> worked · N steps` with counts by kind and the duration (green accent). `<Agent>` is the bot's display name. Card edits are throttled to one per 1.5 seconds per thread to respect Discord rate limits.
+
+The card's **Expand** button re-renders it, for everyone in the thread, with the run's log: the same `formatPart` lines `tools_and_text` would post, ending in `┗`. When the log exceeds the Components V2 text limit, the card shows the latest lines and attaches the full log as `activity-log.md`. **Collapse** restores the compact view. Card snapshots are stored in `activity_cards` by message id for 14 days; a click on an older or unknown card gets a private "no longer available" reply.
+
+Platforms without activity cards (Slack) post one plain summary line per run instead.

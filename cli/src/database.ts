@@ -1184,6 +1184,50 @@ export async function setPartMessage({ partId, messageId, threadId }: { partId: 
     .onConflictDoUpdate({ target: schema.part_messages.part_id, set: { message_id: messageId, thread_id: threadId } })
 }
 
+// Activity cards older than this answer Expand with "no longer available".
+const ACTIVITY_CARD_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
+
+export type ActivityCardRow = {
+  messageId: string
+  threadId: string
+  snapshotJson: string
+  expanded: boolean
+}
+
+/** Store a new activity card and prune cards past retention. */
+export async function insertActivityCard({ messageId, threadId, snapshotJson }: { messageId: string; threadId: string; snapshotJson: string }) {
+  const db = await getDb()
+  await db.insert(schema.activity_cards)
+    .values({ message_id: messageId, thread_id: threadId, snapshot_json: snapshotJson })
+    .onConflictDoUpdate({ target: schema.activity_cards.message_id, set: { snapshot_json: snapshotJson } })
+  await db.delete(schema.activity_cards)
+    .where(orm.lt(schema.activity_cards.created_at, new Date(Date.now() - ACTIVITY_CARD_RETENTION_MS)))
+}
+
+export async function getActivityCard(messageId: string): Promise<ActivityCardRow | undefined> {
+  const db = await getDb()
+  const row = await db.query.activity_cards.findFirst({ where: { message_id: messageId } })
+  if (!row) return undefined
+  if (row.created_at && row.created_at.getTime() < Date.now() - ACTIVITY_CARD_RETENTION_MS) return undefined
+  return { messageId: row.message_id, threadId: row.thread_id, snapshotJson: row.snapshot_json, expanded: row.expanded }
+}
+
+/** Update a card's snapshot and/or expanded flag; returns the stored row. */
+export async function updateActivityCard(
+  messageId: string,
+  update: { snapshotJson?: string; expanded?: boolean },
+): Promise<ActivityCardRow | undefined> {
+  const db = await getDb()
+  const set = {
+    ...(update.snapshotJson !== undefined && { snapshot_json: update.snapshotJson }),
+    ...(update.expanded !== undefined && { expanded: update.expanded }),
+  }
+  if (Object.keys(set).length > 0) {
+    await db.update(schema.activity_cards).set(set).where(orm.eq(schema.activity_cards.message_id, messageId))
+  }
+  return getActivityCard(messageId)
+}
+
 export async function setPartMessagesBatch(partMappings: Array<{ partId: string; messageId: string; threadId: string }>) {
   if (partMappings.length === 0) return
   const db = await getDb()

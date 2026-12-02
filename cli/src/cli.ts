@@ -15,6 +15,7 @@ import {
 } from './config.js'
 import { getCurrentVersion } from './upgrade.js'
 import { DEFAULT_ACCESS_ROLE, store } from './store.js'
+import { VERBOSITY_LEVELS } from './schema.js'
 import botCommands from './cli-commands/bot.js'
 import credentialsCommands from './cli-commands/credentials.js'
 import maintenanceCommands from './cli-commands/maintenance.js'
@@ -84,7 +85,7 @@ cli
   .option('--install-url', 'Print the bot install URL and exit')
   .option(
     '--verbosity <level>',
-    'Default verbosity for all channels (tools_and_text, text_and_essential_tools, or text_only)',
+    `Default verbosity for all channels (${VERBOSITY_LEVELS.join(', ')})`,
   )
   .option(
     '--mention-mode',
@@ -246,17 +247,12 @@ cli
           if (!options.verbosity) {
             return undefined
           }
-          if (options.verbosity === 'tools_and_text') {
-            return 'tools_and_text'
-          }
-          if (options.verbosity === 'text_and_essential_tools') {
-            return 'text_and_essential_tools'
-          }
-          if (options.verbosity === 'text_only') {
-            return 'text_only'
+          const level = VERBOSITY_LEVELS.find((candidate) => candidate === options.verbosity)
+          if (level) {
+            return level
           }
           cliLogger.error(
-            `Invalid verbosity level: ${options.verbosity}. Use one of: tools_and_text, text_and_essential_tools, text_only`,
+            `Invalid verbosity level: ${options.verbosity}. Use one of: ${VERBOSITY_LEVELS.join(', ')}`,
           )
           process.exit(EXIT_NO_RESTART)
         })()

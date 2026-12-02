@@ -13,6 +13,18 @@
 import type { AgentFormRequest, AgentPermissionRequest } from '../agent-backend/events.js'
 import type { AskUserQuestionInput } from '../commands/ask-question.js'
 import type { ActionButtonOption } from '../commands/action-buttons.js'
+import type { ActivitySnapshot } from '../session-handler/activity-card.js'
+
+/**
+ * Activity cards (`collapsed` verbosity): one rich message per run of
+ * tool/thinking parts. The platform renders and stores the snapshot so its
+ * own Expand/Collapse control can re-render it later. Platforms without it
+ * get one plain summary line per run instead.
+ */
+export type ChatActivityCards = {
+  send(snapshot: ActivitySnapshot): Promise<Error | ChatMessage>
+  update(messageId: string, snapshot: ActivitySnapshot): Promise<Error | void>
+}
 
 export type ChatInteractions = {
   permission(input: { permission: AgentPermissionRequest; directory: string; subtaskLabel?: string }): Promise<{ messageId: string; contextHash: string }>
@@ -56,6 +68,10 @@ export type ChatThread = {
   setReplyAnchor?(messageId: string | undefined): void
   readonly platform: string
   readonly interactions: ChatInteractions
+  /** Rich activity cards for `collapsed` verbosity; see `ChatActivityCards`. */
+  readonly activityCards?: ChatActivityCards
+  /** Name the activity card header uses (`<name> is working…`). Defaults to Roadie. */
+  readonly agentName?: string
   readonly capabilities: { rename: boolean; typing: boolean }
   footerMentionUserId(sessionUserId?: string): Promise<string | undefined>
   /** Platform id of the thread (or of the channel, for inline conversations). */

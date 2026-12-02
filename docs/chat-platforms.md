@@ -30,6 +30,9 @@ Each platform owns only its ingress and its `ChatThread` implementation:
 
 - how a new message, interaction answer or abort arrives,
 - how text parts, notices, files and interactive elements are rendered,
+- optionally, `activityCards` for `collapsed` verbosity (one rich, expandable
+  card per run of tool lines). Without it the runtime posts one plain summary
+  notice per run; see [Essential tool filtering](essential-tools-filtering.md),
 - its thread id namespace. Platforms that coexist with others must namespace
   thread ids (Slack uses `slack:<workspace>:<channel>:<ts>`) so shared tables
   never collide; plain Discord snowflakes stay valid.

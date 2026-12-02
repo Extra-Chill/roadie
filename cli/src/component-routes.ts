@@ -60,6 +60,7 @@ import {
   handleVariantScopeSelectMenu,
 } from './commands/model-variant.js'
 import { store } from './store.js'
+import { ACTIVITY_CARD_BUTTON_PREFIX, handleActivityCardButton } from './activity-cards.js'
 import { replyOrEditInteraction } from './interaction-reply.js'
 
 export type ComponentKind = 'button' | 'select' | 'modal'
@@ -166,6 +167,8 @@ export const COMPONENT_ROUTES: readonly ComponentRoute[] = [
   // MCP form elicitation: answered only by the asking person (the backend
   // refuses anyone else); refusals go to the clicker ephemerally.
   button({ prefix: MCP_FORM_BUTTON_PREFIX, ack: 'update' }, handleMcpFormButton),
+  // Activity card Expand/Collapse (#488): re-renders the card for everyone.
+  button({ prefix: ACTIVITY_CARD_BUTTON_PREFIX, ack: 'update' }, handleActivityCardButton),
 
   // Select menus
   select({ prefix: 'model_provider:', ack: 'update' }, handleProviderSelectMenu),
