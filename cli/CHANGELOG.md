@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.91.1] - 2026-12-02
+
+### Changed
+- Collapsed verbosity: render tool/thinking runs as one expandable activity card
+
 ## [0.91.0] - 2026-12-01
 
 ### Added
