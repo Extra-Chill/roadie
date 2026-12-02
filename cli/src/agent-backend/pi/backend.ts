@@ -463,8 +463,11 @@ export class PiBackendProvider implements AgentBackendProvider {
         commands: ({ directory }) => this.commands(directory),
       },
       mcp: {
-        addRemote: async ({ directory, name, url, headers, owner }) => {
-          this.addedMcp.set(directory, { ...this.addedMcp.get(directory), [name]: { url, headers, enabled: true, exposure: 'direct' } })
+        addRemote: async ({ directory, name, url, headers, owner, unavailable }) => {
+          this.addedMcp.set(directory, {
+            ...this.addedMcp.get(directory),
+            [name]: { url, headers, enabled: true, exposure: 'direct', ...(unavailable ? { unavailable } : {}) },
+          })
           if (owner) this.mcpOwners.set(directory, { ...this.mcpOwners.get(directory), [name]: owner })
           this.refreshMcp(directory)
         },

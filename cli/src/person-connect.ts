@@ -20,7 +20,7 @@
 
 import crypto from 'node:crypto'
 import { personKeyFrom } from './credentials/person-pool.js'
-import { listPersonMcpCredentials } from './credentials/person-mcp-store.js'
+import { listPersonMcpCredentials, personMcpTokenNeedsReconnect, readPersonMcpToken } from './credentials/person-mcp-store.js'
 import {
   beginOAuthConnect,
   disconnectPersonMcp,
@@ -91,7 +91,12 @@ export function resolveConnectTarget({
   return { personKey: speaker.personKey, server }
 }
 
-export type PersonMcpConnectionState = { server: PersonMcpServer; connected: boolean }
+/**
+ * `expired`: a token is stored but the server refused it (or it lapsed with no
+ * refresh path), so the person has to connect again. Such a server is not
+ * `connected`, which offers Connect instead of Disconnect.
+ */
+export type PersonMcpConnectionState = { server: PersonMcpServer; connected: boolean; expired?: boolean }
 
 export function personMcpConnectionStates({
   dataDir,
@@ -103,7 +108,12 @@ export function personMcpConnectionStates({
   servers: readonly PersonMcpServer[]
 }): PersonMcpConnectionState[] {
   const stored = new Set(listPersonMcpCredentials({ dataDir, personKey }))
-  return servers.map((server) => ({ server, connected: stored.has(server.credential) }))
+  return servers.map((server) => {
+    if (!stored.has(server.credential)) return { server, connected: false }
+    const token = readPersonMcpToken({ dataDir, personKey, credential: server.credential })
+    if (token && personMcpTokenNeedsReconnect(token)) return { server, connected: false, expired: true }
+    return { server, connected: true }
+  })
 }
 
 /** States for the person's servers that lack a token (what the welcome offers). */
@@ -130,7 +140,7 @@ export function parseConnectButtonCustomId(customId: string): { action: 'connect
 // ── Text ────────────────────────────────────────────────────────
 
 export function formatConnectionList(states: readonly PersonMcpConnectionState[]): string {
-  const lines = states.map((state) => `• **${state.server.name}**: ${state.connected ? 'connected' : 'not connected'}`)
+  const lines = states.map((state) => `• **${state.server.name}**: ${state.connected ? 'connected' : state.expired ? 'expired, connect again' : 'not connected'}`)
   return ['Your connected services:', ...lines].join('\n')
 }
 

@@ -2802,7 +2802,7 @@ export class ThreadSessionRuntime {
       const { session, getClient, createdNewSession } = sessionResult
       schedulePendingSessionTitle({ session, prompt: sessionTitlePrompt(input), backend: getClient(), directory: this.sdkDirectory })
 
-      await registerSpeakerMcpServers(getClient(), this.chat.platform, this.sdkDirectory, input)
+      const personMcpReconnect = await registerSpeakerMcpServers(getClient(), this.chat.platform, this.sdkDirectory, input)
       const updatePermissionsResult = await this.updateExistingSessionPermissions({
         client: getClient(),
         sessionId: session.id,
@@ -2989,6 +2989,7 @@ export class ThreadSessionRuntime {
         threadName: this.chat.name || undefined,
         repliedMessage: input.repliedMessage,
         personMcpScope: input.personMcpScope,
+        personMcpReconnect,
         workingDirectory,
         currentAgent: resolvedAgent,
         workingDirectoryChanged,
@@ -3515,7 +3516,7 @@ export class ThreadSessionRuntime {
     const { session, getClient, createdNewSession } = sessionResult
     schedulePendingSessionTitle({ session, prompt: sessionTitlePrompt(input), backend: getClient(), directory: this.sdkDirectory })
 
-    await registerSpeakerMcpServers(getClient(), this.chat.platform, this.sdkDirectory, input)
+    const personMcpReconnect = await registerSpeakerMcpServers(getClient(), this.chat.platform, this.sdkDirectory, input)
     const updatePermissionsResult = await this.updateExistingSessionPermissions({
       client: getClient(),
       sessionId: session.id,
@@ -3714,6 +3715,7 @@ export class ThreadSessionRuntime {
       threadName: this.chat.name || undefined,
       repliedMessage: input.repliedMessage,
       personMcpScope: input.personMcpScope,
+      personMcpReconnect,
       workingDirectory,
       currentAgent: earlyAgentPreference,
       workingDirectoryChanged,
@@ -3756,6 +3758,7 @@ export class ThreadSessionRuntime {
         threadName: this.chat.name || undefined,
         repliedMessage: input.repliedMessage,
         personMcpScope: input.personMcpScope,
+        personMcpReconnect,
         systemPromptFromSourceSession,
         forkOrigin,
         parentSessionId: this.getParentSessionIdMissingFromSystem({ system, input }),

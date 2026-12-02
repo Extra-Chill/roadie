@@ -243,6 +243,12 @@ export type AgentMcpOperations = {
    * key the server is scoped to, when it is a per-person server; the backend
    * records it so MCP forms raised by the server can be answered only by that
    * person.
+   *
+   * `unavailable` marks a server that is configured but cannot be used right
+   * now (for example its credential expired and the person must connect
+   * again). The message says why and what to do. The backend should keep the
+   * server's known tools callable, each answering with this message, rather
+   * than removing them so they surface as unknown tools.
    */
   addRemote(input: {
     directory: string
@@ -250,6 +256,7 @@ export type AgentMcpOperations = {
     url: string
     headers: Record<string, string>
     owner?: string
+    unavailable?: string
   }): Promise<void | Error>
 }
 

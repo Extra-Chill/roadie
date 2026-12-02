@@ -13,6 +13,8 @@ export type PiMcpServer = {
   headers?: Record<string, string>
   enabled: boolean
   exposure: 'direct'
+  /** Configured but unusable right now; its tools answer with this message (see AgentMcpOperations.addRemote). */
+  unavailable?: string
 }
 
 type ProjectMcpConfig =

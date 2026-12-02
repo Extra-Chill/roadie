@@ -443,11 +443,14 @@ export function getPromptContext({
   parentSessionId,
   forkOrigin,
   personMcpScope,
+  personMcpReconnect,
 }: {
   platform?: string
   sessionId?: string
   /** Person-scoped MCP scope usable this turn ('' = none, undefined = say nothing). */
   personMcpScope?: string
+  /** The speaker's person-scoped MCP servers whose connection expired. */
+  personMcpReconnect?: readonly string[]
   /** Display name of the agent backend running this session (e.g. "Pi"). */
   backend?: string
   threadId?: string
@@ -507,6 +510,7 @@ export function getPromptContext({
       : []),
     ...(parentSessionId ? [getParentSessionInstructions(parentSessionId)] : []),
     ...(personMcpScope === undefined ? [] : [getPersonMcpScopeLine(personMcpScope)]),
+    ...(personMcpReconnect?.length ? [getPersonMcpReconnectLine(personMcpReconnect)] : []),
   ]
   const identityReminder = identityLines.length > 0
     ? `<system-reminder>\n${identityLines.join('\n')}\n</system-reminder>`
@@ -546,6 +550,16 @@ ${escapePromptText(repliedMessage.text)}
 export function getPersonMcpScopeLine(scope: string): string {
   if (!scope) return `Person-scoped MCP tools (mcp__${PERSON_MCP_PREFIX}*) belong to whoever connected them; the current speaker has none, so do not call any this turn. They will be denied or not found. Use other tools, or ask the account owner to send the request.`
   return `Person-scoped MCP tools usable this turn: only mcp__${scope}_* (the current speaker's own connected accounts). Tools under any other mcp__${PERSON_MCP_PREFIX}* scope belong to other people and will be denied or not found.`
+}
+
+/**
+ * Per-turn note when the speaker's connection to a person-scoped MCP server
+ * expired (the server refused the stored credential). Its tools only answer
+ * with this, so the agent should tell the person instead of guessing.
+ */
+export function getPersonMcpReconnectLine(servers: readonly string[]): string {
+  const list = servers.join(', ')
+  return `The current speaker's ${list} connection has expired, so those tools cannot run this turn. If the request needs ${servers.length === 1 ? 'it' : 'them'}, tell the speaker plainly to run /connect and reconnect ${list}, then ask again.`
 }
 
 type SystemPromptSection = PromptSection

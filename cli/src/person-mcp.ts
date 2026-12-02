@@ -21,7 +21,12 @@
 
 import crypto from 'node:crypto'
 import type { AgentBackend } from './agent-backend/types.js'
-import { MCP_NAME_PATTERN, getPersonMcpAccessToken, isAllowedMcpUrl } from './credentials/person-mcp-store.js'
+import {
+  MCP_NAME_PATTERN,
+  getPersonMcpAccessToken,
+  isAllowedMcpUrl,
+  isPersonMcpReconnectRequired,
+} from './credentials/person-mcp-store.js'
 import { getKnownPerson, isIdentityConfigured, type PersonMcpServer } from './identity.js'
 import { personKeyFrom } from './credentials/person-pool.js'
 import { getDataDir } from './config.js'
@@ -30,15 +35,19 @@ import { createLogger, LogPrefix } from './logger.js'
 const logger = createLogger(LogPrefix.MCP)
 const sessionLogger = createLogger(LogPrefix.SESSION)
 
-/** Connect an allowed chat speaker's own servers; registration is never fatal. */
+/**
+ * Connect an allowed chat speaker's own servers; registration is never fatal.
+ * Returns the names of the speaker's servers whose credential expired, so the
+ * turn can tell the agent (and through it the person) to run /connect again.
+ */
 export async function registerSpeakerMcpServers(
   client: AgentBackend,
   platform: string,
   directory: string,
   input: { userId?: string; actorVia?: 'chat' | 'cli'; personId?: string },
-): Promise<void> {
-  if (!isIdentityConfigured()) return
-  if (!input.userId || (input.actorVia ?? 'chat') !== 'chat') return
+): Promise<string[]> {
+  if (!isIdentityConfigured()) return []
+  if (!input.userId || (input.actorVia ?? 'chat') !== 'chat') return []
   const actor = { platform, id: input.userId }
   // A queued turn can run long after ingress resolved the speaker, when the
   // cache entry has expired. Fall back to the last known lookup so the
@@ -46,18 +55,29 @@ export async function registerSpeakerMcpServers(
   const person = getKnownPerson(actor)
   if (!person) {
     sessionLogger.warn(`[PERSON-MCP] no known identity for ${platform}:${input.userId}; person MCP servers not refreshed for this turn`)
-    return
+    return []
   }
-  if (!person.allowed || !person.mcpServers?.length) return
+  if (!person.allowed || !person.mcpServers?.length) return []
   const personKey = personKeyFrom({ personId: person.personId, platform: actor.platform, actorId: actor.id })
-  if (!personKey) return
+  if (!personKey) return []
+  const reconnect: string[] = []
   await registerPersonMcpServers({
     backend: client,
     directory,
     dataDir: getDataDir(),
     personKey,
     servers: person.mcpServers,
+    onReconnectRequired: (server) => reconnect.push(server.name),
   }).catch((e: unknown) => sessionLogger.warn(`[PERSON-MCP] registration failed: ${String(e)}`))
+  return reconnect
+}
+
+/**
+ * What an expired server's tools answer, and what the turn context says: the
+ * connection expired and the person has to run /connect again.
+ */
+export function personMcpReconnectMessage(serverName: string): string {
+  return `The ${serverName} connection for this person has expired, so its tools cannot run. Tell them to run /connect and reconnect ${serverName}, then try again. Do not retry this tool until they have reconnected.`
 }
 
 import {
@@ -99,9 +119,12 @@ function fingerprint(value: string): string {
 
 /**
  * Register a person's MCP servers with the backend, authenticated with that
- * person's own stored token. Servers whose token is missing or unusable are
- * skipped (and logged without the token), so the person simply has no tools
- * from them. Returns the names registered or already current.
+ * person's own stored token. Servers without a stored token, or whose token
+ * fails transiently, are skipped (and logged without the token). A server whose
+ * credential expired for good (the person must reconnect) stays registered as
+ * unavailable: its tools answer with the reconnect instructions instead of
+ * vanishing, and `onReconnectRequired` reports it. Returns the names
+ * registered or already current.
  */
 export async function registerPersonMcpServers({
   backend,
@@ -109,12 +132,14 @@ export async function registerPersonMcpServers({
   dataDir,
   personKey,
   servers,
+  onReconnectRequired,
 }: {
   backend: AgentBackend
   directory: string
   dataDir: string
   personKey: string
   servers: readonly PersonMcpServer[]
+  onReconnectRequired?: (server: PersonMcpServer) => void
 }): Promise<string[]> {
   if (!backend.mcp || servers.length === 0) return []
   const known = registered.get(backend) ?? new Map<string, string>()
@@ -136,6 +161,32 @@ export async function registerPersonMcpServers({
     })
     const name = personMcpServerName({ personKey, name: server.name })
     const key = `${directory}\0${name}`
+    if (isPersonMcpReconnectRequired(token)) {
+      logger.warn(`[PERSON-MCP] credential ${server.credential} for server ${server.name} needs reconnect: ${token.message}`)
+      onReconnectRequired?.(server)
+      const unavailable = personMcpReconnectMessage(server.name)
+      const current = fingerprint(`unavailable\n${server.url}\n${unavailable}`)
+      const previous = known.get(key)
+      if (previous === current) {
+        names.push(name)
+        continue
+      }
+      const added = await backend.mcp.addRemote({ directory, name, url: server.url, headers: {}, owner: personKey, unavailable })
+      if (added instanceof Error) {
+        logger.warn(`[PERSON-MCP] could not mark server ${server.name} unavailable: ${added.message}`)
+        continue
+      }
+      if (previous === DISCONNECTED) {
+        const connected = await backend.mcp.connect({ directory, name })
+        if (connected instanceof Error) {
+          logger.warn(`[PERSON-MCP] could not re-enable server ${server.name}: ${connected.message}`)
+          continue
+        }
+      }
+      known.set(key, current)
+      names.push(name)
+      continue
+    }
     if (token === null || token instanceof Error) {
       if (token === null) {
         logger.warn(`[PERSON-MCP] no stored credential ${server.credential} for server ${server.name}`)
