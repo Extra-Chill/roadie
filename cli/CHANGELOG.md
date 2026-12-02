@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.92.1] - 2026-12-02
+
+### Fixed
+- retry slow refreshes and prompt /connect when a credential is refused
+
 ## [0.92.0] - 2026-12-02
 
 ### Added
