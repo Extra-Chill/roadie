@@ -1,8 +1,9 @@
 // Discord rendering for activity cards (`collapsed` verbosity, #488).
 //
-// A card is one Components V2 message: a Container with an accent color, the
-// header and status line, and an Expand/Collapse button. Expanded, it also
-// shows the run log (`-# ┣ …` lines). The snapshot lives in `activity_cards`
+// A card is one Components V2 message. While the run has fewer than
+// ACTIVITY_CARD_MIN_STEPS steps it is just the `-# ┣ …` lines; from then on it
+// is a Container with an accent color holding one summary line with an
+// Expand/Collapse button beside it. Expanded, it also shows the run log. The snapshot lives in `activity_cards`
 // keyed by the card's message id, so the button works after the run ends; an
 // unknown or expired card answers the clicker privately.
 
@@ -23,13 +24,14 @@ import type { ChatActivityCards } from './chat-platform/types.js'
 import { getActivityCard, insertActivityCard, updateActivityCard } from './database.js'
 import { DiscordOperationError } from './errors.js'
 import { SILENT_MESSAGE_FLAGS } from './discord-utils.js'
+import { SUBTEXT_PREFIX } from './message-formatting.js'
 import {
   ACTIVITY_FINISHED_ACCENT,
   ACTIVITY_WORKING_ACCENT,
-  activityHeader,
   activityLogLines,
   activityLogMarkdown,
-  activityStatusLine,
+  activitySummary,
+  showsAsCard,
   type ActivitySnapshot,
 } from './session-handler/activity-card.js'
 import { createLogger, LogPrefix } from './logger.js'
@@ -43,9 +45,9 @@ export const ACTIVITY_UNAVAILABLE_MESSAGE = 'This activity is no longer availabl
 export const ACTIVITY_LOG_FILENAME = 'activity-log.md'
 
 // Components V2 caps the text of all TextDisplays in a message at 4000
-// characters; the header, status and truncation note share what the log
-// leaves.
+// characters; the summary and truncation note share what the log leaves.
 export const ACTIVITY_LOG_CHAR_BUDGET = 3_400
+const ACTIVITY_TEXT_LIMIT = 4_000
 
 export type RenderedActivityCard = {
   components: APIMessageTopLevelComponent[]
@@ -67,11 +69,25 @@ export function fitActivityLog(lines: string[], budget = ACTIVITY_LOG_CHAR_BUDGE
 }
 
 export function renderActivityCard(snapshot: ActivitySnapshot, { expanded }: { expanded: boolean }): RenderedActivityCard {
+  // A short run shows its lines as they are, with no frame or button.
+  if (!showsAsCard(snapshot)) {
+    const { lines } = fitActivityLog(activityLogLines(snapshot), ACTIVITY_TEXT_LIMIT)
+    return {
+      components: [{ type: ComponentType.TextDisplay, content: lines.join('\n') || `${SUBTEXT_PREFIX}…` }],
+      files: [],
+    }
+  }
   const finished = snapshot.finishedAt !== undefined
   const children: APIComponentInContainer[] = [
     {
-      type: ComponentType.TextDisplay,
-      content: `${activityHeader(snapshot)}\n${activityStatusLine(snapshot)}`,
+      type: ComponentType.Section,
+      components: [{ type: ComponentType.TextDisplay, content: `${SUBTEXT_PREFIX}${activitySummary(snapshot)}` }],
+      accessory: {
+        type: ComponentType.Button,
+        style: ButtonStyle.Secondary,
+        custom_id: expanded ? ACTIVITY_CARD_COLLAPSE_ID : ACTIVITY_CARD_EXPAND_ID,
+        label: expanded ? 'Collapse' : 'Expand',
+      },
     },
   ]
   const files: RenderedActivityCard['files'] = []
@@ -91,17 +107,6 @@ export function renderActivityCard(snapshot: ActivitySnapshot, { expanded }: { e
       files.push({ attachment: Buffer.from(activityLogMarkdown(snapshot), 'utf8'), name: ACTIVITY_LOG_FILENAME })
     }
   }
-  children.push({
-    type: ComponentType.ActionRow,
-    components: [
-      {
-        type: ComponentType.Button,
-        style: ButtonStyle.Secondary,
-        custom_id: expanded ? ACTIVITY_CARD_COLLAPSE_ID : ACTIVITY_CARD_EXPAND_ID,
-        label: expanded ? 'Collapse' : 'Expand',
-      },
-    ],
-  })
   return {
     components: [
       {

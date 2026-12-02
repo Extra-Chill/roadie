@@ -1,5 +1,9 @@
 // Activity cards for `collapsed` verbosity (#488).
 //
+// A run shorter than ACTIVITY_CARD_MIN_STEPS shows as its plain `┣` lines; at
+// that many steps the same message becomes a one-line card with an Expand
+// button.
+//
 // Each run of consecutive non-text parts (tools, thinking, subtask and status
 // lines) between two text replies becomes one card instead of one message per
 // part. `ActivityCardController` owns the open card of a thread: the first
@@ -13,7 +17,7 @@
 
 import prettyMilliseconds from 'pretty-ms'
 import type { ChatThread } from '../chat-platform/types.js'
-import { asSubtext, SUBTEXT_PREFIX } from '../message-formatting.js'
+import { asSubtext } from '../message-formatting.js'
 import type { AgentPart } from '../agent-backend/events.js'
 import { createLogger, LogPrefix } from '../logger.js'
 
@@ -51,31 +55,35 @@ function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? '' : 's'}`
 }
 
-/** `### ⚙️ Agent is working…` or `### ✓ Agent worked · N steps`. */
-export function activityHeader(snapshot: ActivitySnapshot): string {
-  if (snapshot.finishedAt === undefined) {
-    return `### ⚙️ ${snapshot.agentName} is working…`
-  }
-  return `### ✓ ${snapshot.agentName} worked · ${plural(activityStepCount(snapshot), 'step')}`
-}
-
 export function formatActivityDuration(ms: number): string {
   if (ms < 1000) return '<1s'
   return prettyMilliseconds(ms, { secondsDecimalDigits: 0 })
 }
 
 /**
- * Subtext under the header. Working: `N steps · latest: <tool> <arg>`.
- * Finished: counts by kind plus duration (`5 bash · 1 read · 3 thinking · 48s`).
+ * A run with fewer steps than this shows its lines as they are; a card would
+ * take more room than the lines it replaces.
  */
-export function activityStatusLine(snapshot: ActivitySnapshot): string {
+export const ACTIVITY_CARD_MIN_STEPS = 3
+
+export function showsAsCard(snapshot: ActivitySnapshot): boolean {
+  return activityStepCount(snapshot) >= ACTIVITY_CARD_MIN_STEPS
+}
+
+/**
+ * The card's one line, without the subtext prefix.
+ * Working: `⚙️ **Agent** is working · N steps · latest: <tool> <arg>`.
+ * Finished: `✓ **Agent** worked · N steps · <counts by kind> · <duration>`.
+ */
+export function activitySummary(snapshot: ActivitySnapshot): string {
   const steps = snapshot.entries.filter((entry) => entry.step)
+  const agent = `**${snapshot.agentName}**`
   if (snapshot.finishedAt === undefined) {
     const latest = steps.at(-1) ?? snapshot.entries.at(-1)
     const latestText = latest
       ? ` · latest: ${latest.kind}${latest.detail ? ` \`${latest.detail}\`` : ''}`
       : ''
-    return `${SUBTEXT_PREFIX}${plural(steps.length, 'step')}${latestText}`
+    return `⚙️ ${agent} is working · ${plural(steps.length, 'step')}${latestText}`
   }
   const counts = new Map<string, number>()
   for (const entry of steps) {
@@ -83,7 +91,7 @@ export function activityStatusLine(snapshot: ActivitySnapshot): string {
   }
   const kinds = [...counts.entries()].map(([kind, count]) => `${count} ${kind}`)
   const duration = formatActivityDuration(snapshot.finishedAt - snapshot.startedAt)
-  return `${SUBTEXT_PREFIX}${[...kinds, duration].join(' · ')}`
+  return [`✓ ${agent} worked`, plural(steps.length, 'step'), ...kinds, duration].join(' · ')
 }
 
 /**
@@ -101,19 +109,19 @@ export function activityLogLines(snapshot: ActivitySnapshot): string[] {
   return lines
 }
 
-/** Plain one-line summary for platforms that cannot render a card. */
-export function activityPlainSummary(snapshot: ActivitySnapshot): string {
-  const header = activityHeader(snapshot).replace(/^### /, '')
-  const status = activityStatusLine(snapshot).replace(/^-# /, '')
-  return asSubtext(`${header} · ${status}`)
+/**
+ * What a platform without cards posts when the run settles: the lines of a
+ * short run, or the one-line summary of a longer one.
+ */
+export function activityPlainText(snapshot: ActivitySnapshot): string {
+  if (!showsAsCard(snapshot)) return activityLogLines(snapshot).join('\n')
+  return asSubtext(activitySummary(snapshot))
 }
 
 /** Full log as a markdown file body (attached when the card text overflows). */
 export function activityLogMarkdown(snapshot: ActivitySnapshot): string {
-  const header = activityHeader(snapshot).replace(/^### /, '')
-  const status = activityStatusLine(snapshot).replace(/^-# /, '')
   const lines = activityLogLines(snapshot).map((line) => line.replace(/^-# /, ''))
-  return `# ${header}\n\n${status}\n\n${lines.map((line) => `- ${line}`).join('\n')}\n`
+  return `# ${activitySummary(snapshot).replace(/\*\*/g, '')}\n\n${lines.map((line) => `- ${line}`).join('\n')}\n`
 }
 
 function shortArg(value: unknown, max = 40): string {
@@ -262,8 +270,8 @@ export class ActivityCardController {
     card.snapshot.finishedAt = Date.now()
     const cards = this.chat.activityCards
     if (!cards) {
-      if (card.snapshot.entries.some((entry) => entry.step)) {
-        const sent = await this.chat.sendNotice(activityPlainSummary(card.snapshot))
+      if (card.snapshot.entries.length > 0) {
+        const sent = await this.chat.sendNotice(activityPlainText(card.snapshot))
         if (sent instanceof Error) logger.error('Failed to send activity summary:', sent)
       }
       return
