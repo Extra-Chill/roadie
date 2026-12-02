@@ -9,6 +9,7 @@ vi.mock('../credentials/person-mcp-store.js', () => ({
   MCP_NAME_PATTERN: /^[a-z]+$/,
   isAllowedMcpUrl: () => true,
   getPersonMcpAccessToken: async () => 'token',
+  isPersonMcpReconnectRequired: () => false,
 }))
 
 const servers = [{ name: 'tools', url: 'https://example.com/mcp', credential: 'tools' }]
@@ -49,7 +50,7 @@ test('registration failures do not stop the turn', async () => {
   const addRemote = vi.fn(async () => { throw new Error('unavailable') })
   await expect(registerSpeakerMcpServers(
     { mcp: { addRemote } } as unknown as AgentBackend, 'discord', '/checkout', { userId: 'speaker' },
-  )).resolves.toBeUndefined()
+  )).resolves.toEqual([])
 })
 
 test('a speaker with no known identity is skipped with a warning, not silently (issue #412)', async () => {

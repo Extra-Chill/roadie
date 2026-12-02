@@ -16,6 +16,14 @@
 // re-reads the file first. The rotated refresh token is persisted before the
 // new access token is handed out, because servers may invalidate the old one.
 //
+// A refresh that fails transiently (network error, timeout, 5xx, 429) is
+// retried once. A refresh the server refuses for good (OAuth invalid_grant and
+// friends, e.g. the server revoked the token family) marks the record
+// `reconnectRequired`: later turns stop hammering the token endpoint and the
+// caller gets a PersonMcpReconnectRequiredError, so the person can be told to
+// run /connect again instead of their tools silently vanishing. Storing a new
+// token (a reconnect) replaces the record and clears the mark.
+//
 // Like the pool store, this stays dependency-light (node builtins, errore, the
 // pool store) and takes the data directory explicitly.
 
@@ -29,7 +37,34 @@ import { atomicWriteFileSync, withPoolLock } from './store.js'
 export const MCP_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/
 
 const REFRESH_SKEW_MS = 60_000
-const REFRESH_TIMEOUT_MS = 15_000
+// A loaded authorization server can take well over 15s to answer. Giving up
+// early is worse than waiting: a server that completed the rotation after the
+// client hung up has already superseded the refresh token the client still holds.
+const REFRESH_TIMEOUT_MS = 30_000
+/** Transient refresh failures are retried this many extra times. */
+const REFRESH_RETRIES = 1
+const REFRESH_RETRY_DELAY_MS = 2_000
+/** After HTTP 429 wait out typical per-client refresh rate limits (often 5s). */
+const REFRESH_RATE_LIMIT_DELAY_MS = 6_000
+/** OAuth token-endpoint errors (RFC 6749 §5.2) that no retry can fix. */
+const PERMANENT_REFRESH_ERRORS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client'])
+
+/**
+ * The stored credential can no longer be used and the person has to connect
+ * again (the server refused the refresh token, or the token expired with no
+ * way to refresh it). Distinct from transient failures, which may clear up.
+ */
+export class PersonMcpReconnectRequiredError extends Error {
+  readonly reconnectRequired = true
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'PersonMcpReconnectRequiredError'
+  }
+}
+
+export function isPersonMcpReconnectRequired(value: unknown): value is PersonMcpReconnectRequiredError {
+  return value instanceof PersonMcpReconnectRequiredError
+}
 
 export type PersonMcpToken = {
   access: string
@@ -42,6 +77,12 @@ export type PersonMcpToken = {
   clientSecret?: string
   /** RFC 7009 revocation endpoint, used best effort on disconnect. */
   revocationEndpoint?: string
+  /**
+   * Set when the server refused the refresh token for good. The record is kept
+   * (it still names the endpoints) but cannot be used until the person
+   * reconnects, which replaces the whole record.
+   */
+  reconnectRequired?: { reason: string; at: string }
   updatedAt: string
 }
 
@@ -50,6 +91,9 @@ type FetchLike = (input: string, init: { method: string; headers: Record<string,
   status: number
   json(): Promise<unknown>
 }>
+
+type Sleep = (ms: number) => Promise<void>
+const defaultSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** https, or http for loopback (local development servers). */
 export function isAllowedMcpUrl(value: string): boolean {
@@ -86,8 +130,29 @@ function normalizeToken(value: unknown): PersonMcpToken | null {
     ...(optionalString('clientId') ? { clientId: optionalString('clientId')! } : {}),
     ...(optionalString('clientSecret') ? { clientSecret: optionalString('clientSecret')! } : {}),
     ...(optionalString('revocationEndpoint') ? { revocationEndpoint: optionalString('revocationEndpoint')! } : {}),
+    ...(normalizeReconnect(record.reconnectRequired) ? { reconnectRequired: normalizeReconnect(record.reconnectRequired)! } : {}),
     updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
   }
+}
+
+function normalizeReconnect(value: unknown): PersonMcpToken['reconnectRequired'] | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const record = value as Record<string, unknown>
+  return {
+    reason: typeof record.reason === 'string' ? record.reason : 'reconnect required',
+    at: typeof record.at === 'string' ? record.at : '',
+  }
+}
+
+/**
+ * Whether a stored record can no longer produce an access token without the
+ * person connecting again: the server refused it, or it expired and has no
+ * refresh path.
+ */
+export function personMcpTokenNeedsReconnect(token: PersonMcpToken, now = Date.now()): boolean {
+  if (token.reconnectRequired) return true
+  const expired = token.expires !== undefined && token.expires - REFRESH_SKEW_MS <= now
+  return expired && (!token.refresh || !token.tokenEndpoint)
 }
 
 function readTokenFile(filePath: string): PersonMcpToken | null {
@@ -183,18 +248,18 @@ export function listPersonMcpCredentials({ dataDir, personKey }: { dataDir: stri
     .sort()
 }
 
-async function refreshToken({
+type RefreshOutcome = PersonMcpToken | PersonMcpReconnectRequiredError | Error
+
+/** One token-endpoint request. Errors carry `transient` to drive the retry. */
+async function requestRefresh({
   token,
   now,
   fetchImpl,
 }: {
-  token: PersonMcpToken
+  token: PersonMcpToken & { refresh: string; tokenEndpoint: string }
   now: number
   fetchImpl: FetchLike
-}): Promise<PersonMcpToken | Error> {
-  if (!token.refresh || !token.tokenEndpoint) {
-    return new Error('MCP token expired and cannot be refreshed')
-  }
+}): Promise<{ outcome: RefreshOutcome; transient: boolean; retryDelayMs?: number }> {
   const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: token.refresh })
   if (token.clientId) body.set('client_id', token.clientId)
   if (token.clientSecret) body.set('client_secret', token.clientSecret)
@@ -204,22 +269,67 @@ async function refreshToken({
     body: body.toString(),
     signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
   }).catch((e: unknown) => new Error('MCP token refresh request failed', { cause: e }))
-  if (response instanceof Error) return response
-  if (!response.ok) return new Error(`MCP token refresh rejected (HTTP ${response.status})`)
+  if (response instanceof Error) return { outcome: response, transient: true }
   const data = await response.json().catch(() => null)
   const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
+  if (!response.ok) {
+    const code = typeof record.error === 'string' ? record.error : ''
+    if (PERMANENT_REFRESH_ERRORS.has(code)) {
+      // Only the OAuth error code and the HTTP status: the description may
+      // echo request details and this ends up in logs and chat.
+      return {
+        outcome: new PersonMcpReconnectRequiredError(`MCP token refresh refused (HTTP ${response.status} ${code})`),
+        transient: false,
+      }
+    }
+    const transient = response.status === 429 || response.status >= 500
+    return {
+      outcome: new Error(`MCP token refresh rejected (HTTP ${response.status}${code ? ` ${code}` : ''})`),
+      transient,
+      ...(response.status === 429 ? { retryDelayMs: REFRESH_RATE_LIMIT_DELAY_MS } : {}),
+    }
+  }
   if (typeof record.access_token !== 'string' || !record.access_token) {
-    return new Error('MCP token refresh returned no access token')
+    return { outcome: new Error('MCP token refresh returned no access token'), transient: false }
   }
   const expiresIn = typeof record.expires_in === 'number' && record.expires_in > 0 ? record.expires_in : undefined
+  const { reconnectRequired: _cleared, ...rest } = token
   return {
-    ...token,
-    access: record.access_token,
-    // Servers that rotate refresh tokens return a new one; keep the old one otherwise.
-    refresh: typeof record.refresh_token === 'string' && record.refresh_token ? record.refresh_token : token.refresh,
-    ...(expiresIn ? { expires: now + expiresIn * 1000 } : { expires: undefined }),
-    updatedAt: new Date(now).toISOString(),
+    outcome: {
+      ...rest,
+      access: record.access_token,
+      // Servers that rotate refresh tokens return a new one; keep the old one otherwise.
+      refresh: typeof record.refresh_token === 'string' && record.refresh_token ? record.refresh_token : token.refresh,
+      ...(expiresIn ? { expires: now + expiresIn * 1000 } : { expires: undefined }),
+      updatedAt: new Date(now).toISOString(),
+    },
+    transient: false,
   }
+}
+
+async function refreshToken({
+  token,
+  now,
+  fetchImpl,
+  sleep,
+}: {
+  token: PersonMcpToken
+  now: number
+  fetchImpl: FetchLike
+  sleep: Sleep
+}): Promise<RefreshOutcome> {
+  if (!token.refresh || !token.tokenEndpoint) {
+    return new PersonMcpReconnectRequiredError('MCP token expired and cannot be refreshed')
+  }
+  const refreshable = { ...token, refresh: token.refresh, tokenEndpoint: token.tokenEndpoint }
+  let attempt = await requestRefresh({ token: refreshable, now, fetchImpl })
+  for (let retry = 0; retry < REFRESH_RETRIES && attempt.transient; retry++) {
+    // Same refresh token again: if the first request did rotate server-side,
+    // the server's reuse grace window answers this retry with a fresh pair.
+    await sleep(attempt.retryDelayMs ?? REFRESH_RETRY_DELAY_MS)
+    attempt = await requestRefresh({ token: refreshable, now, fetchImpl })
+  }
+  return attempt.outcome
 }
 
 /**
@@ -233,13 +343,15 @@ export async function getPersonMcpAccessToken({
   credential,
   now = Date.now(),
   fetchImpl = fetch as FetchLike,
+  sleep = defaultSleep,
 }: {
   dataDir: string
   personKey: string
   credential: string
   now?: number
   fetchImpl?: FetchLike
-}): Promise<string | null | Error> {
+  sleep?: Sleep
+}): Promise<string | null | PersonMcpReconnectRequiredError | Error> {
   const invalid = validateRef({ personKey, credential })
   if (invalid) return invalid
   const filePath = tokenPath({ dataDir, personKey, credential })
@@ -247,16 +359,29 @@ export async function getPersonMcpAccessToken({
   // Lock-free fast path: the common case is a valid token.
   const quick = readTokenFile(filePath)
   if (!quick) return null
+  if (quick.reconnectRequired) return reconnectError(quick)
   if (fresh(quick)) return quick.access
 
   return await withPoolLock(lockKey({ dataDir, personKey, credential }), async () => {
     // Re-read under the lock: another turn may have refreshed already.
     const current = readTokenFile(filePath)
     if (!current) return null
+    if (current.reconnectRequired) return reconnectError(current)
     if (fresh(current)) return current.access
-    const refreshed = await refreshToken({ token: current, now, fetchImpl })
+    const refreshed = await refreshToken({ token: current, now, fetchImpl, sleep })
+    if (refreshed instanceof PersonMcpReconnectRequiredError) {
+      // Remember it: retrying a refused token every turn only burns requests
+      // (and, against servers with reuse detection, can look like an attack).
+      const marked: PersonMcpToken = { ...current, reconnectRequired: { reason: refreshed.message, at: new Date(now).toISOString() } }
+      atomicWriteFileSync({ filePath, data: JSON.stringify(marked, null, 2) })
+      return refreshed
+    }
     if (refreshed instanceof Error) return refreshed
     atomicWriteFileSync({ filePath, data: JSON.stringify(refreshed, null, 2) })
     return refreshed.access
   })
+}
+
+function reconnectError(token: PersonMcpToken): PersonMcpReconnectRequiredError {
+  return new PersonMcpReconnectRequiredError(token.reconnectRequired?.reason || 'MCP credential needs to be connected again')
 }

@@ -241,12 +241,24 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
     return
   }
   const version = process.env['ROADIE_VERSION'] || '0.0.0'
+  // Remember the tool names each person server exposed, so the tools can still
+  // answer (with the reason) when the server later becomes unavailable, even in
+  // a fresh Pi process.
+  const toolNameCache = path.join(path.dirname(file), MCP_TOOL_NAME_CACHE_FILE)
+  for (const name of registered.keys()) {
+    if (isPersonMcpServerName(name)) rememberToolNames(toolNameCache, name, visibleServerTools(pi, name))
+  }
   // Built-in servers re-registered with live tools: Pi hides their tools and
   // reconnects, so the run waits for them to return (see waitForBuiltinTools).
   const reconnecting: Array<{ name: string; tools: string[] }> = []
   for (const [name, config] of Object.entries(servers)) {
     const key = JSON.stringify(config)
     if (registered.get(name) === key || native.get(name)?.configKey === key) continue
+    if (typeof config.unavailable === 'string' && config.unavailable && config.enabled !== false) {
+      registerUnavailableServer(pi, { name, configKey: key, message: config.unavailable, registered, native, toolNameCache })
+      continue
+    }
+    if (native.get(name)?.url === UNAVAILABLE_URL) withdrawNativeTools(pi, name, native)
     if (config.enabled === false) {
       if (registered.has(name)) pi.unregisterMcpServer?.(name)
       registered.delete(name)
@@ -272,6 +284,7 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
       } else {
         const how = await registerNativeServer(pi, { name, configKey: key, url: candidate.url, headers: candidate.headers, version, native, replaceBuiltin: registered.has(name) })
         if (how === 'builtin') registered.set(name, key)
+        else rememberToolNames(toolNameCache, name, native.get(name)?.tools ?? [])
         continue
       }
     }
@@ -337,6 +350,82 @@ type McpServerConfig = {
   url?: string
   headers?: Record<string, string>
   enabled?: boolean
+  /** Configured but unusable (e.g. expired credential): tools answer with this. */
+  unavailable?: string
+}
+
+/** Marks a NativeRegistration holding unavailable-server stubs, not a live server. */
+const UNAVAILABLE_URL = ''
+export const MCP_TOOL_NAME_CACHE_FILE = 'mcp-tool-names.json'
+
+function readToolNameCache(file: string): Record<string, string[]> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string[]> : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Record a server's tool names (names only, never arguments or credentials). */
+function rememberToolNames(file: string, server: string, tools: string[]): void {
+  if (tools.length === 0) return
+  const cache = readToolNameCache(file)
+  const sorted = [...new Set(tools)].sort()
+  if (JSON.stringify(cache[server]) === JSON.stringify(sorted)) return
+  cache[server] = sorted
+  try {
+    const temp = `${file}.${process.pid}.tmp`
+    fs.writeFileSync(temp, JSON.stringify(cache), { mode: 0o600 })
+    fs.renameSync(temp, file)
+  } catch (error) {
+    console.error(`[roadie-mcp] could not record tool names for ${server}: ${String(error)}`)
+  }
+}
+
+/**
+ * A configured server that cannot be used right now (its credential expired).
+ * Dropping it would make the model's calls fail as "Tool ... not found", which
+ * says nothing about why. Instead its known tools stay callable and each one
+ * answers with the reason and what the person should do. With no known tool
+ * names, one visible tool carries the message.
+ */
+function registerUnavailableServer(pi: ExtensionApi, input: {
+  name: string
+  configKey: string
+  message: string
+  registered: Map<string, string>
+  native: Map<string, NativeRegistration>
+  toolNameCache: string
+}): void {
+  const { name, configKey, message, registered, native, toolNameCache } = input
+  const live = [
+    ...(native.get(name)?.url === UNAVAILABLE_URL ? [] : native.get(name)?.tools ?? []),
+    ...(registered.has(name) ? visibleServerTools(pi, name) : []),
+  ]
+  rememberToolNames(toolNameCache, name, live)
+  const known = [...new Set([...live, ...(readToolNameCache(toolNameCache)[name] ?? [])])]
+  // The notice tool is always there: a server that was registered on Pi's
+  // built-in client in this process leaves hidden definitions behind, which
+  // may shadow the stubs for its tool names.
+  const tools = [...known, mcpToolName(name, 'unavailable')]
+  if (registered.has(name)) {
+    pi.unregisterMcpServer?.(name)
+    registered.delete(name)
+  }
+  native.delete(name)
+  for (const toolName of tools) {
+    pi.registerTool({
+      name: toolName,
+      label: toolName,
+      description: message,
+      parameters: { type: 'object', properties: {} },
+      async execute() {
+        throw new Error(message)
+      },
+    })
+  }
+  native.set(name, { configKey, tools, url: UNAVAILABLE_URL, headers: {} })
 }
 
 type NativeRegistration = { configKey: string; tools: string[]; url: string; headers: Record<string, string> }

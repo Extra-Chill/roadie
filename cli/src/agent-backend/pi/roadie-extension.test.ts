@@ -225,6 +225,73 @@ describe('person MCP token rotation between turns', () => {
   })
 })
 
+describe('person MCP server with an expired connection', () => {
+  test('its tools stay callable and answer with the reconnect message, then come back on reconnect', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-mcp-expired-'))
+    const file = path.join(directory, 'mcp.json')
+    const server = 'rpm_34273144a2e9_extrachill'
+    const toolName = nativeMcpToolName(server, 'search')
+    const message = 'The extrachill connection for this person has expired. Tell them to run /connect.'
+    const live = (token: string) => ({ url: 'https://example.com/mcp', headers: { Authorization: `Bearer ${token}` }, enabled: true })
+    const write = (config: Record<string, unknown>) => fs.writeFileSync(file, JSON.stringify({ [server]: config }))
+    const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
+      const request = JSON.parse(init.body as string)
+      const result = request.method === 'server/discover'
+        ? { supportedVersions: ['2026-07-28'] }
+        : request.method === 'tools/list'
+          ? { tools: [{ name: 'search', inputSchema: { type: 'object', properties: {} } }] }
+          : { content: [{ type: 'text', text: 'found' }] }
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }))
+    })
+    type Tool = { name: string; description: string; execute: (...args: any[]) => Promise<unknown> }
+    type Handlers = Map<string, (event: { systemPrompt: string }) => Promise<unknown>>
+    const makePi = (tools: Map<string, Tool>, handlers: Handlers) => ({
+      on: (name: string, handler: (event: { systemPrompt: string }) => Promise<unknown>) => handlers.set(name, handler),
+      getAllTools: () => [...tools.values()],
+      registerTool: (tool: Tool) => tools.set(tool.name, tool),
+      unregisterMcpServer: vi.fn(),
+      registerMcpServer: vi.fn(),
+    })
+    vi.stubEnv('ROADIE_PI_MCP_FILE', file)
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const tools = new Map<string, Tool>()
+      const handlers: Handlers = new Map()
+      write(live('A'))
+      roadieExtension(makePi(tools, handlers) as unknown as Parameters<typeof roadieExtension>[0])
+      const turn = () => handlers.get('before_agent_start')!({ systemPrompt: '' })
+      const call = (name: string) => tools.get(name)!.execute('call', {}, undefined, undefined, { ui: {} })
+      await turn()
+      await expect(call(toolName)).resolves.toMatchObject({ content: [{ text: 'found' }] })
+
+      write({ ...live(''), headers: {}, unavailable: message })
+      await turn()
+      // The known tool still exists (no "Tool not found") and explains itself.
+      await expect(call(toolName)).rejects.toThrow(message)
+      const notice = tools.get(nativeMcpToolName(server, 'unavailable'))
+      expect(notice?.description).toBe(message)
+      const requests = fetchMock.mock.calls.length
+
+      // A fresh Pi process that never saw the server live still knows its tool names.
+      const freshTools = new Map<string, Tool>()
+      const freshHandlers: Handlers = new Map()
+      roadieExtension(makePi(freshTools, freshHandlers) as unknown as Parameters<typeof roadieExtension>[0])
+      await freshHandlers.get('before_agent_start')!({ systemPrompt: '' })
+      await expect(freshTools.get(toolName)!.execute('call', {}, undefined, undefined, { ui: {} })).rejects.toThrow(message)
+      expect(fetchMock).toHaveBeenCalledTimes(requests)
+
+      // Reconnected: the live tool is back.
+      write(live('B'))
+      await turn()
+      await expect(call(toolName)).resolves.toMatchObject({ content: [{ text: 'found' }] })
+    } finally {
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('person MCP token rotation on the built-in client (#490)', () => {
   // Pi's built-in MCP, as it behaves: a re-registered config is handled
   // asynchronously, hiding the server's tools until the new connection lists them.

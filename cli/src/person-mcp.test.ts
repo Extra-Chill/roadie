@@ -10,18 +10,24 @@ import type { AgentBackend } from './agent-backend/types.js'
 import { evaluatePermission, parsePermissionRules } from './permission-policy.js'
 import { clearIdentityCache, resolvePerson, type PersonLookup } from './identity.js'
 import {
+  PersonMcpReconnectRequiredError,
   getPersonMcpAccessToken,
   listPersonMcpCredentials,
+  personMcpTokenNeedsReconnect,
+  readPersonMcpToken,
   personMcpDir,
   removePersonMcpToken,
   setPersonMcpToken,
 } from './credentials/person-mcp-store.js'
 import {
   PERSON_MCP_TOOL_GLOB,
+  personMcpReconnectMessage,
   personMcpScope,
   personMcpServerName,
   registerPersonMcpServers,
 } from './person-mcp.js'
+import { personMcpConnectionStates } from './person-connect.js'
+import { getPromptContext } from './system-message.js'
 import { applyPersonToIngress, type IngressInput } from './session-handler/ingress-input.js'
 
 let dir: string
@@ -64,7 +70,7 @@ afterEach(() => {
   clearIdentityCache()
 })
 
-type AddCall = { directory: string; name: string; url: string; headers: Record<string, string> }
+type AddCall = { directory: string; name: string; url: string; headers: Record<string, string>; unavailable?: string }
 
 function fakeBackend() {
   const calls: AddCall[] = []
@@ -189,7 +195,137 @@ describe('per-person token store', () => {
 
   test('an expired token without a refresh path is an error, not a stale token', async () => {
     await setPersonMcpToken({ dataDir, personKey: 'wp:stale', credential: 'dead', token: { access: 'x', expires: 1 } })
-    expect(await getPersonMcpAccessToken({ dataDir, personKey: 'wp:stale', credential: 'dead', now: 10_000_000 })).toBeInstanceOf(Error)
+    expect(await getPersonMcpAccessToken({ dataDir, personKey: 'wp:stale', credential: 'dead', now: 10_000_000 })).toBeInstanceOf(PersonMcpReconnectRequiredError)
+  })
+})
+
+describe('refresh failures', () => {
+  const now = 50_000_000
+  const expiredToken = (refresh: string) => ({
+    access: 'old-access',
+    expires: now - 1,
+    refresh,
+    tokenEndpoint: 'https://auth.example.com/oauth/token',
+    clientId: 'client',
+  })
+  const noSleep = async () => {}
+
+  test('a timed-out refresh is retried with the same token and succeeds', async () => {
+    const personKey = 'wp:timeout'
+    await setPersonMcpToken({ dataDir, personKey, credential: 'slow', token: expiredToken('refresh-1') })
+    const bodies: string[] = []
+    let attempt = 0
+    const fetchImpl = async (_url: string, init: { body: string }) => {
+      bodies.push(init.body)
+      attempt++
+      if (attempt === 1) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      return { ok: true, status: 200, json: async () => ({ access_token: 'fresh', refresh_token: 'refresh-2', expires_in: 3600 }) }
+    }
+    expect(await getPersonMcpAccessToken({ dataDir, personKey, credential: 'slow', now, fetchImpl, sleep: noSleep })).toBe('fresh')
+    expect(bodies).toHaveLength(2)
+    expect(bodies.every((body) => body.includes('refresh_token=refresh-1'))).toBe(true)
+    expect(readPersonMcpToken({ dataDir, personKey, credential: 'slow' })).toMatchObject({ access: 'fresh', refresh: 'refresh-2' })
+  })
+
+  test('a server error is retried; a second failure is transient and leaves the record usable', async () => {
+    const personKey = 'wp:5xx'
+    await setPersonMcpToken({ dataDir, personKey, credential: 'busy', token: expiredToken('refresh-1') })
+    let calls = 0
+    const fetchImpl = async () => {
+      calls++
+      return { ok: false, status: 503, json: async () => ({}) }
+    }
+    const result = await getPersonMcpAccessToken({ dataDir, personKey, credential: 'busy', now, fetchImpl, sleep: noSleep })
+    expect(result).toBeInstanceOf(Error)
+    expect(result).not.toBeInstanceOf(PersonMcpReconnectRequiredError)
+    expect(calls).toBe(2)
+    const stored = readPersonMcpToken({ dataDir, personKey, credential: 'busy' })!
+    expect(stored.reconnectRequired).toBeUndefined()
+    expect(personMcpTokenNeedsReconnect(stored, now)).toBe(false)
+  })
+
+  test('invalid_grant marks the record for reconnect and stops calling the token endpoint', async () => {
+    const personKey = 'wp:revoked'
+    await setPersonMcpToken({ dataDir, personKey, credential: 'extrachill', token: expiredToken('refresh-stale') })
+    let calls = 0
+    const fetchImpl = async () => {
+      calls++
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ error: 'invalid_grant', error_description: 'Refresh token reuse detected. Please log in again.' }),
+      }
+    }
+    const first = await getPersonMcpAccessToken({ dataDir, personKey, credential: 'extrachill', now, fetchImpl, sleep: noSleep })
+    expect(first).toBeInstanceOf(PersonMcpReconnectRequiredError)
+    expect((first as Error).message).toBe('MCP token refresh refused (HTTP 400 invalid_grant)')
+    // Permanent: not retried.
+    expect(calls).toBe(1)
+    const stored = readPersonMcpToken({ dataDir, personKey, credential: 'extrachill' })!
+    expect(stored.reconnectRequired?.reason).toContain('invalid_grant')
+    expect(personMcpTokenNeedsReconnect(stored, now)).toBe(true)
+
+    // Later turns do not hit the token endpoint again.
+    const second = await getPersonMcpAccessToken({ dataDir, personKey, credential: 'extrachill', now: now + 60_000, fetchImpl, sleep: noSleep })
+    expect(second).toBeInstanceOf(PersonMcpReconnectRequiredError)
+    expect(calls).toBe(1)
+
+    // The /connect status says so and offers Connect again.
+    const servers = [{ name: 'extrachill', url: MCP_URL, credential: 'extrachill' }]
+    expect(personMcpConnectionStates({ dataDir, personKey, servers })).toEqual([{ server: servers[0], connected: false, expired: true }])
+
+    // Reconnecting stores a new record, which clears the mark.
+    await setPersonMcpToken({ dataDir, personKey, credential: 'extrachill', token: { access: 'reconnected' } })
+    expect(await getPersonMcpAccessToken({ dataDir, personKey, credential: 'extrachill', now, fetchImpl, sleep: noSleep })).toBe('reconnected')
+    expect(personMcpConnectionStates({ dataDir, personKey, servers })).toEqual([{ server: servers[0], connected: true }])
+  })
+})
+
+describe('expired connections', () => {
+  test('stay registered as unavailable with reconnect instructions instead of vanishing', async () => {
+    const personKey = 'wp:expired'
+    const servers = [{ name: 'extrachill', url: MCP_URL, credential: 'extrachill' }]
+    await setPersonMcpToken({ dataDir, personKey, credential: 'extrachill', token: { access: 'live' } })
+    const { backend, calls, toggles } = fakeBackend()
+    const name = personMcpServerName({ personKey, name: 'extrachill' })
+    const reconnect: string[] = []
+    const register = () => registerPersonMcpServers({
+      backend,
+      directory: '/proj',
+      dataDir,
+      personKey,
+      servers,
+      onReconnectRequired: (server) => reconnect.push(server.name),
+    })
+    expect(await register()).toEqual([name])
+    expect(calls.at(-1)?.unavailable).toBeUndefined()
+
+    // The server revoked the token family; the stored record is marked.
+    await setPersonMcpToken({ dataDir, personKey, credential: 'extrachill', token: { access: 'dead', expires: 1 } })
+    expect(await register()).toEqual([name])
+    expect(calls.at(-1)).toMatchObject({ name, headers: {}, unavailable: personMcpReconnectMessage('extrachill') })
+    expect(calls.at(-1)?.unavailable).toContain('/connect')
+    expect(toggles).toEqual([])
+    expect(reconnect).toEqual(['extrachill'])
+
+    // Unchanged on the next turn: not re-added, still reported.
+    const added = calls.length
+    expect(await register()).toEqual([name])
+    expect(calls).toHaveLength(added)
+    expect(reconnect).toEqual(['extrachill', 'extrachill'])
+
+    // Reconnecting brings the real server back.
+    await setPersonMcpToken({ dataDir, personKey, credential: 'extrachill', token: { access: 'again' } })
+    expect(await register()).toEqual([name])
+    expect(calls.at(-1)).toMatchObject({ headers: { Authorization: 'Bearer again' } })
+    expect(calls.at(-1)?.unavailable).toBeUndefined()
+  })
+
+  test('the turn context tells the agent to have the speaker run /connect', () => {
+    const context = getPromptContext({ platform: 'discord', personMcpScope: personMcpScope('wp:1'), personMcpReconnect: ['extrachill'] })
+    expect(context).toContain('extrachill connection has expired')
+    expect(context).toContain('/connect')
+    expect(getPromptContext({ platform: 'discord', personMcpScope: personMcpScope('wp:1') })).not.toContain('expired')
   })
 })
 
