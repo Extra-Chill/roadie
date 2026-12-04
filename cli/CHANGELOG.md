@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.94.0] - 2026-12-04
+
+### Added
+- render cross-thread prompts as expandable cards
+
 ## [0.93.2] - 2026-12-04
 
 ### Fixed
