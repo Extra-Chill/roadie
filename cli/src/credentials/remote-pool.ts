@@ -55,10 +55,13 @@ export function readRemotePoolConfig(
   return { url: url.replace(/\/+$/, ''), key }
 }
 
+/** The pool host did not answer at all (down, or its network not up yet), as opposed to refusing. */
+export class PoolHostUnreachableError extends Error {}
+
 /** The rotations and models the pool host serves this client. */
 export async function fetchRemotePoolCatalog({ config, fetchImpl = fetch }: { config: RemotePoolConfig; fetchImpl?: RelayFetch }): Promise<PoolCatalog | Error> {
   const response = await fetchImpl(`${config.url}${POOL_CATALOG_PATH}`, { headers: { [PROXY_KEY_HEADER]: config.key } })
-    .catch((cause: unknown) => new Error(`pool host ${config.url} is unreachable`, { cause }))
+    .catch((cause: unknown) => new PoolHostUnreachableError(`pool host ${config.url} is unreachable`, { cause }))
   if (response instanceof Error) return response
   if (!response.ok) return new Error(`pool host ${config.url} refused the catalog request (HTTP ${response.status}); check this bot's client key`)
   const body = (await response.json().catch(() => undefined)) as Partial<PoolCatalog> | undefined
@@ -88,6 +91,45 @@ export type RemotePoolRelay = {
   /** Release the session's route pin on the pool host. */
   endTurn(sessionId: string): Promise<void>
   close(): Promise<void>
+}
+
+export const DEFAULT_CATALOG_WAIT_MS = 5 * 60_000
+const CATALOG_RETRY_INITIAL_MS = 5_000
+const CATALOG_RETRY_MAX_MS = 30_000
+
+/**
+ * The catalog, waiting out an unreachable pool host for up to `waitMs`. At
+ * boot the bot often starts before the tailnet is up; the pool is only wired
+ * in at startup, so giving up at once leaves every session without a key until
+ * a manual restart. A refusal or bad answer returns immediately.
+ */
+export async function fetchRemotePoolCatalogWithRetry({
+  config,
+  fetchImpl = fetch,
+  waitMs = DEFAULT_CATALOG_WAIT_MS,
+  initialDelayMs = CATALOG_RETRY_INITIAL_MS,
+  maxDelayMs = CATALOG_RETRY_MAX_MS,
+  onRetry,
+}: {
+  config: RemotePoolConfig
+  fetchImpl?: RelayFetch
+  waitMs?: number
+  initialDelayMs?: number
+  maxDelayMs?: number
+  onRetry?: (error: Error, delayMs: number) => void
+}): Promise<PoolCatalog | Error> {
+  const deadline = Date.now() + waitMs
+  let delayMs = initialDelayMs
+  for (;;) {
+    const catalog = await fetchRemotePoolCatalog({ config, fetchImpl })
+    if (!(catalog instanceof PoolHostUnreachableError)) return catalog
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return catalog
+    const wait = Math.min(delayMs, remaining)
+    onRetry?.(catalog, wait)
+    await new Promise((resolve) => setTimeout(resolve, wait))
+    delayMs = Math.min(delayMs * 2, maxDelayMs)
+  }
 }
 
 const MODEL_PATH = '/v1/messages'

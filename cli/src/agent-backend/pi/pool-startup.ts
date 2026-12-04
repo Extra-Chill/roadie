@@ -2,12 +2,15 @@
 
 import path from 'node:path'
 import { getDataDir } from '../../config.js'
+import { createLogger, LogPrefix } from '../../logger.js'
 import { poolCatalog, startMessagesProxy } from '../../credentials/messages-proxy.js'
 import { clearSessionRoute } from '../../credentials/routes.js'
 import { resolveSessionPoolHeader } from '../../credentials/session-pools.js'
-import { fetchRemotePoolCatalog, readRemotePoolConfig, startRemotePoolRelay } from '../../credentials/remote-pool.js'
+import { fetchRemotePoolCatalogWithRetry, readRemotePoolConfig, startRemotePoolRelay } from '../../credentials/remote-pool.js'
 import { SHARED_POOL_ID } from '../../credentials/store.js'
 import { setPickerHiddenRotations, writePiPoolAgentDir } from './pool.js'
+
+const logger = createLogger(LogPrefix.CREDENTIALS)
 
 /** Fixed listen address for external pool clients (#171); ephemeral when unset. */
 export function piPoolListenOptions(env: NodeJS.ProcessEnv = process.env): { host?: string; port?: number } | Error {
@@ -33,7 +36,10 @@ export async function startPiPool(): Promise<Error | {
   const remote = readRemotePoolConfig()
   if (remote instanceof Error) return remote
   if (remote) {
-    const catalog = await fetchRemotePoolCatalog({ config: remote })
+    const catalog = await fetchRemotePoolCatalogWithRetry({
+      config: remote,
+      onRetry: (error, delayMs) => logger.warn(`${error.message}; retrying in ${Math.round(delayMs / 1000)}s`),
+    })
     if (catalog instanceof Error) return catalog
     if (Object.keys(catalog.rotations).length === 0) return new Error(`the pool host ${remote.url} serves this client no rotation`)
     const relay = await startRemotePoolRelay({ config: remote }).catch((cause: unknown) => new Error('remote pool relay failed to start', { cause }))

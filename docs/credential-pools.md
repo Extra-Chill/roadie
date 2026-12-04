@@ -257,6 +257,11 @@ A Roadie bot uses the host instead of its local pool with:
 | `ROADIE_POOL_KEY_FILE` | file holding the bot's client key; model requests use it |
 | `ROADIE_POOL_ADMIN_KEY_FILE` | optional: file holding an `--admin` client key; `/credentials` and the `roadie credentials` account verbs use it |
 
+The bot fetches the host's catalog at startup. If the host is unreachable
+(it is down, or the bot started before the tailnet came up), the bot retries
+with backoff for up to five minutes before it starts without the pool. A host
+that answers but refuses the bot's key fails at once.
+
 With `ROADIE_POOL_ADMIN_KEY_FILE` set, `/credentials` on the bot
 add, list, reorder and remove the host's accounts. The OAuth code exchange
 runs on the host, so the token never reaches the bot. Without it those

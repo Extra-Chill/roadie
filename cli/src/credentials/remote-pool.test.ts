@@ -10,7 +10,7 @@ import { addPoolClient } from './pool-clients.js'
 import { addPoolOAuthAccount, setPoolRotation, SHARED_POOL_ID } from './store.js'
 import { readSessionRoute } from './routes.js'
 import { PI_POOL_PROVIDER, writePiPoolAgentDir } from '../agent-backend/pi/pool.js'
-import { fetchRemotePoolCatalog, readRemotePoolConfig, startRemotePoolRelay, type RemotePoolRelay } from './remote-pool.js'
+import { fetchRemotePoolCatalog, fetchRemotePoolCatalogWithRetry, PoolHostUnreachableError, readRemotePoolConfig, startRemotePoolRelay, type RemotePoolRelay } from './remote-pool.js'
 
 const tempDir = () => fs.mkdtempSync(path.join(process.env['TMPDIR'] || os.tmpdir(), 'remote-pool-'))
 
@@ -211,5 +211,53 @@ describe('startRemotePoolRelay', () => {
   test('end-turn needs a client key on the host', async () => {
     const { host } = await poolHost()
     expect((await fetch(`${host.baseUrl}${POOL_END_TURN_PATH}`, { method: 'POST' })).status).toBe(401)
+  })
+})
+
+describe('waiting out an unreachable pool host', () => {
+  const config = { url: 'http://pool.test', key: 'k' }
+  const catalogResponse = () => new Response(JSON.stringify({ rotations: { opus: { entries: ['anthropic/claude-opus-4-8'] } } }), { status: 200 })
+
+  test('retries while the host is unreachable, then returns its catalog', async () => {
+    let calls = 0
+    const retries: number[] = []
+    const catalog = await fetchRemotePoolCatalogWithRetry({
+      config,
+      fetchImpl: async () => {
+        calls++
+        if (calls < 3) throw new TypeError('fetch failed')
+        return catalogResponse()
+      },
+      initialDelayMs: 1,
+      onRetry: (_error, delayMs) => retries.push(delayMs),
+    })
+    expect(catalog).toEqual({ rotations: { opus: { entries: ['anthropic/claude-opus-4-8'] } }, adaptiveRotations: [] })
+    expect(calls).toBe(3)
+    expect(retries).toEqual([1, 2])
+  })
+
+  test('gives up with the unreachable error once the wait is spent', async () => {
+    const catalog = await fetchRemotePoolCatalogWithRetry({
+      config,
+      fetchImpl: async () => { throw new TypeError('fetch failed') },
+      waitMs: 20,
+      initialDelayMs: 5,
+    })
+    expect(catalog).toBeInstanceOf(PoolHostUnreachableError)
+  })
+
+  test('a refusal returns at once without retrying', async () => {
+    let calls = 0
+    const catalog = await fetchRemotePoolCatalogWithRetry({
+      config,
+      fetchImpl: async () => {
+        calls++
+        return new Response('no', { status: 401 })
+      },
+      initialDelayMs: 1,
+    })
+    expect(catalog).toBeInstanceOf(Error)
+    expect(catalog).not.toBeInstanceOf(PoolHostUnreachableError)
+    expect(calls).toBe(1)
   })
 })
