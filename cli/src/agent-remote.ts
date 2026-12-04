@@ -5,7 +5,7 @@
 // exports ROADIE_AGENT_TOKEN instead, see agent-token.ts). The `roadie`
 // subcommands agents are told to run — send, session list/search/read/wait/
 // editors/archive/abort/title/discord-url, task list/edit/delete, project
-// list/remove/open-in-discord, thread list, channel list/read/webhooks, user
+// list/remove/open-in-discord, thread list/messages, channel list/read/webhooks, user
 // list — detect
 // that mode here and call typed JSON endpoints on the bot's local HTTP server
 // instead of opening the database.
@@ -70,12 +70,16 @@ export const AGENT_PROJECTS_PATH = '/roadie/agent/projects'
 export const AGENT_PROJECT_REMOVE_PATH = '/roadie/agent/projects/remove'
 export const AGENT_PROJECT_OPEN_IN_DISCORD_PATH = '/roadie/agent/projects/open-in-discord'
 export const AGENT_THREADS_PATH = '/roadie/agent/threads'
+export const AGENT_THREAD_MESSAGES_PATH = '/roadie/agent/threads/messages'
 export const AGENT_USERS_PATH = '/roadie/agent/users'
 export const AGENT_CHANNELS_PATH = '/roadie/agent/channels'
 export const AGENT_CHANNEL_MESSAGES_PATH = '/roadie/agent/channels/messages'
 export const AGENT_CHANNEL_WEBHOOKS_PATH = '/roadie/agent/channels/webhooks'
 
 export class AgentRequestError extends Error {}
+
+/** A well-formed request outside the token's scope (answered with 403). */
+export class AgentScopeError extends Error {}
 
 /** Message operator-only commands print when run inside an agent tool shell. */
 export const AGENT_OPERATOR_ONLY_MESSAGE = 'this command is operator-only; ask the user to run it'
@@ -444,6 +448,36 @@ export function buildAgentChannelReadArgs(query: URLSearchParams): string[] {
   return args
 }
 
+/**
+ * `thread messages` for an agent token: always the token's own thread. A
+ * thread named in the query must be that thread; anything else is refused.
+ */
+export function buildAgentThreadMessagesArgs({
+  query,
+  ownThreadId,
+}: {
+  query: URLSearchParams
+  ownThreadId: string | undefined
+}): string[] {
+  const requested = queryValue(query, 'thread') !== undefined ? requireSnowflake(query, 'thread') : undefined
+  if (!ownThreadId) throw new AgentScopeError('agent token has no thread bound to its session')
+  if (requested !== undefined && requested !== ownThreadId) {
+    throw new AgentScopeError('agent tokens can read only their own thread')
+  }
+  const args = ['thread', 'messages', `--thread=${ownThreadId}`]
+  const limit = queryInteger(query, 'limit', 1)
+  if (limit !== undefined) {
+    if (Number.parseInt(limit, 10) > 100) throw new AgentRequestError('limit must be <= 100')
+    args.push(`--limit=${limit}`)
+  }
+  if (queryValue(query, 'before') !== undefined) {
+    args.push(`--before=${requireSnowflake(query, 'before')}`)
+  }
+  if (queryFlag(query, 'json')) args.push('--json')
+  if (queryFlag(query, 'downloadAttachments')) args.push('--download-attachments')
+  return args
+}
+
 export function buildAgentChannelWebhooksArgs(query: URLSearchParams): string[] {
   const args = ['channel', 'webhooks', `--channel=${requireSnowflake(query, 'channel')}`]
   if (queryFlag(query, 'json')) args.push('--json')
@@ -782,6 +816,11 @@ export async function handleAgentRequest(
       await runAgentChild(buildAgentProjectListArgs(url.searchParams), res)
       return
     }
+    if (req.method === 'GET' && url.pathname === AGENT_THREAD_MESSAGES_PATH) {
+      const ownThreadId = await getThreadIdBySessionId(sessionId)
+      await runAgentChild(buildAgentThreadMessagesArgs({ query: url.searchParams, ownThreadId }), res)
+      return
+    }
     if (req.method === 'GET' && url.pathname === AGENT_THREADS_PATH) {
       await runAgentChild(buildAgentThreadListArgs(url.searchParams), res)
       return
@@ -906,6 +945,10 @@ export async function handleAgentRequest(
   } catch (error) {
     if (error instanceof AgentRequestError) {
       respondJson(res, 400, { error: error.message })
+      return
+    }
+    if (error instanceof AgentScopeError) {
+      respondJson(res, 403, { error: error.message })
       return
     }
     throw error

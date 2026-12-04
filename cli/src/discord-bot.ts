@@ -105,6 +105,8 @@ import {
   getDefaultRoadieDirectory,
 } from './channel-management.js'
 import { store } from './store.js'
+import { claimThreadMessage, runThreadBackfill } from './discord-thread-backfill.js'
+import { backfillNote } from './thread-backfill.js'
 
 export {
   initDatabase,
@@ -356,6 +358,7 @@ export async function startDiscordBot({
   registerBotLifecycleHandlers()
 
   let currentAppId: string | undefined = appId
+  let backfillReady = false
 
   const cleanupDeletedDiscordThread = async (threadId: string) => {
     const abortActiveRun = await isCurrentThreadSessionBinding(threadId)
@@ -455,6 +458,9 @@ export async function startDiscordBot({
       )
     })
     void doAction('ready', {})
+    backfillReady = true
+    // Messages posted while Roadie was down never reach MessageCreate.
+    void runThreadBackfill({ client: c, intake: backfillIntake })
 
     // Channel logging is informational only; do it in background so startup stays responsive.
     void (async () => {
@@ -579,6 +585,10 @@ export async function startDiscordBot({
       )
     }
     shardReconnectState.delete(shardId)
+    // A fresh IDENTIFY replays nothing: backfill what the gap missed.
+    if (backfillReady && discordClient.isReady()) {
+      void runThreadBackfill({ client: discordClient, intake: backfillIntake })
+    }
   })
 
   discordClient.on(Events.Invalidated, () => {
@@ -590,7 +600,11 @@ export async function startDiscordBot({
   // queueing and attribution are identical. `source` is the Discord message
   // that carries the words (for voice, the posted transcript).
   const handleDiscordIntake = async (incoming: DiscordIntake) => {
-    const { source: message, author, member: speakerMember, text, spoken = false } = incoming
+    const { source: message, author, member: speakerMember, text, spoken = false, backfill } = incoming
+    // Dedupe by message ID: a live event racing the startup backfill (or the
+    // reverse) must not deliver the same message twice. Spoken intake reuses
+    // the transcript Roadie just posted, which MessageCreate already claimed.
+    if (!spoken && message.channel.isThread() && !claimThreadMessage(message.channel.id, message.id)) return
     const threadIngressSlot =
       message.channel.isThread() || message.channel.type === ChannelType.GuildText || message.channel.type === ChannelType.DM
         ? reserveThreadIngress(message.channel.id)
@@ -958,6 +972,10 @@ export async function startDiscordBot({
         // ! prefix runs a shell command in the thread's working directory
         // instead of starting/continuing a session.
         if (!spoken && intake.outcome === 'respond' && content?.startsWith('!') && projectDirectory) {
+          if (backfill) {
+            discordLogger.log(`[BACKFILL] Not running stale shell command from message ${message.id}`)
+            return
+          }
           const shellCmd = content.slice(1).trim()
           if (shellCmd) {
             threadIngressSlot?.release()
@@ -1084,11 +1102,14 @@ export async function startDiscordBot({
               message, thread, text: content, includeExtras: false,
               excludeTextAttachment: promptCard.displayAttachmentName,
             })
-            return preprocessExistingThreadMessage({
+            const resolved = await preprocessExistingThreadMessage({
               message,
               thread,
               isCliInjected: isCliInjectedPrompt,
             })
+            if (!backfill || resolved.skip) return resolved
+            const note = backfillNote({ timestamp: message.createdAt.toISOString(), overflow: backfill.overflow })
+            return { ...resolved, prompt: `${note}\n${resolved.prompt}` }
           },
         })
       }
@@ -1336,6 +1357,15 @@ export async function startDiscordBot({
       member: message.member,
       text: message.content,
       source: message,
+    })
+  const backfillIntake = (message: Message, backfill: { overflow: number }) =>
+    handleDiscordIntake({
+      channel: message.channel,
+      author: message.author,
+      member: message.member,
+      text: message.content,
+      source: message,
+      backfill,
     })
   activeDiscordIntake = handleDiscordIntake
   discordClient.on(Events.MessageCreate, handleNativeMessage)
@@ -1660,6 +1690,8 @@ export type DiscordIntake = {
   source: Message
   /** Spoken through the voice bridge: addressed to Roadie, never a shell command. */
   spoken?: boolean
+  /** Replayed by the startup/reconnect backfill (roadie#505), not a live event. */
+  backfill?: { overflow: number }
 }
 
 let stopVoiceBridge: (() => void) | undefined

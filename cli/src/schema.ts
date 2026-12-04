@@ -39,6 +39,16 @@ export const thread_sessions = sqliteCore.sqliteTable('thread_sessions', {
   updated_at: datetime('updated_at').default(orm.sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
 })
 
+// Newest Discord message ID Roadie's intake saw in each session thread.
+// Startup/reconnect backfill fetches history after it so messages posted while
+// Roadie was down are delivered instead of lost (roadie#505). Kept out of
+// thread_sessions so rebinding a session never resets it.
+export const thread_ingest_watermarks = sqliteCore.sqliteTable('thread_ingest_watermarks', {
+  thread_id: sqliteCore.text('thread_id').primaryKey().notNull(),
+  last_message_id: sqliteCore.text('last_message_id').notNull(),
+  updated_at: datetime('updated_at').default(orm.sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
+})
+
 // Only newly created forks awaiting their first task prompt. Separate from
 // session history; this marker survives runtime reconstruction and restart.
 export const pending_session_titles = sqliteCore.sqliteTable('pending_session_titles', {
@@ -445,6 +455,7 @@ export const relations = defineRelations({
   chat_interactions,
   thread_sessions,
   thread_queue_items,
+  thread_ingest_watermarks,
   session_events,
   part_messages,
   activity_cards,

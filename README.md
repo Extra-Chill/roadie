@@ -70,6 +70,12 @@ A message sent during an active run **never interrupts it**. The agent picks it 
 
 To stop a run, use `/abort`. To have something done after the current task, say so in the message ("after you finish, run the tests").
 
+### Messages sent while Roadie is down
+
+Roadie records the newest message it has seen in each session thread. After a restart or a gateway reconnect, it fetches what each active (non-archived) session thread received since then and delivers those messages oldest first, through the same intake as live messages: the same author, audience and role checks, and the same attachment handling. Each replayed message is marked as delivered late. The replay is bounded: messages older than 24 hours are skipped, at most 20 messages per thread are replayed (the newest), and each message ID is delivered only once, even when a live event races the replay. Roadie's own posts and `!` shell commands are never replayed. A thread with no recorded position yet (for example, the first start after upgrading) uses Roadie's newest message in that thread as its starting point. If there is no such message, tracking starts from the thread's current message and nothing is replayed.
+
+Agents can also recover a missed message themselves: `roadie thread messages [--limit N] [--before <id>] [--json] [--download-attachments]` reads the current thread, and `--download-attachments` saves its files under the session's attachments directory (`<data dir>/attachments/<session id>/`) and prints the local paths. In an agent shell the command always reads the agent's own thread. It defaults to that thread and rejects any other thread ID.
+
 ## Platforms
 
 ### Discord
@@ -331,7 +337,7 @@ The most common Discord slash commands (Slack exposes the session commands throu
 | `/connect` | Link your chat identity first if needed, then list your tool accounts with Connect/Disconnect buttons (OAuth sign-in: device grant, or browser PKCE when the server has none) |
 | `/start` | Show the welcome and how to use Roadie, privately |
 
-The CLI covers the same ground for scripts and other agents: `roadie send` (start or continue sessions, schedule tasks, attach files), `roadie session` (`list`, `read`, `search`, `wait`, `archive`, `fork`). In an agent shell, `roadie session fork [--session <id>] [--channel <id>] [--prompt <text>] [--from <message id>] [--json]` branches your session just like `/fork`, optionally into another Roadie-bound project channel. Other CLI commands include `roadie project`, `roadie task`, `roadie channel` (`list`, `read`, `webhooks`) and `roadie upload-to-chat`. `roadie channel list [--guild <id>] [--json]` returns each channel's ID, name, type and parent category across the bot's guilds, so agents can find a channel ID by name without the bot token; `roadie send --channel '#name'` resolves a unique name the same way and fails on ambiguous names. Run `roadie --help` or `roadie <command> --help` for the details.
+The CLI covers the same ground for scripts and other agents: `roadie send` (start or continue sessions, schedule tasks, attach files), `roadie session` (`list`, `read`, `search`, `wait`, `archive`, `fork`). In an agent shell, `roadie session fork [--session <id>] [--channel <id>] [--prompt <text>] [--from <message id>] [--json]` branches your session just like `/fork`, optionally into another Roadie-bound project channel. Other CLI commands include `roadie project`, `roadie task`, `roadie channel` (`list`, `read`, `webhooks`), `roadie thread` (`list`, `messages`) and `roadie upload-to-chat`. `roadie channel list [--guild <id>] [--json]` returns each channel's ID, name, type and parent category across the bot's guilds, so agents can find a channel ID by name without the bot token; `roadie send --channel '#name'` resolves a unique name the same way and fails on ambiguous names. Run `roadie --help` or `roadie <command> --help` for the details.
 
 ## Documentation
 
