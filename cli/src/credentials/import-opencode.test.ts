@@ -203,6 +203,16 @@ describe('importOpencodeCredentials', () => {
     expect(reportText(result)).not.toContain(first.access)
   })
 
+  test('persists the rotation entry email onto the anthropic pool account', async () => {
+    fs.writeFileSync(path.join(opencodeData, 'anthropic-oauth-accounts.json'), JSON.stringify([
+      { type: 'oauth', refresh: 'ok-rt-secret-1', access: 'ok-at-secret-1', expires: 1893456000001, email: ' max@example.com ' },
+    ]))
+    importResult(await importOpencodeCredentials({ dataDir, opencodeData }))
+    expect(readPoolAccounts({ dataDir, poolId: SHARED_POOL_ID })).toMatchObject([
+      { provider: 'anthropic', type: 'oauth', email: 'max@example.com' },
+    ])
+  })
+
   test('imports auth.json and rotation accounts with labels, skipping un-adapted providers', async () => {
     writeOpencodeFixture()
     const result = importResult(await importOpencodeCredentials({ dataDir, opencodeData }))

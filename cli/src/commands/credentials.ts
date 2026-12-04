@@ -4,6 +4,7 @@
 //
 // Subcommands:
 //   /credentials list                        — accounts + rotations (no secrets)
+//   /credentials usage                       — per-account plan usage, cooling, reset
 //   /credentials add                         — provider picker: OAuth or API key
 //   /credentials remove account:<id>         — remove an account
 //   /credentials reorder account:<id> position:<n> — move an account in the
@@ -62,6 +63,7 @@ import {
   type PoolAccounts,
   type PoolOAuthProvider,
 } from '../credentials/pool-accounts.js'
+import { formatPoolUsage } from '../credentials/pool-usage-format.js'
 
 // ── Target pool resolution ──────────────────────────────────────
 
@@ -202,7 +204,8 @@ export const CREDENTIALS_OAUTH_MODAL_PREFIX = 'credentials_oauth_code:'
 
 function describeAccount({ account, now }: { account: PoolAccountView; now: number }): string {
   const parts: string[] = [account.provider, account.type]
-  if (account.label) parts.push(account.label)
+  const name = account.name ?? account.label
+  if (name) parts.push(name)
   if (account.expiresAt) parts.push(`access expires ${account.expiresAt}`)
   if (typeof account.coolingUntil === 'number' && account.coolingUntil > now) {
     parts.push(`cooling ${Math.ceil((account.coolingUntil - now) / 1000)}s`)
@@ -268,6 +271,9 @@ export async function handleCredentialsCommand({
     case 'list':
       await handleCredentialsList(command)
       return
+    case 'usage':
+      await handleCredentialsUsage(command)
+      return
     case 'add':
       await handleCredentialsAdd(command)
       return
@@ -320,6 +326,33 @@ async function handleCredentialsList(
       now: Date.now(),
     }),
   })
+}
+
+/** Plan usage per account, through the same seam and shared-pool admin rule as list. */
+async function handleCredentialsUsage(
+  command: ChatInputCommandInteraction,
+): Promise<void> {
+  await command.deferReply({ flags: MessageFlags.Ephemeral })
+  const target = await resolveTargetPoolForInteraction({
+    interaction: command,
+    requestShared: requestSharedOption(command),
+  })
+  if (target instanceof Error) {
+    await command.editReply({ content: target.message })
+    return
+  }
+  const accounts = poolAccounts()
+  if (accounts instanceof Error) {
+    await command.editReply({ content: accounts.message })
+    return
+  }
+  const report = await accounts.usage({ poolId: target.poolId })
+  if (report instanceof Error) {
+    await command.editReply({ content: report.message })
+    return
+  }
+  const content = formatPoolUsage({ report, location: accounts.location }).join('\n')
+  await command.editReply({ content: content.length > 2000 ? `${content.slice(0, 1999)}…` : content })
 }
 
 // ── API key: modal only, never a slash-command option ──

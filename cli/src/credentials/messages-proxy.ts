@@ -25,8 +25,8 @@ import { Readable } from 'node:stream'
 import zlib from 'node:zlib'
 import { stream as piStream } from '@earendil-works/pi-ai/compat'
 import type { Api, Model } from '@earendil-works/pi-ai'
-import { markCooldown, type PoolCandidate } from './router.js'
-import { markUsed, readPoolRotationRecords, type PoolRotations, type PoolAccount } from './store.js'
+import { accountServesProvider, markCooldown, parseRotationEntry, type PoolCandidate } from './router.js'
+import { markUsed, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount } from './store.js'
 import { CODEX_RESPONSES_BASE_URL } from './adapters/openai-codex-oauth.js'
 import { XAI_API_BASE_URL } from './adapters/xai-oauth.js'
 import { clearSessionRoute, setSessionRoute } from './routes.js'
@@ -86,6 +86,40 @@ export function poolCatalog({ dataDir, poolIds }: { dataDir: string; poolIds: st
     }
   }
   return { rotations, adaptiveRotations: adaptiveAnthropicRotations({ dataDir, poolIds, rotations: Object.keys(rotations) }) }
+}
+
+/**
+ * Why a pool list ran dry, from pool state alone (#509): per-provider counts
+ * of the accounts the rotation can use (every account when the rotation is
+ * missing) and the soonest cooldown expiry among them, ISO UTC.
+ * e.g. `anthropic: 4 accounts; next reset 2026-05-01T18:42:00.000Z`.
+ */
+export function poolExhaustionDetail({ dataDir, poolIds, rotationName, now }: {
+  dataDir: string
+  poolIds: string[]
+  rotationName: string
+  now: number
+}): string {
+  const counts = new Map<string, number>()
+  let soonest: number | undefined
+  for (const poolId of poolIds) {
+    const accounts = readPoolAccounts({ dataDir, poolId })
+    if (accounts instanceof Error) continue
+    const rotations = readPoolRotations({ dataDir, poolId })
+    const providers = (rotations instanceof Error ? [] : rotations[rotationName] ?? [])
+      .flatMap((entry) => parseRotationEntry(entry)?.provider ?? [])
+    const relevant = providers.length
+      ? accounts.filter((account) => providers.some((provider) => accountServesProvider({ account, provider }) !== null))
+      : accounts
+    const state = readPoolState({ dataDir, poolId })
+    for (const account of relevant) {
+      counts.set(account.provider, (counts.get(account.provider) ?? 0) + 1)
+      const until = state instanceof Error ? undefined : state.cooldowns[account.id]
+      if (typeof until === 'number' && until > now && (soonest === undefined || until < soonest)) soonest = until
+    }
+  }
+  const summary = [...counts].map(([provider, count]) => `${provider}: ${count} account${count === 1 ? '' : 's'}`).join(', ') || 'no accounts'
+  return `${summary}; ${soonest === undefined ? 'no known reset' : `next reset ${new Date(soonest).toISOString()}`}`
 }
 
 /** Pool provider id for ChatGPT (Codex) subscription accounts. */
@@ -283,7 +317,8 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     const candidates = resolvePoolListCandidates({ poolIds, dataDir: options.dataDir, rotationName, now: timestamp })
       .flatMap((resolution) => resolution.candidates)
     if (candidates.length === 0) {
-      errorResponse(res, 401, `no usable account in pools ${poolIds.join(',')} for ${rotationName}`)
+      const detail = poolExhaustionDetail({ dataDir: options.dataDir, poolIds, rotationName, now: timestamp })
+      errorResponse(res, 401, `no usable account in pools ${poolIds.join(',')} for ${rotationName} (${detail})`)
       return
     }
     const held = heldCandidate({ sessionId, rotationName, candidates, dataDir: options.dataDir, now: timestamp })
@@ -341,7 +376,8 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       }
     }
     if (rateLimited && firstError === undefined) {
-      errorResponse(res, 429, 'every account in the pool is rate limited')
+      const detail = poolExhaustionDetail({ dataDir: options.dataDir, poolIds, rotationName, now: now() })
+      errorResponse(res, 429, `every account in pools ${poolIds.join(',')} is rate limited (${detail})`)
       return
     }
     errorResponse(res, 502, firstError ?? 'no candidate answered')

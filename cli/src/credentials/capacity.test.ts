@@ -52,3 +52,18 @@ test.each(cases)('poolCapacity: $name', async (entry) => {
   expect(history).not.toContain('refresh-secret')
   expect(readPoolAccounts({ dataDir, poolId })).not.toBeInstanceOf(Error)
 })
+
+test('poolCapacity: an explicit label beats the profile email, which is stored once on unlabeled accounts', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capacity-'))
+  dirs.push(dataDir)
+  const poolId = 'shared'
+  const expires = Date.now() + 3600000
+  await addPoolOAuthAccount({ dataDir, poolId, provider: 'anthropic', access: 'a1', refresh: 'r1', expires, label: 'Work' })
+  await addPoolOAuthAccount({ dataDir, poolId, provider: 'anthropic', access: 'a2', refresh: 'r2', expires })
+  const report = await poolCapacity({ dataDir, poolId, fetchImpl: async (input) => String(input).endsWith('/profile')
+    ? Response.json({ account: { email_address: 'person@example.com' } })
+    : Response.json({ five_hour: { utilization: 10, resets_at: reset } }) })
+  if (report instanceof Error) throw report
+  expect(report.accounts.map((account) => account.label)).toEqual(['Work', 'person@example.com'])
+  expect(readPoolAccounts({ dataDir, poolId })).toMatchObject([{ label: 'Work', email: 'person@example.com' }, { email: 'person@example.com' }])
+})

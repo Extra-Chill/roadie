@@ -197,6 +197,37 @@ export async function refreshAnthropicToken({
   })
 }
 
+export const ANTHROPIC_OAUTH_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
+
+/**
+ * The account's login identity from the OAuth profile endpoint. Shared by
+ * login (to store the email once) and the usage probe. Resolves to the HTTP
+ * status and the email when the profile carries one; a request failure is an
+ * Error. Never throws.
+ */
+export async function fetchAnthropicProfile({
+  access,
+  fetchImpl = fetch,
+}: {
+  access: string
+  fetchImpl?: TokenFetch
+}): Promise<{ status: number; email?: string } | Error> {
+  try {
+    const response = await fetchImpl(ANTHROPIC_OAUTH_PROFILE_URL, {
+      method: 'GET',
+      headers: { Accept: 'application/json', Authorization: `Bearer ${access}`, 'anthropic-beta': OAUTH_BETA },
+    })
+    if (!response.ok) return { status: response.status }
+    const body: unknown = await response.json()
+    const account = body && typeof body === 'object' ? (body as Record<string, unknown>).account : undefined
+    const record = account && typeof account === 'object' ? (account as Record<string, unknown>) : {}
+    const email = record.email_address || record.email
+    return typeof email === 'string' && email.trim() ? { status: response.status, email: email.trim() } : { status: response.status }
+  } catch (cause) {
+    return new Error('Anthropic profile lookup failed', { cause })
+  }
+}
+
 // --- Login flow (pasted code, no local callback server) ---
 
 // PKCE (Proof Key for Code Exchange) using Web Crypto API.

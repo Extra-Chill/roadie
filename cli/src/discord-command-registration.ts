@@ -102,7 +102,7 @@ export function buildCredentialsSlashCommand() {
     .setName('credentials')
     .setDescription(
       truncateCommandDescription(
-        'Manage your AI credential pool: list, add accounts, remove, reorder',
+        'Manage your AI credential pool: list, usage, add accounts, remove, reorder',
       ),
     )
     .addSubcommand((subcommand) =>
@@ -111,6 +111,21 @@ export function buildCredentialsSlashCommand() {
         .setDescription(
           truncateCommandDescription(
             'List the accounts and rotations in your credential pool',
+          ),
+        )
+        .addStringOption((option) =>
+          option
+            .setName('pool')
+            .setDescription('Target the shared pool instead (admin only)')
+            .addChoices({ name: 'shared', value: 'shared' }),
+        ),
+    )
+    .addSubcommand((subcommand) =>
+      subcommand
+        .setName('usage')
+        .setDescription(
+          truncateCommandDescription(
+            'Plan usage, cooling and reset time for each account in your credential pool',
           ),
         )
         .addStringOption((option) =>

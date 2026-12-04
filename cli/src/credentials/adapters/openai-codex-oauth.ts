@@ -19,6 +19,7 @@ export const CODEX_OAUTH_SCOPE = 'openid profile email offline_access'
 export const CODEX_RESPONSES_BASE_URL = 'https://chatgpt.com/backend-api/codex'
 export const CODEX_RESPONSES_URL = `${CODEX_RESPONSES_BASE_URL}/responses`
 const JWT_CLAIM_PATH = 'https://api.openai.com/auth'
+const JWT_PROFILE_CLAIM_PATH = 'https://api.openai.com/profile'
 
 export function buildCodexAuthorizeUrl({ challenge, state, originator = 'roadie' }: { challenge: string; state: string; originator?: string }): string {
   const url = new URL(CODEX_OAUTH_AUTHORIZE_URL)
@@ -35,17 +36,26 @@ export function buildCodexAuthorizeUrl({ challenge, state, originator = 'roadie'
   return url.toString()
 }
 
-/** The ChatGPT account id in an access token, or undefined when it is not a Codex token. */
-export function codexAccountId(accessToken: string): string | undefined {
+function codexClaims(accessToken: string): Record<string, Record<string, unknown> | undefined> | undefined {
   const payload = accessToken.split('.')[1]
   if (!payload) return undefined
   try {
-    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, { chatgpt_account_id?: unknown } | undefined>
-    const id = claims[JWT_CLAIM_PATH]?.chatgpt_account_id
-    return typeof id === 'string' && id ? id : undefined
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, Record<string, unknown> | undefined>
   } catch {
     return undefined
   }
+}
+
+/** The ChatGPT account id in an access token, or undefined when it is not a Codex token. */
+export function codexAccountId(accessToken: string): string | undefined {
+  const id = codexClaims(accessToken)?.[JWT_CLAIM_PATH]?.chatgpt_account_id
+  return typeof id === 'string' && id ? id : undefined
+}
+
+/** The ChatGPT login email in an access token's profile claim, when present. */
+export function codexAccountEmail(accessToken: string): string | undefined {
+  const email = codexClaims(accessToken)?.[JWT_PROFILE_CLAIM_PATH]?.email
+  return typeof email === 'string' && email.trim() ? email.trim() : undefined
 }
 
 async function postToken({ body, fetchImpl, now }: { body: URLSearchParams; fetchImpl: TokenFetch; now: number }): Promise<OAuthTokens | TokenEndpointError> {
