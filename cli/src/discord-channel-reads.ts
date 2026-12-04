@@ -4,6 +4,7 @@
 // and execution URLs are dropped here and never reach CLI output.
 import { ChannelType, Routes, type REST } from 'discord.js'
 import { DiscordApiError } from './errors.js'
+import { readPromptCardLayout } from './prompt-card-layout.js'
 
 export const CHANNEL_READ_DEFAULT_LIMIT = 20
 export const CHANNEL_READ_MAX_LIMIT = 100
@@ -144,7 +145,7 @@ export function parseChannelMessages(payload: unknown): DiscordReadMessage[] {
         bot: author.bot === true,
         webhookId: asString(message.webhook_id),
         applicationId: asString(message.application_id),
-        content: typeof message.content === 'string' ? message.content : '',
+        content: asString(message.content) ?? readPromptCardLayout(message.flags, message.components)?.summary ?? '',
         embeds: embeds.map((rawEmbed) => {
           const embed = asRecord(rawEmbed)
           return {

@@ -1,8 +1,7 @@
 // Terminal send command for creating Discord threads and scheduling prompts.
-// Designed to work in CI/headless environments with just ROADIE_BOT_TOKEN.
-// The local SQLite database (channel_directories) is NOT required for the basic
-// flow: post message → create thread → remote bot picks it up. The local project
-// directory mapping is only needed for --send-at, --wait, and --cwd.
+// Channel starters work in CI/headless environments with just ROADIE_BOT_TOKEN.
+// Injecting a prompt into an existing thread uses the receiving bot's database
+// (locally or through the bot's remote send endpoints).
 import { goke, GokeError, type Goke } from 'goke'
 import { z } from 'zod'
 import { note } from '@clack/prompts'
@@ -18,7 +17,7 @@ import { applicationDirectory, resolveSendChannel, validateApplicationDirectory 
 import { getBotToken, getThreadSession, getThreadIdBySessionId, getSessionEventSnapshot, getDb, createScheduledTask, listScheduledTasks, cancelScheduledTask, getScheduledTask, updateScheduledTask, getSessionStartSourcesBySessionIds, deleteChannelDirectoryById, findChannelsByDirectory } from '../database.js'
 import { ShareMarkdown } from '../markdown.js'
 import { parseSessionSearchPattern, findFirstSessionSearchHit, buildSessionSearchSnippet, getPartSearchTexts } from '../session-search.js'
-import { QUEUE_PREFIX, sendPromptSender } from '../message-formatting.js'
+import { sendPromptCard } from '../prompt-cards.js'
 import { buildStartMarker, type SessionRun } from '../system-message.js'
 import { createDiscordRest } from '../discord-urls.js'
 import { archiveThread, buildThreadStartEmbeds, ensureThreadMember, uploadFilesToDiscord, stripMentions } from '../discord-utils.js'
@@ -245,12 +244,6 @@ async function sendToThread(ctx: SendContext): Promise<void> {
   }
 
   const threadPromptMarker = buildStartMarker(sessionRun(options, threadTargetUser), { agentSendNonce: process.env[AGENT_SEND_NONCE_ENV] || undefined })
-  const promptEmbed = await buildThreadStartEmbeds(threadPromptMarker)
-
-  // Prefix the prompt so it's clear who sent it (matches /queue format).
-  // Use a newline between prefix and prompt so leading /command
-  // detection can find the command on its own line.
-  const prefixedPrompt = `${QUEUE_PREFIX}${sendPromptSender({ sourceThreadId, sourceSessionId })}\n${prompt}`
 
   if (threadTargetUser) {
     cliLogger.log(
@@ -267,13 +260,14 @@ async function sendToThread(ctx: SendContext): Promise<void> {
     }
   }
 
-  await sendDiscordMessageWithOptionalAttachment({
-    channelId: targetThreadId,
-    prompt: prefixedPrompt,
-    botToken,
-    embeds: promptEmbed,
+  await sendPromptCard({
+    threadId: targetThreadId,
+    prompt,
+    marker: threadPromptMarker,
+    sourceThreadId,
+    sourceSessionId,
     rest,
-    files: filePaths,
+    filePaths,
   })
 
   const existingSessionId = sessionId || await getThreadSession(targetThreadId)

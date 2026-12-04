@@ -487,9 +487,9 @@ function getAllAttachments(message: Message) {
   ]
 }
 
-export async function getTextAttachments(message: Message): Promise<string> {
+export async function getTextAttachments(message: Message, excludeName?: string): Promise<string> {
   const textAttachments = getAllAttachments(message).filter(
-    (attachment) => isTextMimeType(attachment.contentType),
+    (attachment) => attachment.name !== excludeName && isTextMimeType(attachment.contentType),
   )
 
   if (textAttachments.length === 0) {

@@ -1218,6 +1218,23 @@ export async function setPartMessage({ partId, messageId, threadId }: { partId: 
     .onConflictDoUpdate({ target: schema.part_messages.part_id, set: { message_id: messageId, thread_id: threadId } })
 }
 
+export type PromptCardRow = typeof schema.prompt_cards.$inferSelect
+
+export async function insertPromptCard(card: typeof schema.prompt_cards.$inferInsert) {
+  const db = await getDb()
+  await db.insert(schema.prompt_cards).values(card)
+}
+
+export async function getPromptCard(id: string): Promise<PromptCardRow | undefined> {
+  const db = await getDb()
+  return db.query.prompt_cards.findFirst({ where: { id } })
+}
+
+export async function updatePromptCard(id: string, changes: { message_id?: string; expanded?: boolean }) {
+  const db = await getDb()
+  await db.update(schema.prompt_cards).set(changes).where(orm.eq(schema.prompt_cards.id, id))
+}
+
 // Activity cards older than this answer Expand with "no longer available".
 const ACTIVITY_CARD_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
 
@@ -1552,6 +1569,8 @@ export async function cleanupDeletedThread(threadId: string) {
   await db.batch([
     db.delete(schema.pending_action_buttons)
       .where(orm.eq(schema.pending_action_buttons.thread_id, threadId)),
+    db.delete(schema.prompt_cards)
+      .where(orm.eq(schema.prompt_cards.thread_id, threadId)),
     db.delete(schema.thread_queue_items)
       .where(orm.eq(schema.thread_queue_items.thread_id, threadId)),
     db.update(schema.session_sleeps)

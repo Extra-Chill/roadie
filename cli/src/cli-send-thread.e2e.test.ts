@@ -12,6 +12,10 @@
 // Poll timeouts: 4s max, 100ms interval.
 
 import fs from 'node:fs'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { checkPromptCard } from './prompt-card-e2e-checks.js'
+import { matcherMatches } from './agent-backend/pi/fake-model-server.js'
 import path from 'node:path'
 import { describe, beforeAll, afterAll, test, expect, vi } from 'vitest'
 import { waitAndOutputSession } from './wait-session.js'
@@ -32,6 +36,7 @@ import { store } from './store.js'
 import { startDiscordBot } from './discord-bot.js'
 import {
   setBotToken,
+  getThreadSession,
   initDatabase,
   closeDatabase,
   setChannelDirectory,
@@ -577,6 +582,45 @@ describe.skipIf(!findPi())('roadie send --channel thread creation', () => {
     },
     15_000,
   )
+
+  test('send --thread posts an expandable card and delivers the prefixed prompt and file', async () => {
+    const startThread = async (name: string) => {
+      await discord.channel(TEXT_CHANNEL_ID).user(TEST_USER_ID).sendMessage({ content: name })
+      const thread = await discord.channel(TEXT_CHANNEL_ID).waitForThread({
+        timeout: 4_000, predicate: (thread) => thread.name === name,
+      })
+      await waitForBotMessageContaining({ discord, threadId: thread.id, timeout: 8_000, text: 'caught-by-model' })
+      return thread.id
+    }
+    const source = await startThread('Prompt card source')
+    const target = await startThread('Prompt card target')
+    const session = await getThreadSession(source)
+    expect(session).toBeTruthy()
+    const userFile = 'prompt-card-notes.txt'
+    const file = path.join(directories.dataDir, userFile)
+    fs.writeFileSync(file, 'The original user attachment')
+    const prompt = 'Review **this**\n\n' + '  Full  instructions 漢字\n'.repeat(250) + 'Last line'
+    const fullPrompt = `» **roadie-cli** from <#${source}> (session \`${session}\`):\n${prompt}`
+    const script = `
+      delete process.env.ROADIE_VITEST;
+      const { store } = await import('./src/store.ts');
+      store.setState({ discordBaseUrl: ${JSON.stringify(new URL(discord.restUrl).origin)} });
+      const { default: cli } = await import('./src/cli-commands/send.ts');
+      await cli.parse(${JSON.stringify(['node', 'roadie', 'send', '--thread', target, '--source-session', session, '--prompt', prompt, '--file', file])});
+    `
+    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, ROADIE_DATA_DIR: directories.dataDir, ROADIE_BOT_TOKEN: discord.botToken },
+    })
+    await vi.waitFor(() => {
+      expect(piBackend!.modelServer.log.some((request) => matcherMatches({
+        id: 'card-with-attachment',
+        when: { latestUserTextIncludes: `${fullPrompt}\n\n<attachment `, promptTextIncludes: 'The original user attachment' },
+        then: { parts: [] },
+      }, request))).toBe(true)
+    }, { timeout: 8_000, interval: 100 })
+    await checkPromptCard({ discord, threadId: target, userId: TEST_USER_ID, summary: `-# ↪ From <#${source}> · Review this`, prompt, userFile })
+  }, 40_000)
 
   test(
     'send --wait prints the whole turn: long prompt with a channel link, and a long reply',

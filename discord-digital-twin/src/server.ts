@@ -128,6 +128,37 @@ export function createServer({
   const typingEvents: TypingEventRecord[] = []
   const attachmentFiles = new Map<string, { data: Uint8Array; contentType: string }>()
 
+  type MessageForm = Awaited<ReturnType<Request['formData']>>
+
+  async function readMessageBody<T>(request: Request): Promise<{ form: MessageForm | null; body: T }> {
+    const form = request.headers.get('content-type')?.startsWith('multipart/form-data')
+      ? await request.formData()
+      : null
+    return { form, body: form ? JSON.parse(String(form.get('payload_json'))) : await request.json() }
+  }
+
+  async function resolveAttachments(
+    descriptors: RESTPatchAPIChannelMessageJSONBody['attachments'], form: MessageForm | null, existing: APIAttachment[] = [],
+  ): Promise<APIAttachment[]> {
+    if (!descriptors) return existing
+    const attachments: APIAttachment[] = []
+    for (const descriptor of descriptors) {
+      const retained = existing.find((file) => file.id === descriptor.id)
+      if (retained) {
+        attachments.push(retained)
+        continue
+      }
+      const file = form?.get(`files[${descriptor.id}]`)
+      if (!file || typeof file === 'string') continue
+      const id = generateSnowflake()
+      const filename = descriptor.filename ?? file.name
+      const url = `http://127.0.0.1:${state.port}/api/v10/attachments/${id}/${encodeURIComponent(filename)}`
+      attachmentFiles.set(id, { data: new Uint8Array(await file.arrayBuffer()), contentType: file.type })
+      attachments.push({ id, filename, size: file.size, content_type: file.type, url, proxy_url: url })
+    }
+    return attachments
+  }
+
   // Route handlers close over `gateway`. It's assigned after httpServer
   // creation but before any request arrives (server hasn't started listening).
   let gateway!: DiscordGateway
@@ -406,12 +437,7 @@ export function createServer({
       method: 'POST',
       path: '/channels/:channel_id/messages',
       async handler({ params, request }): Promise<APIMessage> {
-        const form = request.headers.get('content-type')?.startsWith('multipart/form-data')
-          ? await request.formData()
-          : null
-        const body = (form
-          ? JSON.parse(String(form.get('payload_json')))
-          : await request.json()) as RESTPostAPIChannelMessageJSONBody
+        const { body, form } = await readMessageBody<RESTPostAPIChannelMessageJSONBody>(request)
         if ((body.content?.length ?? 0) > 2000 || String(body.nonce ?? '').length > 25) {
           throw new Response(JSON.stringify({
             code: 50035,
@@ -446,18 +472,7 @@ export function createServer({
             return messageToAPI(previous, author, channel.guildId ?? undefined)
           }
         }
-        const attachments: APIAttachment[] = []
-        if (form) {
-          for (const descriptor of body.attachments ?? []) {
-            const file = form.get(`files[${descriptor.id}]`)
-            if (!file || typeof file === 'string') continue
-            const id = generateSnowflake()
-            const filename = descriptor.filename ?? file.name
-            const url = `http://127.0.0.1:${state.port}/api/v10/attachments/${id}/${encodeURIComponent(filename)}`
-            attachmentFiles.set(id, { data: new Uint8Array(await file.arrayBuffer()), contentType: file.type })
-            attachments.push({ id, filename, size: file.size, content_type: file.type, url, proxy_url: url })
-          }
-        }
+        const attachments = await resolveAttachments(body.attachments, form)
         const messageId = generateSnowflake()
         await prisma.message.create({
           data: {
@@ -1811,8 +1826,7 @@ export function createServer({
       method: 'PATCH',
       path: '/webhooks/:webhook_id/:webhook_token/messages/:message_id',
       async handler({ params, request }): Promise<APIMessage> {
-        const body =
-          (await request.json()) as RESTPatchAPIChannelMessageJSONBody
+        const { body, form } = await readMessageBody<RESTPatchAPIChannelMessageJSONBody>(request)
         const resolvedId = resolveWebhookMessageId(params.message_id)
 
         // For @original, look up the interaction response's messageId.
@@ -1887,13 +1901,15 @@ export function createServer({
           )
         }
 
-        // Skip the DB update if we just created the message (deferred case)
-        if (!wasNewlyCreated) {
+        // Deferred creation already set the message fields; attachments still need resolution.
+        if (!wasNewlyCreated || body.attachments) {
+          const attachments = await resolveAttachments(body.attachments, form, JSON.parse(existing.attachments ?? '[]'))
           await prisma.message.update({
             where: { id: messageId },
             data: {
               content: body.content ?? existing.content,
               editedTimestamp: new Date(),
+              attachments: JSON.stringify(attachments),
               ...(body.embeds ? { embeds: JSON.stringify(body.embeds) } : {}),
               ...(body.components
                 ? { components: JSON.stringify(body.components) }

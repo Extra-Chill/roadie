@@ -1,5 +1,4 @@
-// Exercises durable scheduled delivery through Discord multipart uploads and
-// attachment ingestion into a real Pi agent runtime.
+// Exercises durable scheduled delivery into a real Pi agent runtime.
 import { afterEach, describe, expect, test } from 'vitest'
 import { Routes } from 'discord.js'
 import { findPi } from './agent-backend/pi/find-pi.js'
@@ -10,6 +9,7 @@ import { runScheduledTaskNow } from './task-runner.js'
 import { store } from './store.js'
 import { appendTaskCommandOutput } from './task-schedule.js'
 import { waitForBotMessageContaining, waitForFooterMessage } from './test-utils.js'
+import { checkPromptCard } from './prompt-card-e2e-checks.js'
 
 const CHANNEL_ID = '200000000000001079'
 const prompt = 'SCHEDULED_FULL_PROMPT\n' + 'complete 漢字 instructions\n'.repeat(150)
@@ -42,7 +42,10 @@ describe.skipIf(!findPi())('oversized scheduled prompts', () => {
     channelName: 'scheduled-prompt-e2e',
     dirName: 'scheduled-prompt-e2e',
     username: 'schedule-tester',
-    extraMatchers: [completeMatcher],
+    extraMatchers: [completeMatcher, {
+      ...completeMatcher, id: 'scheduled-exact-thread-prompt', priority: 160,
+      when: { lastMessageRole: 'user', latestUserTextEquals: `» **roadie-cli:**\n${fullPrompt}` },
+    }],
   })
 
   test.each(['thread', 'channel'] as const)(
@@ -100,9 +103,15 @@ describe.skipIf(!findPi())('oversized scheduled prompts', () => {
         timeout: 8_000,
         text: 'scheduled-full-prompt-received',
       })
-      const messages = await ctx.discord
-        .channel(kind === 'thread' ? thread.id : CHANNEL_ID)
-        .getMessages()
+      if (kind === 'thread') {
+        expect(ctx.modelServer.log.some(({ matcher }) => matcher === 'scheduled-exact-thread-prompt')).toBe(true)
+        await checkPromptCard({
+          discord: ctx.discord, threadId: thread.id, userId: TEST_USER_ID,
+          summary: '-# ↪ Scheduled reminder · SCHEDULED_FULL_PROMPT', prompt: fullPrompt,
+        })
+        return
+      }
+      const messages = await ctx.discord.channel(CHANNEL_ID).getMessages()
       const uploaded = messages.find((message) =>
         message.attachments.some((attachment) => attachment.filename === 'prompt.md'),
       )
@@ -113,9 +122,7 @@ describe.skipIf(!findPi())('oversized scheduled prompts', () => {
       if (!attachment) throw new Error('Expected prompt.md')
       const file = await fetch(attachment.url)
       expect(file.ok).toBe(true)
-      expect(await file.text()).toBe(
-        kind === 'thread' ? `» **roadie-cli:**\n${fullPrompt}` : fullPrompt,
-      )
+      expect(await file.text()).toBe(fullPrompt)
     },
     25_000,
   )

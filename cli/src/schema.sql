@@ -185,6 +185,16 @@ CREATE TABLE IF NOT EXISTS `person_welcomes` (
 	`created_at` datetime DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS `prompt_cards` (
+	`id` text PRIMARY KEY,
+	`thread_id` text NOT NULL,
+	`message_id` text,
+	`marker` text NOT NULL,
+	`prompt` text NOT NULL,
+	`summary` text NOT NULL,
+	`expanded` integer DEFAULT false NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS `scheduled_task_runs` (
 	`id` integer PRIMARY KEY AUTOINCREMENT,
 	`scheduled_task_id` integer NOT NULL,
