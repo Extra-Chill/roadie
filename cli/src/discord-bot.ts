@@ -2,6 +2,7 @@
 // Bridges Discord messages to agent sessions, manages voice connections,
 // and orchestrates the main event loop for the Roadie bot.
 import { resolveAgentSendPerson } from './session-handler/agent-send-person.js'
+import { readInjectedPromptCard } from './prompt-cards.js'
 //
 // Shutdown resilience: during self-restart (gateway reconnect limit, SIGUSR2),
 // discord.js can still fire errors from pending async operations (DNS lookups,
@@ -589,7 +590,7 @@ export async function startDiscordBot({
   // queueing and attribution are identical. `source` is the Discord message
   // that carries the words (for voice, the posted transcript).
   const handleDiscordIntake = async (incoming: DiscordIntake) => {
-    const { source: message, author, member: speakerMember, text: content, spoken = false } = incoming
+    const { source: message, author, member: speakerMember, text, spoken = false } = incoming
     const threadIngressSlot =
       message.channel.isThread() || message.channel.type === ChannelType.GuildText || message.channel.type === ChannelType.DM
         ? reserveThreadIngress(message.channel.id)
@@ -599,7 +600,9 @@ export async function startDiscordBot({
       const isSelfBotMessage = Boolean(
         discordClient.user && author?.id === discordClient.user.id,
       )
-      const promptMarker = parseEmbedFooterMarker<ThreadStartMarker>({
+      const promptCard = isSelfBotMessage && !spoken ? await readInjectedPromptCard(message) : undefined
+      const content = promptCard?.prompt ?? text
+      const promptMarker = promptCard?.marker ?? parseEmbedFooterMarker<ThreadStartMarker>({
         footer: message.embeds[0]?.footer?.text,
       })
       const isCliInjectedPrompt = Boolean(
@@ -981,7 +984,7 @@ export async function startDiscordBot({
           return
         }
 
-        if (isMissingReadableMessageContent(message)) {
+        if (!promptCard && isMissingReadableMessageContent(message)) {
           await message.reply({
             content: MISSING_MESSAGE_CONTENT_REPLY,
             flags: SILENT_MESSAGE_FLAGS,
@@ -1077,6 +1080,10 @@ export async function startDiscordBot({
               }
             : undefined,
           preprocess: spoken ? async () => ({ prompt: content, mode: 'direct' as const }) : async () => {
+            if (promptCard) return resolveMessagePrompt({
+              message, thread, text: content, includeExtras: false,
+              excludeTextAttachment: promptCard.displayAttachmentName,
+            })
             return preprocessExistingThreadMessage({
               message,
               thread,

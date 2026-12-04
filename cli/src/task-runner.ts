@@ -27,7 +27,7 @@ import {
   markSessionSleepFailed,
 } from './database.js'
 import { execAsync } from './exec-async.js'
-import { QUEUE_PREFIX, sendPromptSender } from './message-formatting.js'
+import { sendPromptCard } from './prompt-cards.js'
 import { prepareDiscordPromptMessage } from './discord-prompt-message.js'
 import { getAgentBackendProvider } from './agent-backend/registry.js'
 import { createLogger, formatErrorWithStack, LogPrefix } from './logger.js'
@@ -87,10 +87,6 @@ async function executeThreadScheduledTask({
   runId?: number
 }): Promise<string | Error> {
   const marker = buildStartMarker(payload, scheduledMarkerFields(task, runId))
-  const embed = await buildThreadStartEmbeds(marker)
-  // Newline between prefix and prompt so leading /command detection can
-  // find the command on its own line.
-  const prefixedPrompt = `${QUEUE_PREFIX}${sendPromptSender({})}\n${prompt}`
 
   // Re-join the user before posting, so the message they get notified about is
   // in a thread they are already a member of. Works on archived threads too;
@@ -109,11 +105,7 @@ async function executeThreadScheduledTask({
     }
   }
 
-  const postResult = await rest
-    .post(Routes.channelMessages(payload.threadId), prepareDiscordPromptMessage({
-      prompt: prefixedPrompt,
-      metadata: { embeds: embed },
-    }))
+  const postResult = await sendPromptCard({ rest, threadId: payload.threadId, prompt, marker })
     .catch((error) => {
       return new Error(`Failed to post scheduled thread task ${task.id}`, {
         cause: error,

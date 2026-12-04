@@ -94,19 +94,22 @@ export async function resolveMessagePrompt({
   message,
   text,
   includeExtras = true,
+  excludeTextAttachment,
   thread,
 }: {
   message: Message
   text: string
   /** Append serialized embeds, polls and forwards of `message`. */
   includeExtras?: boolean
+  /** A display-only attachment whose text is already the prompt. */
+  excludeTextAttachment?: string
   thread?: ThreadChannel
 }): Promise<Pick<PreprocessResult, 'prompt' | 'images' | 'mode'>> {
   const voice = await resolveVoiceMessage(message, thread)
   if (voice.failed) return { prompt: '', mode: 'direct' }
   const [images, textAttachments] = await Promise.all([
     getFileAttachments(message),
-    getTextAttachments(message),
+    getTextAttachments(message, excludeTextAttachment),
   ])
   const prompt = [
     text,

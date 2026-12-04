@@ -18,6 +18,7 @@ import { DiscordOperationError } from '../errors.js'
 import { rewriteDiscordMentions } from '../discord-mentions.js'
 import type { ChatThread } from './types.js'
 import { createDiscordActivityCards } from '../activity-cards.js'
+import { promptCardLayout } from '../prompt-card-layout.js'
 
 /** The bot's display name where the conversation lives, for activity card headers. */
 function botDisplayName(channel: ThreadChannel | TextChannel | DMChannel | PartialDMChannel): string | undefined {
@@ -102,7 +103,7 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
     async readMessageText(messageId) {
       const message = await thread.messages.fetch(messageId)
         .catch((e) => new DiscordOperationError({ operation: 'fetchMessage', cause: e }))
-      return message instanceof Error ? message : message.content
+      return message instanceof Error ? message : (message.content || promptCardLayout(message)?.summary || '')
     },
 
     async readRecentMessages(limit) {
@@ -115,7 +116,7 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
           id: message.id,
           author: message.member?.displayName || message.author.displayName || message.author.username,
           fromBot: message.author.id === thread.client.user?.id,
-          text: message.content,
+          text: message.content || promptCardLayout(message)?.summary || '',
         }))
     },
 

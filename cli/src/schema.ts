@@ -5,6 +5,7 @@ import { defineRelations } from 'drizzle-orm'
 import * as orm from 'drizzle-orm'
 import * as sqliteCore from 'drizzle-orm/sqlite-core'
 import crypto from 'node:crypto'
+import type { ThreadStartMarker } from './system-message.js'
 
 const datetime = sqliteCore.customType<{
   data: Date
@@ -136,6 +137,17 @@ export const activity_cards = sqliteCore.sqliteTable('activity_cards', {
 }, (table) => [
   sqliteCore.index('activity_cards_created_at_idx').on(table.created_at),
 ])
+
+// The gateway can see a prompt card before the Discord POST returns its message ID.
+export const prompt_cards = sqliteCore.sqliteTable('prompt_cards', {
+  id: sqliteCore.text('id').primaryKey().notNull(),
+  thread_id: sqliteCore.text('thread_id').notNull(),
+  message_id: sqliteCore.text('message_id'),
+  marker: sqliteCore.text('marker', { mode: 'json' }).$type<ThreadStartMarker>().notNull(),
+  prompt: sqliteCore.text('prompt').notNull(),
+  summary: sqliteCore.text('summary').notNull(),
+  expanded: sqliteCore.integer('expanded', { mode: 'boolean' }).notNull().default(false),
+})
 
 export const bot_tokens = sqliteCore.sqliteTable('bot_tokens', {
   app_id: sqliteCore.text('app_id').primaryKey().notNull(),
@@ -436,6 +448,7 @@ export const relations = defineRelations({
   session_events,
   part_messages,
   activity_cards,
+  prompt_cards,
   bot_tokens,
   bot_api_keys,
   thread_workspaces,
