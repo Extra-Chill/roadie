@@ -32,6 +32,16 @@ export type DiscordReadMessage = {
   content: string
   embeds: Array<{ title?: string; url?: string; description?: string }>
   attachments: string[]
+  /** Attachment details for downloads (`roadie thread messages --download-attachments`). */
+  files: DiscordReadAttachment[]
+}
+
+export type DiscordReadAttachment = {
+  id: string | null
+  filename: string
+  url: string
+  contentType: string | null
+  size: number | null
 }
 
 export type DiscordChannelWebhook = {
@@ -157,6 +167,18 @@ export function parseChannelMessages(payload: unknown): DiscordReadMessage[] {
         attachments: attachments.flatMap((rawAttachment) => {
           const url = asString(asRecord(rawAttachment).url)
           return url ? [url] : []
+        }),
+        files: attachments.flatMap((rawAttachment) => {
+          const attachment = asRecord(rawAttachment)
+          const url = asString(attachment.url)
+          if (!url) return []
+          return [{
+            id: asString(attachment.id),
+            filename: asString(attachment.filename) ?? 'attachment',
+            url,
+            contentType: asString(attachment.content_type),
+            size: typeof attachment.size === 'number' ? attachment.size : null,
+          }]
         }),
       },
     ]

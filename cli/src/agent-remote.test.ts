@@ -35,10 +35,14 @@ import {
   AGENT_SESSION_TITLE_PATH,
   AGENT_TASKS_PATH,
   AGENT_THREADS_PATH,
+  AGENT_THREAD_MESSAGES_PATH,
   AGENT_CHANNELS_PATH,
   AGENT_CHANNEL_MESSAGES_PATH,
   AGENT_CHANNEL_WEBHOOKS_PATH,
   AGENT_USERS_PATH,
+  buildAgentThreadMessagesArgs,
+  AgentRequestError,
+  AgentScopeError,
   runAgentCommand,
   type AgentCommandRequest,
 } from './agent-remote.js'
@@ -598,6 +602,45 @@ describe('endpoints map to allowlisted subcommand arguments', () => {
     expect(runs.at(-1)).toEqual(['channel', 'read', '--channel=42', '--limit=10', '--before=99'])
     await runClient({ method: 'GET', path: AGENT_CHANNEL_WEBHOOKS_PATH, query: { channel: '42' } })
     expect(runs.at(-1)).toEqual(['channel', 'webhooks', '--channel=42'])
+  })
+
+  test('thread messages arg building defaults to the own thread and maps the flags', () => {
+    const own = '1578249696168648746'
+    const build = (query: string) =>
+      buildAgentThreadMessagesArgs({ query: new URLSearchParams(query), ownThreadId: own })
+    expect(build('')).toEqual(['thread', 'messages', `--thread=${own}`])
+    expect(build(`thread=${own}&limit=10&before=99&json=1&downloadAttachments=1`)).toEqual([
+      'thread', 'messages', `--thread=${own}`, '--limit=10', '--before=99', '--json', '--download-attachments',
+    ])
+    expect(() => build('thread=1578249696168648747')).toThrow(AgentScopeError)
+    expect(() => build('thread=--help')).toThrow(AgentRequestError)
+    expect(() => build('limit=500')).toThrow(AgentRequestError)
+    expect(() => build('before=x')).toThrow(AgentRequestError)
+    expect(() =>
+      buildAgentThreadMessagesArgs({ query: new URLSearchParams(), ownThreadId: undefined }),
+    ).toThrow(AgentScopeError)
+  })
+
+  test("thread messages is scoped to the token's own thread; a foreign thread is rejected", async () => {
+    const session = 'ses_thread_messages'
+    const own = '1578249696168648746'
+    const { getDb } = await import('./db.js')
+    const { thread_sessions } = await import('./schema.js')
+    const db = await getDb()
+    await db.insert(thread_sessions).values({ thread_id: own, session_id: session })
+    const scoped = mintAgentToken({ secret, sessionId: session })
+    const before = runs.length
+    const foreign = await get(`${AGENT_THREAD_MESSAGES_PATH}?thread=1578449927972065290`, `Bearer ${scoped}`)
+    expect(foreign.status).toBe(403)
+    // A session with no bound thread cannot read any thread.
+    expect((await get(AGENT_THREAD_MESSAGES_PATH, `Bearer ${mintAgentToken({ secret, sessionId: 'ses_unbound' })}`)).status).toBe(403)
+    expect(runs.length).toBe(before)
+
+    const agent = { token: scoped, port: Number(process.env.ROADIE_LOCK_PORT) }
+    await runClient({ method: 'GET', path: AGENT_THREAD_MESSAGES_PATH, query: { json: true, downloadAttachments: true } }, agent)
+    expect(runs.at(-1)).toEqual(['thread', 'messages', `--thread=${own}`, '--json', '--download-attachments'])
+    await runClient({ method: 'GET', path: AGENT_THREAD_MESSAGES_PATH, query: { thread: own, limit: 5 } }, agent)
+    expect(runs.at(-1)).toEqual(['thread', 'messages', `--thread=${own}`, '--limit=5'])
   })
 
   test('user list requires the guild and maps the query', async () => {

@@ -982,6 +982,61 @@ export async function getThreadIdBySessionId(sessionId: string) {
   return rows[0]?.thread_id
 }
 
+/** Newest Discord message ID intake recorded for a thread (roadie#505). */
+export async function getThreadIngestWatermark(threadId: string): Promise<string | undefined> {
+  const db = await getDb()
+  return (
+    await db.query.thread_ingest_watermarks.findFirst({
+      where: { thread_id: threadId },
+      columns: { last_message_id: true },
+    })
+  )?.last_message_id
+}
+
+/**
+ * Advance a thread's ingest watermark. Never moves it backwards: snowflakes
+ * compare numerically, which for digit strings is length first, then text.
+ */
+export async function advanceThreadIngestWatermark(threadId: string, messageId: string) {
+  if (!/^\d{1,25}$/.test(messageId)) return
+  const db = await getDb()
+  const current = schema.thread_ingest_watermarks.last_message_id
+  await db.insert(schema.thread_ingest_watermarks)
+    .values({ thread_id: threadId, last_message_id: messageId, updated_at: new Date() })
+    .onConflictDoUpdate({
+      target: schema.thread_ingest_watermarks.thread_id,
+      set: { last_message_id: messageId, updated_at: new Date() },
+      setWhere: orm.sql`length(excluded.last_message_id) > length(${current}) OR (length(excluded.last_message_id) = length(${current}) AND excluded.last_message_id > ${current})`,
+    })
+}
+
+/**
+ * Fallback watermark for threads that predate thread_ingest_watermarks: the
+ * newest message Roadie itself posted there. Anything a human wrote after it
+ * was never answered.
+ */
+export async function getLatestThreadPartMessageId(threadId: string): Promise<string | undefined> {
+  const db = await getDb()
+  const rows = await db.select({ message_id: schema.part_messages.message_id })
+    .from(schema.part_messages)
+    .where(orm.eq(schema.part_messages.thread_id, threadId))
+    .orderBy(
+      orm.desc(orm.sql`length(${schema.part_messages.message_id})`),
+      orm.desc(schema.part_messages.message_id),
+    )
+    .limit(1)
+  return rows[0]?.message_id
+}
+
+/** Threads bound to a session (non-empty session_id). */
+export async function listThreadIdsWithSessions(): Promise<string[]> {
+  const db = await getDb()
+  const rows = await db.select({ thread_id: schema.thread_sessions.thread_id })
+    .from(schema.thread_sessions)
+    .where(orm.ne(schema.thread_sessions.session_id, ''))
+  return rows.map((row) => row.thread_id)
+}
+
 export type SessionActorVia = 'chat' | 'cli'
 
 export type SessionActor = {
@@ -1573,6 +1628,8 @@ export async function cleanupDeletedThread(threadId: string) {
       .where(orm.eq(schema.prompt_cards.thread_id, threadId)),
     db.delete(schema.thread_queue_items)
       .where(orm.eq(schema.thread_queue_items.thread_id, threadId)),
+    db.delete(schema.thread_ingest_watermarks)
+      .where(orm.eq(schema.thread_ingest_watermarks.thread_id, threadId)),
     db.update(schema.session_sleeps)
       .set({ status: 'cancelled' })
       .where(orm.and(
