@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.93.2] - 2026-12-04
+
+### Fixed
+- wait out an unreachable remote pool host at startup
+
 ## [0.93.1] - 2026-12-02
 
 ### Fixed
