@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.95.0] - 2026-12-04
+
+### Added
+- watchdog for long tool calls, opt-in tool timeout and busy heartbeat
+
 ## [0.94.1] - 2026-12-04
 
 ### Fixed
