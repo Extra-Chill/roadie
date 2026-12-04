@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.94.1] - 2026-12-04
+
+### Fixed
+- backfill session-thread messages missed while Roadie was down
+
 ## [0.94.0] - 2026-12-04
 
 ### Added
