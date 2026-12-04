@@ -183,6 +183,7 @@ import {
 import { notifyError } from '../sentry.js'
 import { createDebouncedProcessFlush } from '../debounced-process-flush.js'
 import { TypingKeepalive } from './typing-keepalive.js'
+import { ToolCallWatchdog, formatElapsed, readToolCallWatchdogConfig } from './tool-call-watchdog.js'
 import { InteractiveUi } from './interactive-ui.js'
 import { MessageQueue } from './message-queue.js'
 import { resolveTurnContext, resolveTurnSystemPrompt } from './turn-context.js'
@@ -268,6 +269,8 @@ export class ThreadSessionRuntime {
 
   // Typing indicator scheduler (keepalive loop + repulse debounce).
   private readonly typing: TypingKeepalive
+  // Long-tool-call notice, opt-in tool timeout and busy heartbeat (#506).
+  private readonly toolWatchdog: ToolCallWatchdog
   // Permission and question prompts (question deferral + shown-request dedupe).
   private readonly interactiveUi: InteractiveUi
   // Local per-thread message queue (persistence, drain, question handoff).
@@ -384,6 +387,15 @@ export class ThreadSessionRuntime {
       getSessionId: () => this.state?.sessionId,
       isSessionBusy: (sessionId) => isSessionBusy({ events: this.eventBuffer, sessionId }),
       sendTyping: () => this.chat.sendTyping(),
+    })
+    this.toolWatchdog = new ToolCallWatchdog({
+      threadId: this.threadId,
+      getConfig: readToolCallWatchdogConfig,
+      getSessionId: () => this.state?.sessionId,
+      sendNotice: (content) => this.chat.sendNotice(content),
+      editNotice: (messageId, content) => this.chat.editMessageText(messageId, content),
+      log: (line) => logger.log(line),
+      onToolTimeout: (call) => this.abortForToolTimeout(call),
     })
     this.messageQueue = new MessageQueue({
       threadId: this.threadId,
@@ -722,6 +734,7 @@ export class ThreadSessionRuntime {
     void this.persistEventBufferDebounced.dispose()
     this.interactiveUi.dispose()
     this.typing.stopTyping()
+    this.toolWatchdog.dispose()
 
     // Release large internal buffers so GC can reclaim memory immediately
     // instead of waiting for the runtime object itself to become unreachable.
@@ -989,6 +1002,8 @@ export class ThreadSessionRuntime {
       }
     }
 
+    this.observeToolWatchdog(agentEvent)
+
     if (rawBackendEvent !== undefined && isSessionEventLogEnabled()) {
       const eventLogResult = await appendSessionEventLog({
         threadId: this.threadId,
@@ -1080,6 +1095,50 @@ export class ThreadSessionRuntime {
       default:
         break
     }
+  }
+
+  /** Feed the shared tool lifecycle and busy/idle status into the watchdog. */
+  private observeToolWatchdog(event: AgentEvent): void {
+    const sessionId = this.state?.sessionId
+    if (event.type === 'part' && event.part.kind === 'tool') {
+      const part = event.part
+      if (part.status === 'running') {
+        this.toolWatchdog.toolStarted({ id: part.id, tool: part.tool, input: part.input, startedAt: part.startedAt })
+      } else if (part.status === 'completed' || part.status === 'error') {
+        this.toolWatchdog.toolEnded(part.id)
+      }
+      return
+    }
+    if (!sessionId || agentEventSessionId(event) !== sessionId) return
+    if (event.type === 'status' && event.status.state !== 'idle') {
+      this.toolWatchdog.markBusy()
+      return
+    }
+    if (event.type === 'idle') {
+      this.toolWatchdog.stop('idle')
+    }
+  }
+
+  /**
+   * Opt-in tool timeout fallback: backends expose no per-tool-call abort, so
+   * the whole run is aborted (queued messages are kept) and the thread is told
+   * which tool timed out.
+   */
+  private async abortForToolTimeout(call: { tool: string; summary: string; elapsedMs: number }): Promise<void> {
+    await this.dispatchAction(async () => {
+      if (this.getDerivedPhase() !== 'running') return
+      const outcome = this.abortActiveRunInternal({ reason: 'tool-call-timeout' })
+      const sendResult = await this.chat
+        .sendMessage(
+          `Tool call \`${call.summary}\` timed out after ${formatElapsed(call.elapsedMs)}; the run was aborted.`,
+          { notify: true },
+        )
+        .catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+      if (sendResult instanceof Error) {
+        discordLogger.error('Failed to send tool timeout notice:', sendResult)
+      }
+      void outcome.apiAbortPromise
+    })
   }
 
   private getActionParentSessionId(eventSessionId: string | undefined): string | undefined {
@@ -2231,6 +2290,7 @@ export class ThreadSessionRuntime {
 
     // Drop held buttons on abort/error: incomplete turns must not offer follow-up actions.
     this.heldActionButtons = undefined
+    this.toolWatchdog.stop(event.error?.name === 'MessageAbortedError' ? 'aborted' : 'error')
 
     // Skip abort errors — they are expected when operations are cancelled
     if (event.error?.name === 'MessageAbortedError') {
@@ -3326,6 +3386,7 @@ export class ThreadSessionRuntime {
     )
 
     this.typing.stopTyping()
+    this.toolWatchdog.stop('aborted')
     this.interactiveUi.clearDeferredQuestionShow()
 
     // The aborted run owns the question request, so the dropdown dies with it.
