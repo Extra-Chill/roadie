@@ -164,6 +164,9 @@ Service installs configure Roadie through the environment; nothing needs to touc
 | `ROADIE_SEND_LISTEN` | `<host>:<port>` (IPv6 as `[addr]:<port>`) for an extra send-only listener, e.g. a tailnet IP. Serves only `POST /roadie/send` and `GET /health` (see [Sending from other users and processes](#sending-from-other-users-and-processes)). Unset, no extra listener. |
 | `ROADIE_MANAGED` | `1`: the host owns installation and upgrades. |
 | `ROADIE_PLUGINS` | Plugins to load (comma-separated). Same as `--plugin`. |
+| `ROADIE_TOOL_NOTICE_MINUTES` | Minutes one agent tool call may run before Roadie posts a status message in the thread ("Still running `bash: …` (10m). Use /abort to stop."), edited every 5 minutes until the call ends. Default `10`; `0` disables. |
+| `ROADIE_TOOL_TIMEOUT_MINUTES` | Opt-in tool-call timeout in minutes. A call running past it aborts the whole run (no backend supports aborting a single tool call) and the thread is told which tool timed out. Default `0` (off). |
+| `ROADIE_BUSY_HEARTBEAT_MINUTES` | Interval of the `[SESSION] [BUSY]` line in `roadie.log` while a session is busy (session, thread, current tool, elapsed time). Default `5`; `0` disables. |
 | `ROADIE_SHELL_ENV` | Extra agent tool-shell variables as a JSON object of `NAME=template` pairs (see [Shell env](#shell-env)). Same as `--shell-env`. |
 
 ### Sending from other users and processes

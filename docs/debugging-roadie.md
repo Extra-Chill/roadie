@@ -21,6 +21,16 @@ description: >
 
 roadie writes logs to `<dataDir>/roadie.log` (default `~/.roadie/roadie.log`). The log file is reset on every bot startup, so it only contains logs from the current run. File logging works in all environments (dev and production), also under vitest when terminal logs are suppressed.
 
+### long tool calls and busy sessions
+
+While a session is busy, Roadie logs a heartbeat every 5 minutes (`ROADIE_BUSY_HEARTBEAT_MINUTES`, `0` disables):
+
+```
+[SESSION] [BUSY] sessionId=ses_... threadId=123 busyFor=2h 15m tool=bash toolElapsed=2h 14m toolInput="bash: git grep foo" runningTools=1
+```
+
+`tool=none` means the run is busy without a running tool call (model streaming, retry, compaction). A tool call that runs longer than `ROADIE_TOOL_NOTICE_MINUTES` (default 10) also gets one status message in the thread, edited every 5 minutes and finalized when the call ends or the run goes idle or is aborted. With `ROADIE_TOOL_TIMEOUT_MINUTES` set, a call past it logs `[TOOL TIMEOUT]` and the run is aborted (`[ABORT] reason=tool-call-timeout`); no backend exposes a per-tool-call abort, so the whole run stops and queued messages stay queued.
+
 ## IPC database authentication after restart
 
 The local database service keeps its default credential in
