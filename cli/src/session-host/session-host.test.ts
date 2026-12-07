@@ -37,6 +37,7 @@ describe('parseTurnRequest', () => {
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: '/a.png' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: ['relative.png'] })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', persist: 'no' })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', steer: 'yes' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', model: 'no-slash' })).toBeInstanceOf(Error)
   })
 

@@ -177,6 +177,7 @@ curl -N --unix-socket /run/roadie/sessions.sock http://host/v1/turns \
 | `deadline_ms` | no | A positive integer. The turn is aborted after this many milliseconds and ends with `timeout`. |
 | `env` | no | Extra environment for this turn's tool shells (string values). See [Per-turn environment](#per-turn-environment). |
 | `persist` | no | Default `true`. `false` makes the conversation ephemeral: the turn runs on Pi's in-memory `SessionManager`, writes no session file, never restores or saves, and the conversation is forgotten when the turn ends. |
+| `steer` | no | Default `false`. `true` only steers into a running turn and never starts one: with no running turn that can take the message, the response is `409` with `{"error":"no_running_turn"}` and nothing runs, restores or saves. |
 
 An unknown field, an invalid field or a body that isn't a JSON object gets
 `400` with `{"error": "..."}`. So does a turn whose image file is missing,
@@ -226,7 +227,7 @@ stream and result cover both messages. The steered request's `images` go with
 the steered message. Its `env`, `model`, `deadline_ms`,
 `system_prompt_append` and `persist` are ignored. If the running turn is
 ending and can't take the message, the request waits for it and then runs as
-a turn of its own.
+a turn of its own. With `steer: true` it gets `409` `no_running_turn` instead.
 
 If the client disconnects, it stops receiving records, but the turn runs on.
 Use the abort endpoint to stop it.

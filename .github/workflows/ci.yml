@@ -142,7 +142,7 @@ jobs:
           curl -fsSL -o "$script" "https://raw.githubusercontent.com/Extra-Chill/wp-coding-agents/${WCA_TURN_CONTRACT_COMMIT}/tests/turn-contract/conformance.py"
           echo "ROADIE_TURN_CONFORMANCE_SCRIPT=$script" >> "$GITHUB_ENV"
         env:
-          WCA_TURN_CONTRACT_COMMIT: 53fdc0394ce87c9f464fd919581334e01edfdc48
+          WCA_TURN_CONTRACT_COMMIT: 1404134bb1bb130f03d4d71f99c92f9a02e33c00
 
       - name: Run the turn contract conformance script against the bundle
         run: pnpm exec vitest run src/session-host/session-host-conformance.e2e.test.ts

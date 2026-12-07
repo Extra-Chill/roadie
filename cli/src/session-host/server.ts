@@ -36,7 +36,7 @@ export type ServeOptions = {
 /** The contract's conversation ID rule. */
 export const CONVERSATION_ID = /^[A-Za-z0-9._:-]{1,191}$/
 
-const TURN_FIELDS = new Set(['conversation', 'message', 'images', 'system_prompt_append', 'model', 'deadline_ms', 'env', 'persist'])
+const TURN_FIELDS = new Set(['conversation', 'message', 'images', 'system_prompt_append', 'model', 'deadline_ms', 'env', 'persist', 'steer'])
 
 const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every((entry) => typeof entry === 'string')
 
@@ -69,6 +69,8 @@ export function parseTurnRequest(body: unknown): TurnRequest | Error {
   }
   const persist = value['persist']
   if (persist !== undefined && typeof persist !== 'boolean') return new Error('persist must be a boolean')
+  const steer = value['steer']
+  if (steer !== undefined && typeof steer !== 'boolean') return new Error('steer must be a boolean')
   return {
     conversation,
     message: value['message'],
@@ -78,6 +80,7 @@ export function parseTurnRequest(body: unknown): TurnRequest | Error {
     ...(append ? { system_prompt_append: append } : {}),
     ...(images && images.length > 0 ? { images } : {}),
     ...(persist === false ? { persist: false } : {}),
+    ...(steer === true ? { steer: true } : {}),
   }
 }
 
@@ -132,6 +135,14 @@ export function createSessionHostServer(host: SessionHost): http.Server {
         // A missing or unsupported image fails the request before the turn starts.
         const images = await loadTurnImages(request.images ?? [])
         if (images instanceof Error) return sendJson(res, 400, { error: images.message })
+        if (request.steer) {
+          // Steer-only: never starts a turn; 409 before the stream when nothing could take the message.
+          const steered = await host.steer(request, images)
+          if (!steered) return sendJson(res, 409, { error: 'no_running_turn' })
+          res.writeHead(200, { 'content-type': 'application/x-ndjson' })
+          res.end(`${JSON.stringify(steered)}\n`)
+          return
+        }
         res.writeHead(200, { 'content-type': 'application/x-ndjson' })
         res.flushHeaders()
         // A client that hangs up stops receiving records; the turn itself runs on.

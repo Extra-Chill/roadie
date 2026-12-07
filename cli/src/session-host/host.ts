@@ -38,6 +38,8 @@ export type TurnRequest = {
   images?: string[]
   /** False: an in-memory session, never restored, saved or written to disk, forgotten after the turn. */
   persist?: boolean
+  /** True: only steer into a running turn, never start a new one (see SessionHost.steer()). */
+  steer?: boolean
 }
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -348,18 +350,36 @@ export class SessionHost {
       const conversation = this.conversation(request.conversation)
       if (!conversation.busy) return this.runTurn(conversation, request, emit, images)
       const active = conversation.turn!
-      await active.started
-      if (conversation.turn === active && active.session?.isStreaming) {
-        try {
-          await active.session.steer(request.message, images.length > 0 ? images : undefined, { source: 'rpc' })
-        } catch (error) {
-          return settle(failed(errorMessage(error)))
-        }
-        return settle({ type: 'turn_result', status: 'steered', reply: '' })
-      }
+      const steered = await this.steerActive(conversation, active, request.message, images)
+      if (steered) return settle(steered)
       await active.done
       if (this.closed) return settle(failed('session host is shutting down'))
     }
+  }
+
+  /**
+   * A `steer: true` request: deliver the message into the conversation's
+   * running turn. Undefined when no running turn can take it (idle, or ending);
+   * then nothing runs, restores or saves. Never starts a turn.
+   */
+  async steer(request: TurnRequest, images: ImageContent[] = []): Promise<TurnResult | undefined> {
+    if (this.closed) return undefined
+    const conversation = this.conversations.get(request.conversation)
+    const active = conversation?.turn
+    if (!conversation?.busy || !active) return undefined
+    return this.steerActive(conversation, active, request.message, images)
+  }
+
+  /** Steer into `active` once its run started; undefined when it is no longer streaming. */
+  private async steerActive(conversation: Conversation, active: ActiveTurn, message: string, images: ImageContent[]): Promise<TurnResult | undefined> {
+    await active.started
+    if (conversation.turn !== active || !active.session?.isStreaming) return undefined
+    try {
+      await active.session.steer(message, images.length > 0 ? images : undefined, { source: 'rpc' })
+    } catch (error) {
+      return failed(errorMessage(error))
+    }
+    return { type: 'turn_result', status: 'steered', reply: '' }
   }
 
   private async runTurn(conversation: Conversation, request: TurnRequest, emit: (record: TurnRecord) => void, images: ImageContent[]): Promise<TurnResult> {
