@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.97.0] - 2026-12-07
+
+### Added
+- add `roadie sessions serve`, a headless Pi SDK session host
+
 ## [0.96.0] - 2026-12-07
 
 ### Added
