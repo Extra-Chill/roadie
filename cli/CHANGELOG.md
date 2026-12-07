@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.99.0] - 2026-12-07
+
+### Added
+- publish a standalone single-file session host bundle as a release asset
+
 ## [0.98.0] - 2026-12-07
 
 ### Added
