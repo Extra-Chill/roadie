@@ -1,19 +1,26 @@
 // The session host's core: many Pi sessions in one process through Pi's SDK,
 // one session per conversation, persisted to Pi's normal session files (#511).
 //
-// A turn prompts the conversation's session and streams its events, in the
-// shapes `pi --mode json` prints, until the session settles. A message for a
-// conversation that is mid-turn is steered into the running turn. Sessions
-// are disposed after an idle timeout and reopened from their file, and a file
-// replaced on disk is reopened before the conversation's next turn.
+// It implements wp-coding-agents' turn contract, wca-turn/1
+// (docs/session-host.md). A turn prompts the conversation's session and
+// streams the contract's records (say, step, turn_result) until the session
+// settles. A message for a conversation that is mid-turn is steered into the
+// running turn. Sessions are disposed after an idle timeout and reopened from
+// their file, and a file replaced on disk is reopened before the
+// conversation's next turn. With a session store configured, a conversation
+// with no local file is restored before its first turn and saved in the
+// background after every turn that wrote to it. `persist: false` turns run on
+// an in-memory session.
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ImageContent } from '@earendil-works/pi-ai'
-import type { AgentSession, AgentSessionEvent, ExtensionFactory, ModelRuntime } from '@earendil-works/pi-coding-agent'
+import type { AgentSession, ExtensionFactory, ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { createLogger, formatErrorChain, LogPrefix } from '../logger.js'
+import { createTurnEventMapper, type TurnEventRecord } from './events.js'
 import type { PiSdk } from './pi-sdk.js'
+import { SessionStore, type SessionStoreCommands } from './store.js'
 
 const logger = createLogger(LogPrefix.SESSION)
 
@@ -26,9 +33,11 @@ export type TurnRequest = {
   model?: string
   deadline_ms?: number
   /** Appended to the system prompt for this turn only. */
-  append_system_prompt?: string[]
+  system_prompt_append?: string[]
   /** Absolute paths of image files attached to the message (png, jpg/jpeg, gif, webp). */
   images?: string[]
+  /** False: an in-memory session, never restored, saved or written to disk, forgotten after the turn. */
+  persist?: boolean
 }
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -57,18 +66,22 @@ export async function loadTurnImages(paths: readonly string[]): Promise<ImageCon
   return images
 }
 
-export type TurnStatus = 'ok' | 'error' | 'aborted' | 'timeout'
+export type TurnStatus = 'ok' | 'error' | 'aborted' | 'timeout' | 'steered'
 
-export type TurnResult =
-  | { type: 'turn_result'; status: TurnStatus; reply: string; error?: string }
-  | { type: 'turn_result'; status: 'steered' }
+/** The last record of every turn stream. `reply` is non-empty only when `status` is `ok`. */
+export type TurnResult = { type: 'turn_result'; status: TurnStatus; reply: string; error?: string }
 
-/** One NDJSON record of a turn stream: Pi's JSON-mode event or the session header. */
-export type TurnEvent = Record<string, unknown> & { type: string }
+/** One NDJSON record of a turn stream. */
+export type TurnRecord = TurnEventRecord | TurnResult
+
+export const CONTRACT = 'wca-turn/1'
+export const IMPLEMENTATION_NAME = 'roadie-session-host'
 
 export type SessionHostOptions = {
   sdk: PiSdk
   piVersion: string
+  /** Roadie's version, reported as the implementation's. */
+  version: string
   sessionDir: string
   cwd: string
   /** Default model, `provider/id`. Unset: Pi's own default (settings, then first available). */
@@ -79,46 +92,52 @@ export type SessionHostOptions = {
    * files in every session, over the trust store. Unset: the trust store decides.
    */
   projectTrustOverride?: boolean
+  /** The caller's session store commands; none configured: local files only. */
+  store?: SessionStoreCommands
 }
 
-export type SessionStatus = {
+export type ConversationStatus = {
   conversation: string
-  session_id: string | undefined
-  session_file: string
   busy: boolean
+  saving: boolean
   idle_ms: number
 }
 
 export type HostStatus = {
-  pid: number
-  pi_version: string
+  contract: typeof CONTRACT
+  implementation: { name: typeof IMPLEMENTATION_NAME; version: string }
+  harness: { name: 'pi'; version: string }
   uptime_ms: number
-  cwd: string
-  session_dir: string
-  sessions: SessionStatus[]
+  conversations: ConversationStatus[]
 }
 
 type ActiveTurn = {
   /** Resolves once the run started (agent_start) or the turn ended. */
   started: Promise<void>
-  /** Resolves when the turn ended. */
+  /** Resolves when the turn ended and its result was emitted. */
   done: Promise<void>
+  markStarted: () => void
   abortRequested: boolean
   timedOut: boolean
   session?: AgentSession
+  /** Stat of the session file once the session opened; undefined for an ephemeral turn or one that never opened. */
+  stampBefore?: string | null
+  unsubscribe?: () => void
 }
 
 type Conversation = {
   id: string
   file: string
   session?: AgentSession
+  /** The live session is in memory only (`persist: false`); it is forgotten after its turn. */
+  ephemeral: boolean
   /** Stat of the session file when the host last wrote or read it. */
   fileStamp?: string | null
   busy: boolean
   turn?: ActiveTurn
   /** Read by the session's bash spawn hook and system prompt extension. */
   env: Record<string, string>
-  appendSystemPrompt: string[]
+  systemPromptAppend: string[]
   lastActive: number
   idleTimer?: NodeJS.Timeout
 }
@@ -138,20 +157,6 @@ function fileStamp(file: string): string | null {
   }
 }
 
-/** `pi --mode json`'s wire form: message_update without the cumulative message and partial snapshots. */
-export function toJsonEvent(event: AgentSessionEvent): TurnEvent {
-  if (event.type !== 'message_update') return event as unknown as TurnEvent
-  const assistantEvent = event.assistantMessageEvent as Record<string, unknown> & { type: string; contentIndex?: number; partial?: { content?: Array<{ type?: string; id?: string; name?: string }> } }
-  const { partial, ...delta } = assistantEvent
-  const wire: Record<string, unknown> = delta
-  if (assistantEvent.type === 'toolcall_start' && partial?.content && assistantEvent.contentIndex !== undefined) {
-    const call = partial.content[assistantEvent.contentIndex]
-    if (call?.type === 'toolCall') Object.assign(wire, { id: call.id, toolName: call.name })
-  }
-  const message = event.message as { usage?: unknown }
-  return { type: 'message_update', usage: message.usage, assistantMessageEvent: wire }
-}
-
 function splitModel(value: string): { provider: string; id: string } | undefined {
   const slash = value.indexOf('/')
   if (slash <= 0 || slash === value.length - 1) return undefined
@@ -164,10 +169,40 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
+const failed = (error: string): TurnResult => ({ type: 'turn_result', status: 'error', reply: '', error })
+
+type AssistantMessage = { role: 'assistant'; content?: Array<{ type?: string; text?: string }>; stopReason?: string; errorMessage?: string }
+
+/** The result a settled run ends with, from its last assistant message. */
+export function resultOfLastMessage(last: AssistantMessage | undefined): TurnResult {
+  if (!last) return failed('the turn produced no reply')
+  switch (last.stopReason) {
+    case 'stop': {
+      const reply = (last.content ?? [])
+        .filter((part) => part.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('')
+      return reply.trim() ? { type: 'turn_result', status: 'ok', reply } : failed('the agent ended its turn with an empty message')
+    }
+    case 'aborted':
+      return { type: 'turn_result', status: 'aborted', reply: '' }
+    case 'toolUse':
+      return failed('the agent stopped for a tool call that never ran')
+    case 'length':
+      return failed('the reply was cut off at the length limit')
+    case 'error':
+      return failed(last.errorMessage ?? 'model request failed')
+    default:
+      return failed(`the agent stopped with ${last.stopReason ?? 'no stop reason'}`)
+  }
+}
+
 export class SessionHost {
   private readonly sdk: PiSdk
   private readonly options: SessionHostOptions
   private readonly conversations = new Map<string, Conversation>()
+  private readonly store: SessionStore
   private readonly startedAt = Date.now()
   private modelRuntime!: ModelRuntime
   private agentDir!: string
@@ -176,6 +211,7 @@ export class SessionHost {
   constructor(options: SessionHostOptions) {
     this.sdk = options.sdk
     this.options = options
+    this.store = new SessionStore(options.store ?? {})
   }
 
   async init(): Promise<void | Error> {
@@ -185,6 +221,7 @@ export class SessionHost {
     if (this.options.model && !this.resolveModel(this.options.model)) {
       return new Error(`Unknown model ${this.options.model} (expected provider/id from Pi's model registry)`)
     }
+    await this.store.init()
   }
 
   private resolveModel(value: string) {
@@ -195,29 +232,56 @@ export class SessionHost {
   private conversation(id: string): Conversation {
     let conversation = this.conversations.get(id)
     if (!conversation) {
-      conversation = { id, file: path.join(this.options.sessionDir, conversationFileName(id)), busy: false, env: {}, appendSystemPrompt: [], lastActive: Date.now() }
+      conversation = {
+        id,
+        file: path.join(this.options.sessionDir, conversationFileName(id)),
+        ephemeral: false,
+        busy: false,
+        env: {},
+        systemPromptAppend: [],
+        lastActive: Date.now(),
+      }
       this.conversations.set(id, conversation)
     }
     return conversation
   }
 
-  /** The conversation's live session, reopened when its file changed on disk since the host last saw it. */
-  private async ensureSession(conversation: Conversation): Promise<AgentSession> {
+  private dropSession(conversation: Conversation) {
+    conversation.session?.dispose()
+    conversation.session = undefined
+  }
+
+  /**
+   * The conversation's live session. A persistent one is reopened when its
+   * file changed on disk since the host last saw it, and restored from the
+   * store when there is no local file. An ephemeral one is in memory only.
+   */
+  private async ensureSession(conversation: Conversation, ephemeral: boolean): Promise<AgentSession> {
+    if (conversation.session && conversation.ephemeral !== ephemeral) this.dropSession(conversation)
+    conversation.ephemeral = ephemeral
+    if (ephemeral) {
+      conversation.session ??= await this.openSession(conversation, this.sdk.SessionManager.inMemory(this.options.cwd))
+      return conversation.session
+    }
     if (conversation.session && fileStamp(conversation.file) !== conversation.fileStamp) {
       logger.log(`Session file for ${conversation.id} changed on disk; reopening it`)
-      conversation.session.dispose()
-      conversation.session = undefined
+      this.dropSession(conversation)
     }
     if (conversation.session) return conversation.session
-    const session = await this.openSession(conversation)
+    if (!fs.existsSync(conversation.file)) {
+      const restored = await this.store.restore(conversation.id, conversation.file)
+      if (restored instanceof Error) throw restored
+    }
+    const { sessionDir, cwd } = this.options
+    const session = await this.openSession(conversation, this.sdk.SessionManager.open(conversation.file, sessionDir, cwd))
     conversation.session = session
     conversation.fileStamp = fileStamp(conversation.file)
     return session
   }
 
-  private async openSession(conversation: Conversation): Promise<AgentSession> {
+  private async openSession(conversation: Conversation, sessionManager: ReturnType<PiSdk['SessionManager']['inMemory']>): Promise<AgentSession> {
     const { sdk } = this
-    const { cwd, sessionDir } = this.options
+    const { cwd } = this.options
     const agentDir = this.agentDir
     const projectTrusted =
       this.options.projectTrustOverride ?? (!sdk.hasTrustRequiringProjectResources(cwd) || new sdk.ProjectTrustStore(agentDir).get(cwd) === true)
@@ -225,8 +289,8 @@ export class SessionHost {
     // Per-turn system prompt additions, read when each run starts.
     const hostExtension: ExtensionFactory = (pi) => {
       pi.on('before_agent_start', (event) => {
-        if (conversation.appendSystemPrompt.length === 0) return undefined
-        return { systemPrompt: [event.systemPrompt, ...conversation.appendSystemPrompt].join('\n\n') }
+        if (conversation.systemPromptAppend.length === 0) return undefined
+        return { systemPrompt: [event.systemPrompt, ...conversation.systemPromptAppend].join('\n\n') }
       })
     }
     const resourceLoader = new sdk.DefaultResourceLoader({
@@ -256,7 +320,7 @@ export class SessionHost {
       modelRuntime: this.modelRuntime,
       settingsManager,
       resourceLoader,
-      sessionManager: sdk.SessionManager.open(conversation.file, sessionDir, cwd),
+      sessionManager,
       ...(model ? { model } : {}),
       customTools: [bash as never],
     })
@@ -268,35 +332,43 @@ export class SessionHost {
   }
 
   /**
-   * Run a turn, streaming events through `emit`. Mid-turn, the message is
-   * steered into the running turn and the result is `steered`. `images` are
-   * the request's image files, already read with loadTurnImages().
+   * Run a turn, streaming its contract records through `emit`; the last one is
+   * the turn_result, also returned. Mid-turn, the message is steered into the
+   * running turn and the result is `steered`. `images` are the request's image
+   * files, already read with loadTurnImages(). The session is saved to the
+   * store after the turn_result is emitted.
    */
-  async turn(request: TurnRequest, emit: (event: TurnEvent) => void, images: ImageContent[] = []): Promise<TurnResult> {
-    if (this.closed) return { type: 'turn_result', status: 'error', reply: '', error: 'session host is shutting down' }
-    const conversation = this.conversation(request.conversation)
-    while (conversation.busy) {
+  async turn(request: TurnRequest, emit: (record: TurnRecord) => void, images: ImageContent[] = []): Promise<TurnResult> {
+    const settle = (result: TurnResult) => {
+      emit(result)
+      return result
+    }
+    if (this.closed) return settle(failed('session host is shutting down'))
+    for (;;) {
+      const conversation = this.conversation(request.conversation)
+      if (!conversation.busy) return this.runTurn(conversation, request, emit, images)
       const active = conversation.turn!
       await active.started
       if (conversation.turn === active && active.session?.isStreaming) {
         try {
           await active.session.steer(request.message, images.length > 0 ? images : undefined, { source: 'rpc' })
         } catch (error) {
-          return { type: 'turn_result', status: 'error', reply: '', error: error instanceof Error ? error.message : String(error) }
+          return settle(failed(errorMessage(error)))
         }
-        return { type: 'turn_result', status: 'steered' }
+        return settle({ type: 'turn_result', status: 'steered', reply: '' })
       }
       await active.done
+      if (this.closed) return settle(failed('session host is shutting down'))
     }
-    return this.runTurn(conversation, request, emit, images)
   }
 
-  private async runTurn(conversation: Conversation, request: TurnRequest, emit: (event: TurnEvent) => void, images: ImageContent[]): Promise<TurnResult> {
+  private async runTurn(conversation: Conversation, request: TurnRequest, emit: (record: TurnRecord) => void, images: ImageContent[]): Promise<TurnResult> {
     conversation.busy = true
     clearTimeout(conversation.idleTimer)
+    const ephemeral = request.persist === false
     const started = deferred()
     const done = deferred()
-    const active: ActiveTurn = { started: started.promise, done: done.promise, abortRequested: false, timedOut: false }
+    const active: ActiveTurn = { started: started.promise, done: done.promise, markStarted: started.resolve, abortRequested: false, timedOut: false }
     conversation.turn = active
     const deadline = request.deadline_ms
       ? setTimeout(() => {
@@ -304,47 +376,74 @@ export class SessionHost {
           void active.session?.abort()
         }, request.deadline_ms)
       : undefined
-    let unsubscribe: (() => void) | undefined
-    const finish = (result: TurnResult): TurnResult => {
-      clearTimeout(deadline)
-      unsubscribe?.()
-      conversation.fileStamp = fileStamp(conversation.file)
-      conversation.busy = false
-      conversation.turn = undefined
+    let result: TurnResult
+    try {
+      result = await this.execute(conversation, request, emit, images, active, ephemeral)
+    } catch (error) {
+      logger.error(`Turn for ${conversation.id} failed: ${formatErrorChain(error)}`)
+      result = failed(errorMessage(error))
+    }
+    clearTimeout(deadline)
+    active.unsubscribe?.()
+    // The result goes out first; the save runs after it, in the background.
+    emit(result)
+    if (ephemeral) {
+      this.dropSession(conversation)
+      if (this.conversations.get(conversation.id) === conversation) this.conversations.delete(conversation.id)
+    } else {
+      const stamp = fileStamp(conversation.file)
+      if (active.stampBefore !== undefined && stamp !== null && stamp !== active.stampBefore) this.store.save(conversation.id, conversation.file)
+      conversation.fileStamp = stamp
       conversation.lastActive = Date.now()
       this.scheduleIdle(conversation)
-      started.resolve()
-      done.resolve()
-      return result
     }
+    conversation.busy = false
+    conversation.turn = undefined
+    started.resolve()
+    done.resolve()
+    return result
+  }
+
+  private async execute(
+    conversation: Conversation,
+    request: TurnRequest,
+    emit: (record: TurnRecord) => void,
+    images: ImageContent[],
+    active: ActiveTurn,
+    ephemeral: boolean,
+  ): Promise<TurnResult> {
     const stopped = (): TurnStatus | undefined => (active.timedOut ? 'timeout' : active.abortRequested ? 'aborted' : undefined)
 
     let session: AgentSession
     try {
-      session = await this.ensureSession(conversation)
+      session = await this.ensureSession(conversation, ephemeral)
     } catch (error) {
       logger.error(`Could not open the session for ${conversation.id}: ${formatErrorChain(error)}`)
-      return finish({ type: 'turn_result', status: 'error', reply: '', error: error instanceof Error ? error.message : String(error) })
+      return failed(errorMessage(error))
     }
+    if (!ephemeral) active.stampBefore = fileStamp(conversation.file)
     active.session = session
     const early = stopped()
-    if (early) return finish({ type: 'turn_result', status: early, reply: '' })
+    if (early) return { type: 'turn_result', status: early, reply: '' }
 
     conversation.env = request.env ?? {}
-    conversation.appendSystemPrompt = request.append_system_prompt ?? []
+    conversation.systemPromptAppend = request.system_prompt_append ?? []
     if (request.model) {
       const model = this.resolveModel(request.model)
-      if (!model) return finish({ type: 'turn_result', status: 'error', reply: '', error: `Unknown model ${request.model}` })
+      if (!model) return failed(`Unknown model ${request.model}`)
       await session.setModel(model)
     }
 
-    const header = session.sessionManager.getHeader()
-    if (header) emit(header as unknown as TurnEvent)
     const settled = deferred()
     let settledAborted: boolean | undefined
-    unsubscribe = session.subscribe((event) => {
-      if (event.type === 'agent_start') started.resolve()
-      emit(toJsonEvent(event))
+    // The run's last assistant message, as streamed: compaction can rewrite session.messages.
+    let last: AssistantMessage | undefined
+    const map = createTurnEventMapper()
+    active.unsubscribe = session.subscribe((event) => {
+      if (event.type === 'agent_start') active.markStarted()
+      if (event.type === 'message_end' && event.message.role === 'assistant') last = event.message as AssistantMessage
+      const record = map(event)
+      if (record) emit(record)
       if (event.type === 'agent_settled') {
         settledAborted = event.aborted
         settled.resolve()
@@ -361,23 +460,17 @@ export class SessionHost {
     // prompt() resolves without a run when an extension command handled the message.
     if (settledAborted === undefined && promptError === undefined && !session.isIdle) await settled.promise
 
-    if (promptError !== undefined) {
-      const message = promptError instanceof Error ? promptError.message : String(promptError)
-      return finish({ type: 'turn_result', status: stopped() ?? 'error', reply: '', error: message })
-    }
-    const reply = session.getLastAssistantText() ?? ''
     const status = stopped() ?? (settledAborted ? 'aborted' : undefined)
-    if (status) return finish({ type: 'turn_result', status, reply })
-    const last = [...session.messages].reverse().find((message) => message.role === 'assistant') as { stopReason?: string; errorMessage?: string } | undefined
-    if (last?.stopReason === 'error') return finish({ type: 'turn_result', status: 'error', reply, error: last.errorMessage ?? 'model request failed' })
-    return finish({ type: 'turn_result', status: 'ok', reply })
+    if (status) return { type: 'turn_result', status, reply: '' }
+    if (promptError !== undefined) return failed(errorMessage(promptError))
+    return resultOfLastMessage(last)
   }
 
   private scheduleIdle(conversation: Conversation) {
     clearTimeout(conversation.idleTimer)
     conversation.idleTimer = setTimeout(() => {
       if (conversation.busy) return
-      conversation.session?.dispose()
+      this.dropSession(conversation)
       this.conversations.delete(conversation.id)
       logger.log(`Disposed idle session for ${conversation.id}`)
     }, this.options.idleTimeoutMs)
@@ -394,36 +487,52 @@ export class SessionHost {
     return true
   }
 
+  /** Wait for every pending session save. Returns the saves that failed. */
+  flush(): Promise<Error[]> {
+    return this.store.flush()
+  }
+
   status(): HostStatus {
     const now = Date.now()
+    const saving = new Set(this.store.saving())
+    const listed = [...this.conversations.values()].filter((conversation) => conversation.session || conversation.busy)
+    const conversations: ConversationStatus[] = listed.map((conversation) => ({
+      conversation: conversation.id,
+      busy: conversation.busy,
+      saving: saving.delete(conversation.id),
+      idle_ms: conversation.busy ? 0 : now - conversation.lastActive,
+    }))
+    // Conversations whose session was disposed while its save still runs.
+    for (const id of saving) conversations.push({ conversation: id, busy: false, saving: true, idle_ms: now - (this.conversations.get(id)?.lastActive ?? now) })
     return {
-      pid: process.pid,
-      pi_version: this.options.piVersion,
+      contract: CONTRACT,
+      implementation: { name: IMPLEMENTATION_NAME, version: this.options.version },
+      harness: { name: 'pi', version: this.options.piVersion },
       uptime_ms: now - this.startedAt,
-      cwd: this.options.cwd,
-      session_dir: this.options.sessionDir,
-      sessions: [...this.conversations.values()]
-        .filter((conversation) => conversation.session || conversation.busy)
-        .map((conversation) => ({
-          conversation: conversation.id,
-          session_id: conversation.session?.sessionId,
-          session_file: conversation.file,
-          busy: conversation.busy,
-          idle_ms: conversation.busy ? 0 : now - conversation.lastActive,
-        })),
+      conversations,
     }
   }
 
+  /** Abort running turns, finish pending saves, then dispose every session. */
   async close(): Promise<void> {
     this.closed = true
     const conversations = [...this.conversations.values()]
-    this.conversations.clear()
     await Promise.all(
       conversations.map(async (conversation) => {
         clearTimeout(conversation.idleTimer)
-        if (conversation.busy) await conversation.session?.abort().catch(() => {})
-        conversation.session?.dispose()
+        const active = conversation.turn
+        if (!conversation.busy || !active) return
+        active.abortRequested = true
+        await active.session?.abort().catch(() => {})
+        await active.done
       }),
     )
+    const failures = await this.store.flush()
+    for (const failure of failures) logger.error(`Session not saved before exit: ${failure.message}`)
+    for (const conversation of this.conversations.values()) {
+      clearTimeout(conversation.idleTimer)
+      this.dropSession(conversation)
+    }
+    this.conversations.clear()
   }
 }

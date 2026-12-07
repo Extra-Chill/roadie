@@ -1,7 +1,9 @@
 // The standalone session host bundle (#517): built by
 // scripts/build-session-host.ts, copied alone into an empty directory (no
 // node_modules), booted with `node` against the installed `pi`, asked for
-// /status and driven through one turn against the scripted model server.
+// /v1/status and driven through one turn against the scripted model server.
+// session-host-conformance.e2e.test.ts runs the turn contract's conformance
+// script against the same bundle.
 // ROADIE_SESSION_HOST_BUNDLE points at a prebuilt bundle (CI builds it with
 // the release script); otherwise the test builds one. Skipped when no `pi` is
 // installed; CI sets ROADIE_REQUIRE_PI=1 so a missing Pi fails instead.
@@ -87,7 +89,7 @@ describe.skipIf(!bin)('standalone session host bundle', () => {
     const answered = (async () => {
       for (const started = Date.now(); Date.now() - started < 90_000; await new Promise((r) => setTimeout(r, 100))) {
         try {
-          return (await request(socket, 'GET', '/status')).records[0] as unknown as HostStatus
+          return (await request(socket, 'GET', '/v1/status')).records[0] as unknown as HostStatus
         } catch {}
       }
       throw new Error(`bundle never answered on ${socket}:\n${hostLog}`)
@@ -105,19 +107,17 @@ describe.skipIf(!bin)('standalone session host bundle', () => {
     if (socket) fs.rmSync(socket, { force: true })
   })
 
-  test('the bundle boots from an empty directory and answers /status with the installed Pi', () => {
+  test('the bundle boots from an empty directory and answers /v1/status with its version and the installed Pi', () => {
+    const { version } = JSON.parse(fs.readFileSync(path.join(cliDir, 'package.json'), 'utf8')) as { version: string }
     const piVersion = execFileSync(bin!, ['--version'], { encoding: 'utf8' }).trim()
-    expect(piVersion).toContain(ready.pi_version)
-    expect(ready.pid).toBe(child!.pid)
-    expect(ready.sessions).toEqual([])
+    expect(ready).toMatchObject({ contract: 'wca-turn/1', implementation: { name: 'roadie-session-host', version }, harness: { name: 'pi' }, conversations: [] })
+    expect(piVersion).toContain(ready.harness.version)
   })
 
   test('the bundle runs a turn against the model server', async () => {
-    const result = await request(socket, 'POST', '/turns', { conversation: 'bundle', message: 'hello bundle' })
+    const result = await request(socket, 'POST', '/v1/turns', { conversation: 'bundle', message: 'hello bundle' })
     expect(result.status).toBe(200)
-    expect(result.records[0]!.type).toBe('session')
-    expect(result.records.map((r) => r.type)).toEqual(expect.arrayContaining(['agent_start', 'message_end', 'agent_end']))
-    expect(result.records.at(-1)).toEqual({ type: 'turn_result', status: 'ok', reply: 'hello from the fake model' })
+    expect(result.records).toEqual([{ type: 'turn_result', status: 'ok', reply: 'hello from the fake model' }])
     expect(JSON.stringify(server.log.at(-1)!.messages)).toContain('hello bundle')
   }, 60_000)
 

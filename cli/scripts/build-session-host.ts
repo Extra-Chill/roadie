@@ -35,6 +35,8 @@ async function main(): Promise<void> {
     banner: { js: "import { createRequire as __roadieCreateRequire } from 'node:module';\nconst require = __roadieCreateRequire(import.meta.url);" },
     // Pi loads at runtime from the installed `pi`, never from the bundle.
     external: ['@earendil-works/*'],
+    // The bundle reports Roadie's version in /v1/status without a package.json next to it.
+    define: { __ROADIE_VERSION__: JSON.stringify(version) },
     legalComments: 'none',
     logLevel: 'warning',
   })

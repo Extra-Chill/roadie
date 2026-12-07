@@ -3,7 +3,16 @@
 // code under test reads as its defaults. vitest.global-setup.ts removes them
 // before the worker forks inherit its environment. Operator-set test inputs stay.
 
-const TEST_INPUTS = new Set(['ROADIE_REQUIRE_PI', 'ROADIE_PI_BIN', 'ROADIE_VITEST', 'ROADIE_POOL_URL'])
+const TEST_INPUTS = new Set([
+  'ROADIE_REQUIRE_PI',
+  'ROADIE_PI_BIN',
+  'ROADIE_VITEST',
+  'ROADIE_POOL_URL',
+  // CI's prebuilt session host bundle and the turn contract's conformance script.
+  'ROADIE_SESSION_HOST_BUNDLE',
+  'ROADIE_TURN_CONFORMANCE_SCRIPT',
+  'ROADIE_REQUIRE_TURN_CONFORMANCE',
+])
 const isTestInput = (name: string) => TEST_INPUTS.has(name) || name.startsWith('ROADIE_PI_REAL_')
 
 export function clearAmbientRoadieEnv(env: NodeJS.ProcessEnv = process.env) {

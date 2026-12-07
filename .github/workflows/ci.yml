@@ -53,10 +53,11 @@ jobs:
 
   # `roadie sessions serve` must boot on Node 22 (the managed site-agent
   # runtime ships Node 22, #514): build the CLI, boot the built host on
-  # Node 22 and ask it for /status. Then build the standalone bundle the
+  # Node 22 and ask it for /v1/status. Then build the standalone bundle the
   # release publishes (#517), boot it alone in an empty directory (no
-  # node_modules) on Node 22 with the installed pi, get /status and run one
-  # turn against the fake model server.
+  # node_modules) on Node 22 with the installed pi, get /v1/status and run one
+  # turn against the fake model server, then run wp-coding-agents' turn
+  # contract conformance script against it (#519).
   session-host-node22:
     name: Session host boots on Node 22
     runs-on: ubuntu-latest
@@ -91,7 +92,7 @@ jobs:
         run: pnpm build
         working-directory: cli
 
-      - name: Boot the built host on Node 22 and hit /status
+      - name: Boot the built host on Node 22 and hit /v1/status
         working-directory: cli
         run: |
           set -euo pipefail
@@ -104,12 +105,12 @@ jobs:
             --socket "$socket" --session-dir "$work/sessions" --cwd "$work/project" >"$work/host.log" 2>&1 &
           host=$!
           for _ in $(seq 1 120); do
-            if curl -sf --unix-socket "$socket" http://host/status >"$work/status.json"; then break; fi
+            if curl -sf --unix-socket "$socket" http://host/v1/status >"$work/status.json"; then break; fi
             if ! kill -0 "$host" 2>/dev/null; then cat "$work/host.log"; exit 1; fi
             sleep 0.5
           done
           cat "$work/status.json"
-          node -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (s.pi_version !== "1.4.0" || !Array.isArray(s.sessions)) process.exit(1)' "$work/status.json" || { cat "$work/host.log"; exit 1; }
+          node -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (s.contract !== "wca-turn/1" || s.harness.version !== "1.4.0" || !Array.isArray(s.conversations)) process.exit(1)' "$work/status.json" || { cat "$work/host.log"; exit 1; }
           kill -TERM "$host"
           wait "$host"
           test ! -e "$socket"
@@ -122,9 +123,31 @@ jobs:
           ls -l "$bundle" "$bundle.sha256"
           echo "ROADIE_SESSION_HOST_BUNDLE=$bundle" >> "$GITHUB_ENV"
 
-      - name: Boot the bundle alone on Node 22, get /status and run a turn
+      - name: Boot the bundle alone on Node 22, get /v1/status and run a turn
         run: pnpm exec vitest run src/session-host/session-host-bundle.e2e.test.ts
         working-directory: cli
         env:
           NODE_ENV: test
           ROADIE_REQUIRE_PI: '1'
+
+      # wp-coding-agents' turn contract (wca-turn/1) conformance script, pinned
+      # to a commit, against the bundle. The bundle runs with the script's fake
+      # session store as --session-restore/save/list-command and the fake model
+      # server, which holds a reply to a [slow] message for 3s.
+      - name: Download the turn contract conformance script
+        run: |
+          set -euo pipefail
+          script="$RUNNER_TEMP/turn-contract/conformance.py"
+          mkdir -p "$(dirname "$script")"
+          curl -fsSL -o "$script" "https://raw.githubusercontent.com/Extra-Chill/wp-coding-agents/${WCA_TURN_CONTRACT_COMMIT}/tests/turn-contract/conformance.py"
+          echo "ROADIE_TURN_CONFORMANCE_SCRIPT=$script" >> "$GITHUB_ENV"
+        env:
+          WCA_TURN_CONTRACT_COMMIT: 53fdc0394ce87c9f464fd919581334e01edfdc48
+
+      - name: Run the turn contract conformance script against the bundle
+        run: pnpm exec vitest run src/session-host/session-host-conformance.e2e.test.ts
+        working-directory: cli
+        env:
+          NODE_ENV: test
+          ROADIE_REQUIRE_PI: '1'
+          ROADIE_REQUIRE_TURN_CONFORMANCE: '1'
