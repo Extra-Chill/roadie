@@ -76,6 +76,61 @@ describe('toPoolAccountView', () => {
   })
 })
 
+describe('account names', () => {
+  test('label, then stored email, then Codex token email, then #id; tokens never in the view', () => {
+    const base = { provider: 'anthropic', type: 'oauth' as const, refresh: 'refresh-secret', access: 'access-secret', expires: 0, addedAt: 't', lastUsed: null }
+    const codexAccess = `h.${Buffer.from(JSON.stringify({ 'https://api.openai.com/profile': { email: 'jwt@example.com' } })).toString('base64url')}.s`
+    const name = (account: Parameters<typeof toPoolAccountView>[0]['account']) => toPoolAccountView({ account, position: 1 }).name
+    expect(name({ ...base, id: 'aaaaaaaa-1', label: 'Work', email: 'max@example.com' })).toBe('Work')
+    expect(name({ ...base, id: 'aaaaaaaa-2', email: 'max@example.com' })).toBe('max@example.com')
+    expect(name({ ...base, id: 'aaaaaaaa-3', provider: 'openai-codex', access: codexAccess, email: 'stored@example.com' })).toBe('stored@example.com')
+    expect(name({ ...base, id: 'aaaaaaaa-4', provider: 'openai-codex', access: codexAccess })).toBe('jwt@example.com')
+    expect(name({ ...base, id: 'bbbbbbbb-5' })).toBe('#bbbbbbbb')
+    const view = toPoolAccountView({ account: { ...base, id: 'c', email: 'max@example.com' }, position: 1 })
+    expect(view).not.toHaveProperty('email')
+    expect(JSON.stringify(view)).not.toContain('secret')
+  })
+})
+
+describe('localPoolAccounts.completeOAuth', () => {
+  const tokens = () => Response.json({ access_token: 'at-login', refresh_token: 'rt-login', expires_in: 3600 })
+
+  test('anthropic login stores the profile email; a failed profile lookup still adds the account', async () => {
+    const dataDir = tempDir()
+    const calls: string[] = []
+    const accounts = localPoolAccounts({
+      dataDir,
+      tokenFetch: async (input, init) => {
+        calls.push(input)
+        if (!input.endsWith('/api/oauth/profile')) return tokens()
+        expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer at-login')
+        return Response.json({ account: { email_address: 'max@example.com' } })
+      },
+    })
+    const flow = await accounts.startOAuth({ poolId: SHARED_POOL_ID, provider: 'anthropic' })
+    if (flow instanceof Error) throw flow
+    const added = await accounts.completeOAuth({ poolId: SHARED_POOL_ID, flowId: flow.flowId, input: 'the-code' })
+    if (added instanceof Error) throw added
+    expect(added.account.name).toBe('max@example.com')
+    expect(calls.some((url) => url.endsWith('/api/oauth/profile'))).toBe(true)
+    expect(readPoolAccounts({ dataDir, poolId: SHARED_POOL_ID })).toMatchObject([{ provider: 'anthropic', email: 'max@example.com' }])
+
+    const second = localPoolAccounts({ dataDir, tokenFetch: async (input) => {
+      if (input.endsWith('/api/oauth/profile')) throw new Error('network down')
+      return Response.json({ access_token: 'at-two', refresh_token: 'rt-two', expires_in: 3600 })
+    } })
+    const flow2 = await second.startOAuth({ poolId: SHARED_POOL_ID, provider: 'anthropic' })
+    if (flow2 instanceof Error) throw flow2
+    const added2 = await second.completeOAuth({ poolId: SHARED_POOL_ID, flowId: flow2.flowId, input: 'the-code' })
+    if (added2 instanceof Error) throw added2
+    expect(added2.account.name).toMatch(/^#/)
+    const stored = readPoolAccounts({ dataDir, poolId: SHARED_POOL_ID })
+    if (stored instanceof Error) throw stored
+    expect(stored).toHaveLength(2)
+    expect(stored[1]).not.toHaveProperty('email')
+  })
+})
+
 describe('localPoolAccounts.setRotation', () => {
   test('sets, replaces and removes a rotation; store validation applies', async () => {
     const dataDir = tempDir()

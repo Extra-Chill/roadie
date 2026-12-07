@@ -416,10 +416,18 @@ describe('messages proxy: one rotation across formats', () => {
     expect(ctx.seen.map((call) => call.headers.get('authorization'))).toEqual(['Bearer zai-key-a', 'Bearer zai-key-b', 'Bearer zai-key-b'])
   })
 
-  test('every candidate rate limited is a 429', async () => {
-    const ctx = await mixedSetup([() => new Response('{}', { status: 429 }), () => new Response('{}', { status: 429 })], { rotation: ['zai-coding-plan/glm-5.3-flash'] })
+  test('every candidate rate limited is a 429 naming the soonest reset', async () => {
+    const limited = (seconds: number) => () => new Response('{}', { status: 429, headers: { 'retry-after': String(seconds) } })
+    const ctx = await mixedSetup([limited(600), limited(120)], { rotation: ['zai-coding-plan/glm-5.3-flash'] })
     proxy = ctx.proxy
+    const before = Date.now()
     const response = await post(ctx.proxy.baseUrl, ctx.proxy.issueKey(() => 'ses-x4'), request())
     expect(response.status).toBe(429)
+    const body = await response.json() as { error: { type: string; message: string } }
+    expect(body.error.type).toBe('rate_limit_error')
+    expect(body.error.message).toMatch(/^every account in pools shared is rate limited \(zai-coding-plan: 2 accounts; next reset (\S+Z)\)$/)
+    const reset = Date.parse(body.error.message.match(/next reset (\S+Z)/)![1]!)
+    expect(reset).toBeGreaterThanOrEqual(before + 110_000)
+    expect(reset).toBeLessThan(before + 300_000)
   })
 })

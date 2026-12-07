@@ -55,6 +55,7 @@ import { addPoolClient, readPoolClients, removePoolClient } from '../credentials
 import { resolvePoolServeAddress, servePool } from '../credentials/serve.js'
 import { writePiPoolAgentDir } from '../agent-backend/pi/pool.js'
 import { poolCatalog } from '../credentials/messages-proxy.js'
+import { formatPoolUsage } from '../credentials/pool-usage-format.js'
 
 const cliLogger = createLogger(LogPrefix.CLI)
 const cli = goke()
@@ -66,7 +67,8 @@ function describeAccount(account: PoolAccountView, now: number): string {
     parts.push(Date.parse(account.expiresAt) <= now ? `expires ${account.expiresAt} (expired)` : `expires ${account.expiresAt}`)
   }
   if (account.baseURL) parts.push(account.baseURL)
-  if (account.label) parts.push(account.label)
+  const name = account.name ?? account.label
+  if (name) parts.push(name)
   parts.push(`added ${account.addedAt}`)
   if (account.lastUsed) parts.push(`last used ${account.lastUsed}`)
   if (typeof account.coolingUntil === 'number' && account.coolingUntil > now) {
@@ -112,19 +114,14 @@ cli
   .option('--json', 'Print the capacity object as JSON')
   .action(async (options) => {
     await refuseAgentMode()
-    const report = await poolAccounts().usage({ poolId: resolvePoolId(options.pool) })
+    const accounts = poolAccounts()
+    const report = await accounts.usage({ poolId: resolvePoolId(options.pool) })
     if (report instanceof Error) exitWithError(report.message)
     if (options.json) {
       cliLogger.log(JSON.stringify(report))
       return
     }
-    cliLogger.log(`Pool ${report.scope}: ${report.state}`)
-    cliLogger.log('ID  PROVIDER  LABEL  STATE  WINDOW / USED / RESET')
-    for (const account of report.accounts) {
-      const windows = account.windows.map((entry) => `${entry.name}: ${entry.used_percent}% / ${entry.reset_at || 'unknown'}`).join('; ')
-      const extra = account.extra_usage ? `; extra usage: ${account.extra_usage.enabled ? account.extra_usage.limit_reached ? 'limit reached' : 'enabled' : 'disabled'}` : ''
-      cliLogger.log(`${account.id}  ${account.provider}  ${account.label}  ${account.state}  ${windows || '—'}${extra}${account.diagnostic ? ` (${account.diagnostic})` : ''}`)
-    }
+    for (const line of formatPoolUsage({ report, location: accounts.location })) cliLogger.log(line)
   })
 
 cli

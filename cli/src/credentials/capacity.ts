@@ -2,9 +2,10 @@
 // Response parsing mirrors homeboy-extensions/agent-runtimes/lib/provider-capacity.js.
 import fs from 'node:fs'
 import path from 'node:path'
-import { getPoolDir, readPoolAccounts, withPoolLockAt, type PoolAccount } from './store.js'
+import { getPoolDir, readPoolAccounts, readPoolState, setPoolAccountEmailIfMissing, withPoolLockAt, type PoolAccount } from './store.js'
+import { accountDisplayName } from './pool-usage-format.js'
 import { ensureFreshOAuthAccount, type PoolFetch } from './pool-routing.js'
-import { isPermanentRefreshFailure } from './adapters/anthropic-oauth.js'
+import { fetchAnthropicProfile, isPermanentRefreshFailure } from './adapters/anthropic-oauth.js'
 import { codexAccountId } from './adapters/openai-codex-oauth.js'
 
 export type UsageWindow = { name: string; used_percent: number; reset_at: string | null }
@@ -16,6 +17,8 @@ export type AccountCapacity = {
   windows: UsageWindow[]
   diagnostic?: string
   extra_usage?: { enabled: boolean; limit_reached: boolean; user_disabled?: boolean }
+  /** ISO time the router's 429 cooldown on this account ends, while it is cooling. */
+  cooling_until?: string
 }
 export type PoolCapacity = {
   state: AccountCapacity['state']
@@ -88,7 +91,7 @@ function xaiUserId(token: string): string | undefined {
 }
 
 async function probe(account: PoolAccount, options: { dataDir: string; poolId: string; fetchImpl: PoolFetch }): Promise<AccountCapacity> {
-  const result: AccountCapacity = { id: account.id, provider: account.provider, label: account.label || account.id, state: 'unmeasured', windows: [] }
+  const result: AccountCapacity = { id: account.id, provider: account.provider, label: accountDisplayName(account), state: 'unmeasured', windows: [] }
   const url = URLS[account.provider]
   if (!url) return result
   try {
@@ -129,17 +132,20 @@ async function probe(account: PoolAccount, options: { dataDir: string; poolId: s
         const extra = record(body.extra_usage)
         result.extra_usage = { enabled: extra.is_enabled === true, limit_reached: extra.spend_limit_reached === true, ...(extra.user_disabled === true && { user_disabled: true }) }
       }
-      try {
-        const profile = await options.fetchImpl('https://api.anthropic.com/api/oauth/profile', { method: 'GET', headers })
+      // A failed profile lookup does not invalidate measured usage.
+      const profile = await fetchAnthropicProfile({ access: token, fetchImpl: options.fetchImpl })
+      if (!(profile instanceof Error)) {
         if (profile.status === 401 || profile.status === 403) {
           result.state = 'auth_failed'
           result.diagnostic = `Profile lookup returned HTTP ${profile.status}`
-        } else if (profile.ok) {
-          const identity = record(record(await profile.json()).account)
-          const label = identity.email_address || identity.email
-          if (typeof label === 'string' && label.trim()) result.label = label.trim()
+        } else if (profile.email) {
+          // An explicit label stays ahead of the profile email.
+          if (!account.label?.trim()) result.label = profile.email
+          if (account.type === 'oauth' && !account.email) {
+            await setPoolAccountEmailIfMissing({ dataDir: options.dataDir, poolId: options.poolId, accountId: account.id, email: profile.email }).catch(() => false)
+          }
         }
-      } catch { /* A missing label does not invalidate measured usage. */ }
+      }
     }
   } catch {
     result.diagnostic = 'Usage lookup failed (request error or timeout)'
@@ -164,7 +170,14 @@ export async function poolCapacity({ dataDir, poolId, fetchImpl = fetch, timeout
   const stored = readPoolAccounts({ dataDir, poolId })
   if (stored instanceof Error) return stored
   const boundedFetch: PoolFetch = (input, init) => fetchImpl(input, { ...init, signal: AbortSignal.timeout(timeoutMs) })
-  const accounts = await Promise.all(stored.map((account) => probe(account, { dataDir, poolId, fetchImpl: boundedFetch })))
+  const state = readPoolState({ dataDir, poolId })
+  const cooldowns = state instanceof Error ? {} : state.cooldowns
+  const probedAt = Date.now()
+  const accounts = await Promise.all(stored.map(async (account) => {
+    const capacity = await probe(account, { dataDir, poolId, fetchImpl: boundedFetch })
+    const until = cooldowns[account.id]
+    return typeof until === 'number' && until > probedAt ? { ...capacity, cooling_until: new Date(until).toISOString() } : capacity
+  }))
   const available = accounts.filter((account) => account.state === 'available').sort((a, b) => remaining(b) - remaining(a))
   const exhausted = accounts.filter((account) => account.state === 'exhausted').sort((a, b) => (accountReset(a) || '~').localeCompare(accountReset(b) || '~'))
   const best = available[0] || exhausted[0]

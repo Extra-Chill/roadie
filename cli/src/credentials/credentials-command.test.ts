@@ -32,9 +32,11 @@ import {
   addPoolAccount,
   readPoolAccounts,
   readPoolRotations,
+  markCooldown,
   seedPoolRotations,
   setPoolRotation,
 } from './store.js'
+import { formatPoolUsage } from './pool-usage-format.js'
 import { resetCatalogCacheForTests } from './provider-catalog.js'
 import { setDataDir } from '../config.js'
 import { store } from '../store.js'
@@ -409,12 +411,13 @@ describe('/credentials registration gating', () => {
     expect(names).not.toContain('login')
   })
 
-  test('registered once when credential pools are on, with the four subcommands', () => {
+  test('registered once when credential pools are on, with the five subcommands', () => {
     const registered = buildRegistrableStaticCommands({ credentialPoolsEnabled: true })
     expect(registered.map((c) => c.name).filter((n) => n === 'credentials')).toHaveLength(1)
     const json = buildCredentialsSlashCommand().toJSON()
     expect((json.options ?? []).map((o) => o.name)).toEqual([
       'list',
+      'usage',
       'add',
       'remove',
       'reorder',
@@ -470,6 +473,48 @@ test('/credentials list shows rotation purpose and ordered fallbacks', async () 
   } as unknown as ChatInputCommandInteraction
   await handleCredentialsCommand({ command: interaction })
   expect(replies.join('\n')).toContain('routine: openai/fast anthropic/fallback — Routine coding')
+})
+
+describe('/credentials usage', () => {
+  test('a non-admin cannot read shared pool usage; an admin sees each account, cooling and fallback name', async () => {
+    const account = await addPoolAccount({ dataDir, poolId: SHARED_POOL_ID, provider: 'groq', key: TEST_KEY })
+    if (account instanceof Error) throw account
+    const coolingUntil = Date.now() + 600_000
+    await markCooldown({ dataDir, poolId: SHARED_POOL_ID, accountId: account.id, untilMs: coolingUntil })
+    const run = async (admin: boolean) => {
+      const replies: string[] = []
+      const interaction = {
+        options: { getSubcommand: () => 'usage', getString: (name: string) => (name === 'pool' ? 'shared' : null) },
+        deferReply: async () => {},
+        editReply: async (options: EditReplyOptions) => { replies.push(options.content ?? '') },
+        guild: { id: 'guild-1' }, channelId: 'channel-1',
+        user: { id: USER_ID, displayName: 'Tester' },
+        member: { user: { id: USER_ID }, roles: [], permissions: admin ? '8' : '0' },
+      } as unknown as ChatInputCommandInteraction
+      await handleCredentialsCommand({ command: interaction })
+      return replies.join('\n')
+    }
+    expect(await run(false)).toContain('Only server admins')
+    const reply = await run(true)
+    expect(reply).toContain(`Pool ${SHARED_POOL_ID}: unmeasured`)
+    expect(reply).toContain(`${account.id} | groq | #${account.id.slice(0, 8)} | unmeasured | no usage windows | cooling until ${new Date(coolingUntil).toISOString()}`)
+    expect(reply).not.toContain(TEST_KEY)
+  })
+
+  test('the shared formatter renders % used and reset per plan window', () => {
+    const reset = '2030-01-01T00:00:00.000Z'
+    const lines = formatPoolUsage({
+      report: {
+        state: 'exhausted', remaining: 0, limit: 100, unit: 'percent', reset_at: reset, scope: SHARED_POOL_ID,
+        accounts: [{ id: 'acct-1', provider: 'anthropic', label: 'person@example.com', state: 'exhausted', windows: [{ name: 'five_hour', used_percent: 100, reset_at: reset }, { name: 'seven_day', used_percent: 40, reset_at: null }] }],
+      },
+      location: 'https://pool.test',
+    })
+    expect(lines).toEqual([
+      `Pool shared on https://pool.test: exhausted, next reset ${reset}`,
+      `acct-1 | anthropic | person@example.com | exhausted | five_hour 100% (resets ${reset}), seven_day 40% (resets unknown)`,
+    ])
+  })
 })
 
 describe('/credentials reorder', () => {

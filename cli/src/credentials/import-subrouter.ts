@@ -407,6 +407,7 @@ export function findExistingPoolAccount({
         const existingId = codexAccountId(existing.access)
         if (existingId && existingId === codexAccountId(candidate.access)) return true
       }
+      if (email && existing.type === 'oauth' && existing.email?.toLowerCase() === email) return true
       if (!existing.label) return false
       if (candidate.accountId && existing.label === candidate.accountId) return true
       if (email && existing.label.trim().toLowerCase() === email) return true
@@ -549,6 +550,7 @@ export async function applyAccountPlanEntry({
     access: candidate.access,
     expires: candidate.expires,
     ...(label && { label }),
+    ...(candidate.email && { email: candidate.email }),
     isDuplicate,
   })
   if (added instanceof DuplicatePoolAccountError) {

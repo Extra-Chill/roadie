@@ -93,7 +93,11 @@ the proxy; the proxy serves each entry in its own wire format:
 
 A candidate that fails before its answer starts (a 429, an auth or quota
 failure, a 5xx, a network error) falls through to the next. A 429 also cools
-the account down (honoring `retry-after`, else 60 seconds). Other errors, such
+the account down (honoring `retry-after`, else 60 seconds). When every
+candidate is cooling, the 429 (`every account in pools <ids> is rate limited`)
+and 401 (`no usable account in pools <ids> for <rotation>`) errors end with the
+rotation's per-provider account counts and the soonest cooldown expiry, e.g.
+`(anthropic: 4 accounts; next reset 2026-05-01T18:42:00.000Z)`. Other errors, such
 as a 400 for a malformed request, go back to the client. Set rotations with
 `roadie credentials rotation set <name> <provider/model> ...`. For example,
 `zai-coding-plan/glm-5.3-flash opencode-go/glm-5.3-flash openai/gpt-6-luna
@@ -118,6 +122,8 @@ about credentials is ever posted in a channel, and keys are only ever entered
 in a modal.
 
 - `/credentials list` — accounts and rotations in your pool (no secrets)
+- `/credentials usage` — per-account plan usage (% used and reset per window),
+  state and cooldown, the same report as `roadie credentials usage`
 - `/credentials add` — open the provider picker, then add an API key (private
   modal, with an optional base URL override) or an Anthropic/ChatGPT subscription
   (OAuth authorize URL, then paste the code or redirect URL into a modal)
@@ -144,7 +150,13 @@ per-person modes they land in the caller's pool. Every reply is ephemeral.
 without inference. It reports each account's windows, reset times and state;
 unsupported providers and failed lookups are `unmeasured`, while rejected
 credentials are `auth_failed`. OAuth tokens are refreshed under the pool lock.
-Anthropic extra-usage enablement and spend-limit status are reported separately.
+Anthropic extra-usage enablement and spend-limit status are reported separately,
+and an account the router has cooled after a 429 carries `cooling_until`.
+Accounts show a stable non-secret name here and in `list`: the label, else the
+stored login email, else a ChatGPT token's login email, else `#<id prefix>`. The
+email is stored at Anthropic login (from the OAuth profile), by
+`import-opencode`/`import-subrouter` from the entry's `email`, and by `usage`
+when the profile returns one for an account that has none.
 
 With a remote pool configured, usage calls the authenticated pool-admin
 `GET usage?pool=<poolId>` route; tokens never leave the host. JSON is a capacity

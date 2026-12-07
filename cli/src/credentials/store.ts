@@ -4,7 +4,7 @@
 //   accounts.json  (mode 0600) — the pool's accounts, each an api key account
 //     { id, provider, type: 'api', key, label?, addedAt, lastUsed }
 //     or an OAuth subscription account
-//     { id, provider, type: 'oauth', refresh, access, expires, label?, addedAt, lastUsed }
+//     { id, provider, type: 'oauth', refresh, access, expires, label?, email?, addedAt, lastUsed }
 //   state.json     (mode 0600) — per-account cooldowns and last used, keyed by
 //     account id with epoch-ms values
 //   rotation.json  (mode 0600) — named rotations: { entries, description?, hidden? },
@@ -58,6 +58,8 @@ export type OAuthPoolAccount = {
   /** Epoch ms after which `access` is considered expired. */
   expires: number
   label?: string
+  /** Non-secret login email (Anthropic profile or import), for display only. */
+  email?: string
   addedAt: string
   lastUsed: string | null
 }
@@ -225,7 +227,14 @@ function normalizePoolAccount(account: unknown): PoolAccount | null {
     ) {
       return null
     }
-    return { ...base, type: 'oauth', refresh: record.refresh, access: record.access, expires: record.expires }
+    return {
+      ...base,
+      type: 'oauth',
+      refresh: record.refresh,
+      access: record.access,
+      expires: record.expires,
+      ...(typeof record.email === 'string' && record.email.trim() && { email: record.email.trim() }),
+    }
   }
   if (typeof record.key === 'string') {
     return { ...base, type: 'api', key: record.key }
@@ -349,6 +358,7 @@ export async function addPoolOAuthAccount({
   access,
   expires,
   label,
+  email,
   now = new Date(),
   isDuplicate,
 }: {
@@ -359,6 +369,8 @@ export async function addPoolOAuthAccount({
   access: string
   expires: number
   label?: string
+  /** Non-secret login email, for display. */
+  email?: string
   now?: Date
   /** Checked under the pool lock; a match returns DuplicatePoolAccountError. */
   isDuplicate?: (account: PoolAccount) => boolean
@@ -393,6 +405,7 @@ export async function addPoolOAuthAccount({
       access: trimmedAccess,
       expires,
       ...(label?.trim() && { label: label.trim() }),
+      ...(email?.trim() && { email: email.trim() }),
       addedAt: now.toISOString(),
       lastUsed: null,
     }
@@ -477,6 +490,42 @@ export async function updatePoolAccount({
   return await withPoolLockAt(dataDir, poolId, () =>
     updatePoolAccountLocked({ dataDir, poolId, accountId, refresh, access, expires }),
   )
+}
+
+/**
+ * Store an OAuth account's login email under the pool lock when it has none
+ * yet. Returns whether it was written; a missing account is not an error.
+ */
+export async function setPoolAccountEmailIfMissing({
+  dataDir,
+  poolId,
+  accountId,
+  email,
+}: {
+  dataDir: string
+  poolId: string
+  accountId: string
+  email: string
+}): Promise<boolean | Error> {
+  if (!isValidPoolId(poolId)) {
+    return new Error(`Invalid pool id: ${poolId}`)
+  }
+  const trimmed = email.trim()
+  if (!trimmed) return false
+  return await withPoolLockAt(dataDir, poolId, () => {
+    const accounts = readAccountsFile({ dataDir, poolId })
+    const account = accounts.find((entry) => entry.id === accountId)
+    if (!account || account.type !== 'oauth' || account.email) return false
+    atomicWriteFileSync({
+      filePath: path.join(getPoolDir({ dataDir, poolId }), 'accounts.json'),
+      data: JSON.stringify(
+        { accounts: accounts.map((entry) => (entry.id === accountId ? { ...account, email: trimmed } : entry)) },
+        null,
+        2,
+      ),
+    })
+    return true
+  })
 }
 
 export async function removePoolAccount({

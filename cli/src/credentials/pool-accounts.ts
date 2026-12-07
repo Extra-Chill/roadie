@@ -37,6 +37,7 @@ import {
   ANTHROPIC_OAUTH_REDIRECT_URI,
   buildAuthorizeUrl,
   exchangeAuthorizationCode,
+  fetchAnthropicProfile,
   generatePKCE,
   parseManualInput,
   type TokenFetch,
@@ -48,6 +49,7 @@ import {
 } from './adapters/openai-codex-oauth.js'
 import { resolveCatalog, validateCatalogProvider, type ModelsDevCatalog } from './provider-catalog.js'
 import { readRemotePoolConfig, remotePoolAccounts } from './remote-pool.js'
+import { accountDisplayName } from './pool-usage-format.js'
 
 export const POOL_OAUTH_PROVIDERS = ['anthropic', 'openai-codex', 'xai'] as const
 export type PoolOAuthProvider = (typeof POOL_OAUTH_PROVIDERS)[number]
@@ -64,6 +66,11 @@ export type PoolAccountView = {
   /** 1-based position in the pool order (the router's tiebreaker). */
   position: number
   label?: string
+  /**
+   * Stable non-secret name: the label, else the stored or Codex token login email, else a short
+   * id prefix (accountDisplayName). Absent from pool hosts older than #509.
+   */
+  name?: string
   baseURL?: string
   addedAt: string
   lastUsed: string | null
@@ -127,6 +134,7 @@ export function toPoolAccountView({
     type: account.type,
     position,
     ...(account.label && { label: account.label }),
+    name: accountDisplayName(account),
     ...(account.type === 'api' && account.baseURL && { baseURL: account.baseURL }),
     addedAt: account.addedAt,
     lastUsed: account.lastUsed,
@@ -297,6 +305,12 @@ export function localPoolAccounts({
               ...(tokenFetch && { fetchImpl: tokenFetch }),
             })
       if (tokens instanceof Error) return new Error(`Authorization failed: ${tokens.message}`)
+      // The login email is display-only: a failed lookup still adds the account.
+      const profile =
+        flow.provider === 'anthropic'
+          ? await fetchAnthropicProfile({ access: tokens.access, ...(tokenFetch && { fetchImpl: tokenFetch }) })
+          : undefined
+      const email = profile && !(profile instanceof Error) ? profile.email : undefined
       const account = await addPoolOAuthAccount({
         dataDir,
         poolId,
@@ -305,6 +319,7 @@ export function localPoolAccounts({
         access: tokens.access,
         expires: tokens.expires,
         ...(flow.label && { label: flow.label }),
+        ...(email && { email }),
         ...(flow.provider === 'openai-codex' && {
           isDuplicate: (existing: PoolAccount) =>
             existing.provider === 'openai-codex' &&
