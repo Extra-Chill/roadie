@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.96.0] - 2026-12-07
+
+### Added
+- persist OAuth login email and use it as the account display name
+
 ## [0.95.0] - 2026-12-04
 
 ### Added
