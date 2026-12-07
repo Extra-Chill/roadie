@@ -1,23 +1,28 @@
-// Unit coverage for the session host's request parsing, session file naming
-// and installed-Pi resolution. The real-Pi behavior is in session-host.e2e.test.ts.
+// Unit coverage for the session host's request parsing, turn event records,
+// turn results, session file naming and installed-Pi resolution. The real-Pi behavior is in session-host.e2e.test.ts.
 
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import { afterEach, describe, expect, test } from 'vitest'
-import { conversationFileName, loadTurnImages } from './host.js'
+import { createTurnEventMapper, toolLabel } from './events.js'
+import { conversationFileName, loadTurnImages, resultOfLastMessage } from './host.js'
 import { resolveInstalledPi } from './pi-sdk.js'
 import { parseTurnRequest } from './server.js'
 
 describe('parseTurnRequest', () => {
   test('accepts the documented fields', () => {
-    expect(parseTurnRequest({ conversation: 'c1', message: 'hi', env: { A: 'b' }, model: 'fake/fake-1', deadline_ms: 1000, append_system_prompt: ['x'] })).toEqual({
-      conversation: 'c1',
+    expect(
+      parseTurnRequest({ conversation: 'u1:c-1.x_y', message: 'hi', env: { A: 'b' }, model: 'fake/fake-1', deadline_ms: 1000, system_prompt_append: ['x'], persist: false }),
+    ).toEqual({
+      conversation: 'u1:c-1.x_y',
       message: 'hi',
       env: { A: 'b' },
       model: 'fake/fake-1',
       deadline_ms: 1000,
-      append_system_prompt: ['x'],
+      system_prompt_append: ['x'],
+      persist: false,
     })
   })
 
@@ -27,13 +32,86 @@ describe('parseTurnRequest', () => {
     expect(parseTurnRequest({ conversation: 'c', message: '' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', env: { A: 1 } })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', deadline_ms: -1 })).toBeInstanceOf(Error)
-    expect(parseTurnRequest({ conversation: 'c', message: 'hi', append_system_prompt: 'x' })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', deadline_ms: 1.5 })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', system_prompt_append: 'x' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: '/a.png' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: ['relative.png'] })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', persist: 'no' })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', model: 'no-slash' })).toBeInstanceOf(Error)
+  })
+
+  test('rejects unknown fields, the old append_system_prompt included', () => {
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', unknown_field: true })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', append_system_prompt: ['x'] })).toBeInstanceOf(Error)
+  })
+
+  test('applies the contract rule to conversation IDs', () => {
+    expect(parseTurnRequest({ conversation: 'x'.repeat(191), message: 'hi' })).not.toBeInstanceOf(Error)
+    for (const conversation of ['', 'x'.repeat(192), 'a/b', 'a b', '%41', 'é']) {
+      expect(parseTurnRequest({ conversation, message: 'hi' })).toBeInstanceOf(Error)
+    }
   })
 
   test('accepts images as absolute paths', () => {
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: ['/tmp/a.png'] })).toEqual({ conversation: 'c', message: 'hi', images: ['/tmp/a.png'] })
+  })
+})
+
+describe('turn event records', () => {
+  const map = () => createTurnEventMapper()
+  const toolStart = (toolName: string, args: unknown) => ({ type: 'tool_execution_start', toolCallId: 't', toolName, args }) as unknown as AgentSessionEvent
+
+  test('labels tool steps like the WordPress.com turn hook', () => {
+    expect(toolLabel('bash', { command: 'wp option get blogname\necho done' })).toBe('Running wp option get blogname')
+    expect(toolLabel('bash', { command: 'x'.repeat(80) })).toBe(`Running ${'x'.repeat(50)}`)
+    expect(toolLabel('read', { path: '/srv/docs/guide.md' })).toBe('Reading guide.md')
+    expect(toolLabel('edit', { path: 'a/b.ts' })).toBe('Editing b.ts')
+    expect(toolLabel('write', { path: 'c.txt' })).toBe('Writing c.txt')
+    expect(toolLabel('ls', { path: 'src/lib' })).toBe('Listing lib')
+    expect(toolLabel('ls', {})).toBe('Listing files')
+    expect(toolLabel('grep', { pattern: 'TODO' })).toBe('Searching for TODO')
+    expect(toolLabel('find', { pattern: '*.php' })).toBe('Finding *.php')
+    expect(toolLabel('wordpress', {})).toBe('Using wordpress')
+  })
+
+  test('maps thinking, compaction and retries to steps', () => {
+    const mapper = map()
+    expect(mapper({ type: 'message_update', assistantMessageEvent: { type: 'thinking_start' } } as unknown as AgentSessionEvent)).toEqual({ type: 'step', kind: 'thinking', label: 'Thinking' })
+    expect(mapper({ type: 'compaction_start', reason: 'threshold' } as AgentSessionEvent)).toEqual({ type: 'step', kind: 'compaction', label: 'Compacting the conversation' })
+    expect(mapper({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1, errorMessage: 'x' } as AgentSessionEvent)).toEqual({
+      type: 'step',
+      kind: 'retry',
+      label: 'Retrying the model request',
+    })
+  })
+
+  test('drops a step identical to the previous one', () => {
+    const mapper = map()
+    expect(mapper(toolStart('read', { path: 'a.md' }))).toEqual({ type: 'step', kind: 'tool', tool: 'read', label: 'Reading a.md' })
+    expect(mapper(toolStart('read', { path: 'a.md' }))).toBeUndefined()
+    expect(mapper(toolStart('read', { path: 'b.md' }))).toMatchObject({ label: 'Reading b.md' })
+  })
+
+  test('says the text of an assistant message that calls tools, and nothing for a final one', () => {
+    const mapper = map()
+    const end = (content: unknown[]) => ({ type: 'message_end', message: { role: 'assistant', content } }) as unknown as AgentSessionEvent
+    expect(mapper(end([{ type: 'text', text: ' Checking. ' }, { type: 'toolCall', id: '1', name: 'bash', arguments: {} }]))).toEqual({ type: 'say', text: 'Checking.' })
+    expect(mapper(end([{ type: 'toolCall', id: '1', name: 'bash', arguments: {} }]))).toBeUndefined()
+    expect(mapper(end([{ type: 'text', text: 'Done.' }]))).toBeUndefined()
+  })
+})
+
+describe('resultOfLastMessage', () => {
+  const message = (stopReason: string, text = 'Done.') => ({ role: 'assistant' as const, content: [{ type: 'text', text }], stopReason })
+
+  test('is ok with the reply only when the agent stopped with a final message', () => {
+    expect(resultOfLastMessage(message('stop'))).toEqual({ type: 'turn_result', status: 'ok', reply: 'Done.' })
+    expect(resultOfLastMessage(message('stop', ''))).toMatchObject({ status: 'error', reply: '' })
+    expect(resultOfLastMessage(message('toolUse'))).toMatchObject({ status: 'error', reply: '' })
+    expect(resultOfLastMessage(message('length'))).toMatchObject({ status: 'error', reply: '' })
+    expect(resultOfLastMessage({ ...message('error'), errorMessage: 'rate limited' })).toEqual({ type: 'turn_result', status: 'error', reply: '', error: 'rate limited' })
+    expect(resultOfLastMessage(message('aborted'))).toEqual({ type: 'turn_result', status: 'aborted', reply: '' })
+    expect(resultOfLastMessage(undefined)).toMatchObject({ status: 'error', reply: '' })
   })
 })
 

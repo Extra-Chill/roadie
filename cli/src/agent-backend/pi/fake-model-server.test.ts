@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'vitest'
-import { findMatcher, startFakeModelServer, typedText, type FakeMatcher } from './fake-model-server.js'
+import { findMatcher, SLOW_MARKER_DELAY_MS, startFakeModelServer, typedText, type FakeMatcher } from './fake-model-server.js'
 
 const text = (id: string, delta: string): FakeMatcher['then'] => ({
   parts: [{ type: 'text-delta', id, delta }, { type: 'finish', finishReason: 'stop' }],
@@ -119,6 +119,24 @@ describe('fake model server', () => {
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(server.log[0]?.aborted).toBe(true)
   })
+
+  test('a [slow] message is answered after 3s, unless the client hangs up first', async () => {
+    server = await startFakeModelServer()
+    const started = Date.now()
+    const body = await (await ask('[slow] count to five')).text()
+    expect(Date.now() - started).toBeGreaterThanOrEqual(SLOW_MARKER_DELAY_MS)
+    expect(body).toContain('hello')
+
+    const controller = new AbortController()
+    const aborted = ask('[slow] count to fifty', controller.signal).catch((error: unknown) => error)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const abortedAt = Date.now()
+    controller.abort()
+    expect(await aborted).toBeInstanceOf(Error)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(server.log[1]?.aborted).toBe(true)
+    expect(Date.now() - abortedAt).toBeLessThan(1_000)
+  }, 10_000)
 
   test('without a matching matcher, the built-in script answers', async () => {
     server = await startFakeModelServer()

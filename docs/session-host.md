@@ -1,8 +1,9 @@
 # Headless session host
 
 `roadie sessions serve` runs many Pi sessions in one Node process through Pi's
-SDK, one session per conversation, and serves a small turn API on a Unix
-socket. It starts no chat platform and opens no bot database. It is meant for
+SDK, one session per conversation, and serves wp-coding-agents' turn contract,
+`wca-turn/1`, on a Unix socket. It starts no chat platform and opens no bot
+database. It is meant for
 runtimes without a chat bridge, such as a sandboxed site agent whose turn hook
 would otherwise start a fresh `pi -p --mode json` every turn.
 
@@ -24,7 +25,8 @@ children (see [Agent backend](agent-backend.md)).
 
 ```bash
 roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> \
-  [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve]
+  [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve] \
+  [--session-restore-command <cmd>] [--session-save-command <cmd>] [--session-list-command <cmd>]
 ```
 
 | Option | Meaning |
@@ -36,6 +38,9 @@ roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> \
 | `--idle-timeout` | The number of seconds after which an idle session is disposed (default 600). Its next turn reopens it from its file. |
 | `--approve` | Trust the project's local files in every session the host opens, whatever Pi's trust store says. Same meaning as Pi's `--approve`. |
 | `--no-approve` | Ignore the project's trust-gated local files in every session. Same meaning as Pi's `--no-approve`. Pass at most one of the two flags. |
+| `--session-restore-command` | The session store's restore command. See [Session store](#session-store). |
+| `--session-save-command` | The session store's save command. |
+| `--session-list-command` | The session store's list command, run once at startup. It needs `--session-restore-command`. |
 
 The host loads no Roadie plugins (`ROADIE_PLUGINS` is ignored) and no bot
 config: it resolves no agent backend, opens no bot database and reads nothing
@@ -44,7 +49,8 @@ host, without the rest of the CLI's setup.
 
 The socket is created under `umask 177`, so it is `0600` from the moment it
 exists. A socket directory the host creates is `0700`. SIGTERM or SIGINT aborts
-running turns, disposes every session, removes the socket and exits 0.
+running turns, finishes pending session saves, disposes every session, removes
+the socket and exits 0.
 
 **Which Pi.** The host loads Pi from the installed `pi`, not from Roadie's own
 dependency. It resolves the `pi` on `PATH` (or `ROADIE_PI_BIN`) to its real
@@ -74,7 +80,7 @@ host runs with `--approve`.
 
 **Node version.** The host runs on Node 22 or later. Everything
 `roadie sessions serve` loads stays within Node 22 syntax (no `await using`),
-and CI boots the built host on Node 22 and checks `/status`.
+and CI boots the built host on Node 22 and checks `/v1/status`.
 
 ## Standalone bundle
 
@@ -95,7 +101,8 @@ The bundle takes the same flags as `roadie sessions serve`, without the
 
 ```bash
 node roadie-session-host-<version>.mjs --socket <path> --session-dir <dir> --cwd <dir> \
-  [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve]
+  [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve] \
+  [--session-restore-command <cmd>] [--session-save-command <cmd>] [--session-list-command <cmd>]
 ```
 
 It runs from any directory, with no `node_modules` next to it.
@@ -120,136 +127,215 @@ install time: it then only proves the download wasn't truncated.
 [--out <dir>]` (`cli/scripts/build-session-host.ts`) bundles
 `cli/src/session-host/standalone.ts` with esbuild (`--platform=node
 --format=esm --target=node22`, with a `createRequire` banner for bundled
-CommonJS code) and writes the `.mjs` and its `.sha256`, by default to
+CommonJS code, and Roadie's version built in for `/v1/status`) and writes
+the `.mjs` and its `.sha256`, by default to
 `cli/release/`. The release package script (`scripts/release-package.sh`)
 runs it and uploads both files as release assets. CI builds the bundle,
 copies it alone into an empty directory, boots it on Node 22 with an
-installed `pi`, gets `/status` and runs one turn against the fake model
-server (`cli/src/session-host/session-host-bundle.e2e.test.ts`).
+installed `pi`, gets `/v1/status` and runs one turn against the fake model
+server (`cli/src/session-host/session-host-bundle.e2e.test.ts`). It then runs
+the turn contract's conformance script against the bundle (see
+[Conformance](#conformance)).
 
 ## API
 
-The API is HTTP over the Unix socket. Request bodies are JSON. Turn responses
-are NDJSON: one JSON object per line, split on `\n`.
+The host implements wp-coding-agents' turn contract, `wca-turn/1`
+([`docs/turn-contract.md`](https://github.com/Extra-Chill/wp-coding-agents/blob/trunk/docs/turn-contract.md)
+in wp-coding-agents). The contract is the reference; this section covers what
+the host does under it. Every route is under `/v1/`, over HTTP on the Unix
+socket. Request bodies are JSON. Turn responses are NDJSON
+(`application/x-ndjson`): one JSON object per line, flushed as it's produced.
 
 ```bash
-curl --unix-socket /run/roadie/sessions.sock http://host/status
-curl -N --unix-socket /run/roadie/sessions.sock http://host/turns \
+curl --unix-socket /run/roadie/sessions.sock http://host/v1/status
+curl -N --unix-socket /run/roadie/sessions.sock http://host/v1/turns \
   -d '{"conversation":"site-42","message":"Summarize the latest posts"}'
 ```
 
-### `POST /turns`
+### `POST /v1/turns`
 
 ```json
 {
   "conversation": "site-42",
   "message": "Summarize the latest posts",
-  "env": { "WP_TOKEN": "..." },
+  "images": ["/srv/site/uploads/screenshot.png"],
+  "system_prompt_append": ["You are working on site 42."],
   "model": "anthropic/claude-sonnet-4-5",
   "deadline_ms": 120000,
-  "append_system_prompt": ["You are working on site 42."],
-  "images": ["/srv/site/uploads/screenshot.png"]
+  "env": { "WP_TOKEN": "..." },
+  "persist": true
 }
 ```
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `conversation` | yes | The conversation id (at most 512 characters). Each conversation has one session. |
-| `message` | yes | The user message. Pi expands prompt templates, skill commands and extension commands, as it does for a `pi -p` prompt. |
-| `env` | no | Extra environment for this turn's tool shells (string values). See [Per-turn environment](#per-turn-environment). |
-| `model` | no | `provider/id`. It switches the session's model for this turn and later ones. It isn't saved as Pi's global default. |
-| `deadline_ms` | no | Abort the turn after this many milliseconds. The turn then ends with `status: "timeout"`. |
-| `append_system_prompt` | no | Text appended to the system prompt, for this turn only. |
+| `conversation` | yes | The conversation ID: 1–191 letters, digits, `.`, `_`, `:` or `-`. Each conversation has one session. |
+| `message` | yes | The user message, non-empty. Pi expands prompt templates, skill commands and extension commands, as it does for a `pi -p` prompt. |
 | `images` | no | Image attachments, as absolute file paths. The host reads each file and infers its MIME type from the extension: `.png`, `.jpg`/`.jpeg`, `.gif` or `.webp`. They reach the model as image content in the user message, as `@/path/file.png` does for `pi -p`. |
+| `system_prompt_append` | no | Text appended to the system prompt, for this turn only. |
+| `model` | no | `provider/id`. It switches the session's model for this turn and later ones. It isn't saved as Pi's global default. |
+| `deadline_ms` | no | A positive integer. The turn is aborted after this many milliseconds and ends with `timeout`. |
+| `env` | no | Extra environment for this turn's tool shells (string values). See [Per-turn environment](#per-turn-environment). |
+| `persist` | no | Default `true`. `false` makes the conversation ephemeral: the turn runs on Pi's in-memory `SessionManager`, writes no session file, never restores or saves, and the conversation is forgotten when the turn ends. |
 
-A body that fails validation gets `400` with `{"error": "..."}`. So does a
-turn whose image file is missing, unreadable or of an unsupported type: the
-host rejects it before the turn starts. Otherwise the
-response is `200` with `content-type: application/x-ndjson`, and the stream
-contains:
+An unknown field, an invalid field or a body that isn't a JSON object gets
+`400` with `{"error": "..."}`. So does a turn whose image file is missing,
+unreadable or of an unsupported type: the host rejects it before the turn
+starts. Otherwise the response is `200` with an NDJSON stream. Its last
+record is always one `turn_result`; every record before it is a `say` or a
+`step`. Pi's raw events aren't streamed.
 
-1. **The session header,** as the first record, the same one `pi --mode json`
-   prints first:
-   `{"type":"session","version":3,"id":"<uuid>","timestamp":"...","cwd":"..."}`.
-2. **Pi's session events,** in the same shapes `pi --mode json` prints, so an
-   existing consumer parses them unchanged: `agent_start`, `turn_start`,
-   `message_start`, `message_update`, `message_end`, `tool_execution_start`,
-   `tool_execution_update`, `tool_execution_end`, `turn_end`, `agent_end`,
-   `queue_update`, compaction and retry events, and finally `agent_settled`.
-   As in JSON mode, `message_update` is delta-only: it carries `usage` and
-   `assistantMessageEvent`, without the cumulative `message` or `partial`
-   snapshots. Pi's
-   [JSON event stream reference](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/json.md)
-   describes every event.
-3. **The turn result,** as the last record, once the session settles
-   (`agent_settled`):
+| Record | Meaning |
+| --- | --- |
+| `{"type":"say","text":"…"}` | The text of an assistant message that calls tools: what the agent says it's about to do. |
+| `{"type":"step","kind":"tool","tool":"bash","label":"…"}` | A tool call, when Pi starts running it. |
+| `{"type":"step","kind":"thinking","label":"Thinking"}` | The model started thinking. |
+| `{"type":"step","kind":"compaction","label":"Compacting the conversation"}` | Pi started compacting the conversation. |
+| `{"type":"step","kind":"retry","label":"Retrying the model request"}` | Pi is retrying a failed model request. |
+| `{"type":"turn_result","status":"…","reply":"…","error":"…"}` | How the turn ended. |
 
-```json
-{"type":"turn_result","status":"ok","reply":"Here is the summary..."}
-```
+Tool step labels are the same lines the WordPress.com turn hook showed:
+
+| Tool | Label |
+| --- | --- |
+| `bash` | `Running <first line of the command, at most 50 characters>` |
+| `read`, `edit`, `write` | `Reading`, `Editing` or `Writing <file name>` |
+| `ls` | `Listing <directory name>`, or `Listing files` without a path |
+| `grep` | `Searching for <pattern>` |
+| `find` | `Finding <pattern>` |
+| any other | `Using <tool>` |
+
+A step identical to the previous step isn't repeated.
 
 | `status` | Meaning |
 | --- | --- |
-| `ok` | The run finished. `reply` is the final assistant text. |
-| `error` | The model request failed, or the turn couldn't run (unknown model, no credentials, a session that wouldn't open). `error` carries the message. `reply` holds any text produced before the failure. |
-| `aborted` | `POST /conversations/<id>/abort` stopped the turn. |
+| `ok` | The agent ended its turn with a final message. `reply` is that message's text. |
+| `error` | The turn couldn't run (unknown model, no credentials, a session that wouldn't open, a failed restore) or didn't end with a final message: the model request failed, the reply was cut off at the length limit, or it stopped for a tool call. `error` carries the message. |
+| `aborted` | `POST /v1/conversations/<id>/abort` stopped the turn. |
 | `timeout` | The turn passed `deadline_ms` and was aborted. |
-| `steered` | See below. This record is the whole response: `{"type":"turn_result","status":"steered"}`. |
+| `steered` | See below. This record is the whole response. |
+
+`reply` is non-empty only when `status` is `ok`.
 
 **Mid-turn messages are steered.** If the conversation already has a turn
 running, the new message is delivered into it with Pi's `steer()`. It enters
 after the current assistant response and its tool calls, so the next model
-request includes it. The response contains a single
-`{"type":"turn_result","status":"steered"}`. The running turn's stream carries
-the rest, including the steered message's `message_start`/`message_end` and the
-final reply. The steered request's `images` go with the steered message. Its
-`env`, `model`, `deadline_ms` and `append_system_prompt` are ignored.
+request includes it. The response is a single
+`{"type":"turn_result","status":"steered","reply":""}`. The running turn's
+stream and result cover both messages. The steered request's `images` go with
+the steered message. Its `env`, `model`, `deadline_ms`,
+`system_prompt_append` and `persist` are ignored. If the running turn is
+ending and can't take the message, the request waits for it and then runs as
+a turn of its own.
 
-If the client disconnects, it stops receiving events, but the turn runs on.
+If the client disconnects, it stops receiving records, but the turn runs on.
 Use the abort endpoint to stop it.
 
-### `POST /conversations/<id>/abort`
+### `POST /v1/conversations/<id>/abort`
 
 This aborts the conversation's running turn (`<id>` is URL-encoded) and waits
 until Pi has stopped. The response is `{"aborted": true}`, or
 `{"aborted": false}` when nothing was running. The turn's own stream ends with
 `status: "aborted"`.
 
-### `GET /status`
+### `POST /v1/flush`
+
+This waits until every pending session save has finished, retrying saves that
+failed, and returns `{"flushed": true}`. When a save still fails, the response
+is `500` with `{"flushed": false, "error": "..."}`. Run it before pausing,
+snapshotting or replacing the machine.
+
+### `GET /v1/status`
 
 ```json
 {
-  "pid": 4242,
-  "pi_version": "1.4.0",
+  "contract": "wca-turn/1",
+  "implementation": { "name": "roadie-session-host", "version": "0.100.0" },
+  "harness": { "name": "pi", "version": "1.4.0" },
   "uptime_ms": 81234,
-  "cwd": "/srv/site",
-  "session_dir": "/srv/site/.sessions",
-  "sessions": [
-    { "conversation": "site-42", "session_id": "0199...", "session_file": "/srv/site/.sessions/site-42.jsonl", "busy": false, "idle_ms": 5120 }
+  "conversations": [
+    { "conversation": "site-42", "busy": false, "saving": false, "idle_ms": 5120 }
   ]
 }
 ```
 
-`sessions` lists the live sessions only. A conversation whose session was
+`implementation.version` is Roadie's version and `harness.version` is the
+installed Pi's. `conversations` lists every conversation with a live session,
+a running turn or a save in progress. A conversation whose session was
 disposed after the idle timeout, or that has not had a turn since the host
 started, isn't listed. Its file is still on disk.
 
 ## Session files
 
 Each conversation persists to `<session-dir>/<conversation>.jsonl`. The file
-name is the URL-encoded conversation id, or its SHA-256 when the encoded id is
-longer than 200 characters. The files are Pi's normal session files (see Pi's
-`docs/session-format.md`). They are the source of truth:
+name is the URL-encoded conversation ID (a `:` becomes `%3A`), or its SHA-256
+when the encoded ID is longer than 200 characters. The files are
+Pi's normal session files (see Pi's `docs/session-format.md`). Locally they
+are the source of truth:
 
 - **Restart:** a restarted host, or a session reopened after the idle timeout,
   continues the conversation from its file.
 - **Replacement:** after each turn the host notes the file's inode, size and
-  modification time. If the file differs before the conversation's next turn
-  (for example, someone restored it from the site's conversation store), the
-  host disposes the live session and reopens it from the file first.
+  modification time. If the file differs before the conversation's next turn,
+  the host disposes the live session and reopens it from the file first.
 - **New conversations:** Pi writes the file once the first reply exists.
 - Pi appends to the file as it goes, so don't replace a file while its
   conversation has a turn running.
+
+Ephemeral turns (`persist: false`) write no file.
+
+## Session store
+
+The caller's session store keeps a copy of each session file elsewhere, so a
+conversation survives the machine being replaced. It's configured as three
+shell commands; wp-coding-agents' store is
+`wp coding-agents session pull|push|list`. Each command runs as
+`/bin/sh -c '<command> "$1"' sh <conversation>`, so the conversation ID is
+appended as its last argument. list runs without it. Without
+`--session-restore-command` and `--session-save-command`, the host keeps only
+its local files.
+
+| Command | Contract |
+| --- | --- |
+| `--session-restore-command` | Writes the stored session to stdout. Exit `3`: none stored, so the conversation is new. Any other non-zero exit: the store failed. |
+| `--session-save-command` | Reads the session from stdin and stores it. |
+| `--session-list-command` | Prints the ID of every stored conversation, one per line. |
+
+- **Restore** runs before a conversation's turn when it has no live session
+  and no local file. The host writes stdout to the session file atomically
+  (a temporary file, then a rename). Exit `3`, or empty output, starts a new
+  conversation. Any other failure ends the turn with `error` before anything
+  is sent to the model.
+- **List** runs once at startup. A conversation it didn't print skips
+  restore. If list fails, the host logs it and restores every new
+  conversation.
+- **Save** runs after every turn that wrote to the session file, whatever its
+  status. It runs in the background after the `turn_result` is written, so it
+  never delays the reply. Saves of one conversation run one at a time, each
+  reading the file as it is when it starts, so the latest state is saved last.
+  The conversation shows `saving: true` in `/v1/status` until it finishes. A
+  failed save is logged and retried at the next save or flush.
+- **SIGTERM** (or SIGINT) finishes pending saves before the host exits.
+- Ephemeral turns never restore or save.
+
+## Conformance
+
+wp-coding-agents' `tests/turn-contract/conformance.py` checks an
+implementation against the contract. CI downloads it at a pinned commit and
+runs it against the standalone bundle on Node 22, with the script's own fake
+store as the session store commands
+(`python3 conformance.py store <dir> restore|save|list`) and the fake model
+server (`cli/src/session-host/session-host-conformance.e2e.test.ts`). The fake
+model server holds its reply for 3 seconds when the latest user message
+contains `[slow]`, and stops early when the client hangs up, so the script
+can steer and abort a running turn. To run it locally:
+
+```bash
+curl -fsSLo /tmp/conformance.py \
+  https://raw.githubusercontent.com/Extra-Chill/wp-coding-agents/53fdc0394ce87c9f464fd919581334e01edfdc48/tests/turn-contract/conformance.py
+cd cli && ROADIE_TURN_CONFORMANCE_SCRIPT=/tmp/conformance.py NODE_ENV=test \
+  pnpm exec vitest run src/session-host/session-host-conformance.e2e.test.ts
+```
 
 ## Per-turn environment
 

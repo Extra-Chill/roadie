@@ -6,6 +6,8 @@
 // script: after a tool result, answer with the result text. A user message
 // containing RUN_TOOL calls `bash` with the text after it; CALL_TOOL <name>
 // <json> calls any tool with those arguments. Anything else gets a greeting.
+// A latest user message containing [slow] is answered after 3s, unless the
+// client hangs up first.
 
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -153,6 +155,23 @@ const FINISH_REASONS: Record<string, string> = { 'tool-calls': 'tool_calls', sto
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** How long a reply to a message containing `[slow]` is held. */
+export const SLOW_MARKER_DELAY_MS = 3_000
+
+/** Wait `ms`, or less when the response closes first. */
+function sleepUntilClosed(ms: number, res: http.ServerResponse): Promise<void> {
+  return new Promise((resolve) => {
+    if (res.destroyed) return resolve()
+    const done = () => {
+      clearTimeout(timer)
+      res.off('close', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    res.once('close', done)
+  })
+}
+
 export async function startFakeModelServer({ matchers = [] }: { matchers?: FakeMatcher[] } = {}): Promise<{
   baseUrl: string
   requests: number
@@ -197,6 +216,13 @@ export async function startFakeModelServer({ matchers = [] }: { matchers?: FakeM
       // can act on a session mid-turn (e.g. abort a running task child).
       if (!matcher && messages.some((m) => m.role === 'user' && textOf(m.content).includes('SLOW_REPLY'))) {
         await sleep(1_500)
+      }
+      // [slow] in the latest user message holds the reply for 3s, cut short
+      // when the client hangs up (an abort), so a turn can be steered or
+      // aborted mid-request (the wca-turn/1 conformance check relies on it).
+      if (textOf([...messages].reverse().find((m) => m.role === 'user')?.content).includes('[slow]')) {
+        await sleepUntilClosed(SLOW_MARKER_DELAY_MS, res)
+        if (closed) return
       }
       const then = matcher?.then && 'parts' in matcher.then ? matcher.then : undefined
       const parts = then ? then.parts : scriptParts(messages)
