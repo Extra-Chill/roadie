@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { conversationFileName } from './host.js'
+import { conversationFileName, loadTurnImages } from './host.js'
 import { resolveInstalledPi } from './pi-sdk.js'
 import { parseTurnRequest } from './server.js'
 
@@ -28,6 +28,40 @@ describe('parseTurnRequest', () => {
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', env: { A: 1 } })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', deadline_ms: -1 })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', append_system_prompt: 'x' })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: '/a.png' })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: ['relative.png'] })).toBeInstanceOf(Error)
+  })
+
+  test('accepts images as absolute paths', () => {
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: ['/tmp/a.png'] })).toEqual({ conversation: 'c', message: 'hi', images: ['/tmp/a.png'] })
+  })
+})
+
+describe('loadTurnImages', () => {
+  let dir: string | undefined
+  afterEach(() => {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true })
+    dir = undefined
+  })
+
+  test('reads each file with the MIME type of its extension', async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-turn-images-'))
+    const files = ['a.png', 'b.JPG', 'c.jpeg', 'd.gif', 'e.webp'].map((name) => path.join(dir!, name))
+    for (const file of files) fs.writeFileSync(file, path.basename(file))
+    expect(await loadTurnImages(files)).toEqual([
+      { type: 'image', data: Buffer.from('a.png').toString('base64'), mimeType: 'image/png' },
+      { type: 'image', data: Buffer.from('b.JPG').toString('base64'), mimeType: 'image/jpeg' },
+      { type: 'image', data: Buffer.from('c.jpeg').toString('base64'), mimeType: 'image/jpeg' },
+      { type: 'image', data: Buffer.from('d.gif').toString('base64'), mimeType: 'image/gif' },
+      { type: 'image', data: Buffer.from('e.webp').toString('base64'), mimeType: 'image/webp' },
+    ])
+  })
+
+  test('rejects a missing or unsupported file', async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-turn-images-'))
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'x')
+    expect(await loadTurnImages([path.join(dir, 'notes.txt')])).toBeInstanceOf(Error)
+    expect(await loadTurnImages([path.join(dir, 'missing.png')])).toBeInstanceOf(Error)
   })
 })
 

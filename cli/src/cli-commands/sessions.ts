@@ -1,5 +1,5 @@
 // Headless session host (#511, docs/session-host.md):
-//   roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> [--model <provider/id>] [--idle-timeout <s>]
+//   roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve]
 // Runs many Pi sessions in this one process through the installed Pi's SDK
 // and serves a turn API on a Unix socket. It starts no chat platform and
 // opens no bot database.
@@ -7,7 +7,9 @@
 // bin.ts runs `sessions serve` through runSessionsServe() instead of cli.ts,
 // so the host boots without the bot's setup: no plugins (ROADIE_PLUGINS), no
 // agent backend provider, no bot database, no Roadie config directory reads.
-// Keep this module's imports light for the same reason.
+// Keep this module's imports light for the same reason, and keep everything
+// this path loads within Node 22 syntax (no `await using`): CI boots the built
+// host on Node 22.
 import fs from 'node:fs'
 import { goke } from 'goke'
 import { createLogger, LogPrefix } from '../logger.js'
@@ -46,6 +48,8 @@ cli
   .option('--cwd <dir>', 'Working directory of every session (required)')
   .option('--model <provider/id>', "Default model (default: Pi's configured default)")
   .option('--idle-timeout <s>', 'Dispose a session after this many idle seconds (default: 600)')
+  .option('--approve', "Trust project-local files (.pi/ extensions, settings, skills) in every session, as Pi's --approve")
+  .option('--no-approve', "Ignore project-local files in every session, as Pi's --no-approve")
   .action(async (options) => {
     const socket = options.socket ? String(options.socket) : ''
     const sessionDir = options.sessionDir ? String(options.sessionDir) : ''
@@ -56,6 +60,8 @@ cli
       idleTimeoutS = Number(options.idleTimeout)
       if (!Number.isFinite(idleTimeoutS) || idleTimeoutS <= 0) exitWithError('--idle-timeout must be a positive number of seconds')
     }
+    if (options.approve && options.noApprove) exitWithError('Pass --approve or --no-approve, not both')
+    const projectTrustOverride = options.approve ? true : options.noApprove ? false : undefined
     const { serveSessionHost } = await import('../session-host/server.js')
     const running = await serveSessionHost({
       socket,
@@ -63,6 +69,7 @@ cli
       cwd,
       model: options.model ? String(options.model) : undefined,
       idleTimeoutS,
+      projectTrustOverride,
     })
     if (running instanceof Error) exitWithError(running.message)
     // Close the host in order (abort turns, dispose sessions), then remove the socket.

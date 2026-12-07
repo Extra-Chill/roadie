@@ -10,6 +10,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import type { ImageContent } from '@earendil-works/pi-ai'
 import type { AgentSession, AgentSessionEvent, ExtensionFactory, ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { createLogger, formatErrorChain, LogPrefix } from '../logger.js'
 import type { PiSdk } from './pi-sdk.js'
@@ -26,6 +27,34 @@ export type TurnRequest = {
   deadline_ms?: number
   /** Appended to the system prompt for this turn only. */
   append_system_prompt?: string[]
+  /** Absolute paths of image files attached to the message (png, jpg/jpeg, gif, webp). */
+  images?: string[]
+}
+
+const IMAGE_MIME_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+}
+
+/** Read a turn's image files as Pi image content; the MIME type comes from the extension. */
+export async function loadTurnImages(paths: readonly string[]): Promise<ImageContent[] | Error> {
+  const images: ImageContent[] = []
+  for (const file of paths) {
+    if (!path.isAbsolute(file)) return new Error(`image ${file} is not an absolute path`)
+    const mimeType = IMAGE_MIME_TYPES[path.extname(file).toLowerCase()]
+    if (!mimeType) return new Error(`image ${file} has an unsupported type (expected png, jpg, jpeg, gif or webp)`)
+    let data: Buffer
+    try {
+      data = await fs.promises.readFile(file)
+    } catch (error) {
+      return new Error(`image ${file} cannot be read: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    images.push({ type: 'image', data: data.toString('base64'), mimeType })
+  }
+  return images
 }
 
 export type TurnStatus = 'ok' | 'error' | 'aborted' | 'timeout'
@@ -45,6 +74,11 @@ export type SessionHostOptions = {
   /** Default model, `provider/id`. Unset: Pi's own default (settings, then first available). */
   model?: string
   idleTimeoutMs: number
+  /**
+   * Pi's `--approve` (true) / `--no-approve` (false): trust or ignore project-local
+   * files in every session, over the trust store. Unset: the trust store decides.
+   */
+  projectTrustOverride?: boolean
 }
 
 export type SessionStatus = {
@@ -185,7 +219,8 @@ export class SessionHost {
     const { sdk } = this
     const { cwd, sessionDir } = this.options
     const agentDir = this.agentDir
-    const projectTrusted = !sdk.hasTrustRequiringProjectResources(cwd) || new sdk.ProjectTrustStore(agentDir).get(cwd) === true
+    const projectTrusted =
+      this.options.projectTrustOverride ?? (!sdk.hasTrustRequiringProjectResources(cwd) || new sdk.ProjectTrustStore(agentDir).get(cwd) === true)
     const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted })
     // Per-turn system prompt additions, read when each run starts.
     const hostExtension: ExtensionFactory = (pi) => {
@@ -234,9 +269,10 @@ export class SessionHost {
 
   /**
    * Run a turn, streaming events through `emit`. Mid-turn, the message is
-   * steered into the running turn and the result is `steered`.
+   * steered into the running turn and the result is `steered`. `images` are
+   * the request's image files, already read with loadTurnImages().
    */
-  async turn(request: TurnRequest, emit: (event: TurnEvent) => void): Promise<TurnResult> {
+  async turn(request: TurnRequest, emit: (event: TurnEvent) => void, images: ImageContent[] = []): Promise<TurnResult> {
     if (this.closed) return { type: 'turn_result', status: 'error', reply: '', error: 'session host is shutting down' }
     const conversation = this.conversation(request.conversation)
     while (conversation.busy) {
@@ -244,7 +280,7 @@ export class SessionHost {
       await active.started
       if (conversation.turn === active && active.session?.isStreaming) {
         try {
-          await active.session.steer(request.message, undefined, { source: 'rpc' })
+          await active.session.steer(request.message, images.length > 0 ? images : undefined, { source: 'rpc' })
         } catch (error) {
           return { type: 'turn_result', status: 'error', reply: '', error: error instanceof Error ? error.message : String(error) }
         }
@@ -252,10 +288,10 @@ export class SessionHost {
       }
       await active.done
     }
-    return this.runTurn(conversation, request, emit)
+    return this.runTurn(conversation, request, emit, images)
   }
 
-  private async runTurn(conversation: Conversation, request: TurnRequest, emit: (event: TurnEvent) => void): Promise<TurnResult> {
+  private async runTurn(conversation: Conversation, request: TurnRequest, emit: (event: TurnEvent) => void, images: ImageContent[]): Promise<TurnResult> {
     conversation.busy = true
     clearTimeout(conversation.idleTimer)
     const started = deferred()
@@ -315,7 +351,7 @@ export class SessionHost {
       }
     })
     let promptError: unknown
-    const prompted = session.prompt(request.message, { source: 'rpc' }).then(
+    const prompted = session.prompt(request.message, { source: 'rpc', ...(images.length > 0 ? { images } : {}) }).then(
       () => {},
       (error: unknown) => {
         promptError = error

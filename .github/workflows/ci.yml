@@ -50,3 +50,63 @@ jobs:
         env:
           NODE_ENV: test
           ROADIE_REQUIRE_PI: '1'
+
+  # `roadie sessions serve` must boot on Node 22 (the managed site-agent
+  # runtime ships Node 22, #514): build the CLI, boot the built host on
+  # Node 22 and ask it for /status.
+  session-host-node22:
+    name: Session host boots on Node 22
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Pi
+        run: npm install -g @earendil-works/pi-coding-agent@1.4.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate chat twins and CLI schemas
+        run: pnpm run generate
+
+      - name: Build discord-digital-twin
+        run: pnpm build
+        working-directory: discord-digital-twin
+
+      - name: Build the CLI
+        run: pnpm build
+        working-directory: cli
+
+      - name: Boot the built host on Node 22 and hit /status
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          node --version
+          node -e 'if (Number(process.versions.node.split(".")[0]) !== 22) { console.error("expected Node 22"); process.exit(1) }'
+          work=$(mktemp -d)
+          mkdir -p "$work/agent" "$work/project"
+          socket="$work/host.sock"
+          PI_CODING_AGENT_DIR="$work/agent" PI_OFFLINE=1 node bin.js sessions serve \
+            --socket "$socket" --session-dir "$work/sessions" --cwd "$work/project" >"$work/host.log" 2>&1 &
+          host=$!
+          for _ in $(seq 1 120); do
+            if curl -sf --unix-socket "$socket" http://host/status >"$work/status.json"; then break; fi
+            if ! kill -0 "$host" 2>/dev/null; then cat "$work/host.log"; exit 1; fi
+            sleep 0.5
+          done
+          cat "$work/status.json"
+          node -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (s.pi_version !== "1.4.0" || !Array.isArray(s.sessions)) process.exit(1)' "$work/status.json" || { cat "$work/host.log"; exit 1; }
+          kill -TERM "$host"
+          wait "$host"
+          test ! -e "$socket"

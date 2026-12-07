@@ -9,7 +9,7 @@ import module from 'node:module'
 import net from 'node:net'
 import path from 'node:path'
 import { createLogger, formatErrorChain, LogPrefix } from '../logger.js'
-import { SessionHost, type TurnRequest } from './host.js'
+import { loadTurnImages, SessionHost, type TurnRequest } from './host.js'
 import { loadPiSdk, resolveInstalledPi } from './pi-sdk.js'
 
 const logger = createLogger(LogPrefix.SESSION)
@@ -23,6 +23,8 @@ export type ServeOptions = {
   cwd: string
   model?: string
   idleTimeoutS?: number
+  /** `--approve` (true) / `--no-approve` (false); unset: Pi's trust store decides. */
+  projectTrustOverride?: boolean
 }
 
 /** Validate a POST /turns body. */
@@ -46,6 +48,10 @@ export function parseTurnRequest(body: unknown): TurnRequest | Error {
   if (append !== undefined && (!Array.isArray(append) || append.some((entry) => typeof entry !== 'string'))) {
     return new Error('append_system_prompt must be an array of strings')
   }
+  const images = value['images']
+  if (images !== undefined && (!Array.isArray(images) || images.some((entry) => typeof entry !== 'string' || !path.isAbsolute(entry)))) {
+    return new Error('images must be an array of absolute file paths')
+  }
   return {
     conversation: value['conversation'],
     message: value['message'],
@@ -53,6 +59,7 @@ export function parseTurnRequest(body: unknown): TurnRequest | Error {
     ...(value['model'] ? { model: value['model'] as string } : {}),
     ...(deadline ? { deadline_ms: deadline } : {}),
     ...(append ? { append_system_prompt: append as string[] } : {}),
+    ...(images && images.length > 0 ? { images: images as string[] } : {}),
   }
 }
 
@@ -99,13 +106,16 @@ export function createSessionHostServer(host: SessionHost): http.Server {
         }
         const request = parseTurnRequest(parsed)
         if (request instanceof Error) return sendJson(res, 400, { error: request.message })
+        // A missing or unsupported image fails the request before the turn starts.
+        const images = await loadTurnImages(request.images ?? [])
+        if (images instanceof Error) return sendJson(res, 400, { error: images.message })
         res.writeHead(200, { 'content-type': 'application/x-ndjson' })
         res.flushHeaders()
         // A client that hangs up stops receiving events; the turn itself runs on.
         const write = (record: unknown) => {
           if (!res.destroyed) res.write(`${JSON.stringify(record)}\n`)
         }
-        const result = await host.turn(request, write)
+        const result = await host.turn(request, write, images)
         write(result)
         res.end()
         return
@@ -157,6 +167,7 @@ export async function serveSessionHost(options: ServeOptions): Promise<RunningSe
     cwd: realCwd,
     model: options.model,
     idleTimeoutMs: (options.idleTimeoutS ?? DEFAULT_IDLE_TIMEOUT_S) * 1000,
+    ...(options.projectTrustOverride !== undefined ? { projectTrustOverride: options.projectTrustOverride } : {}),
   })
   const initialized = await host.init().catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
   if (initialized instanceof Error) return initialized
