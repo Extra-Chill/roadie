@@ -5,8 +5,10 @@
 # BREAKING CHANGE -> major; chore:/ci:/docs:/test: -> no release), runs the
 # quality gates, tags, writes cli/CHANGELOG.md and creates the GitHub Release.
 #
-# The release asset is the installable tarball from scripts/release-package.sh
-# (homeboy.json: nodejs release_package_script). Nothing is published to npm
+# The release assets come from scripts/release-package.sh (homeboy.json:
+# nodejs release_package_script): the installable tarball, plus the standalone
+# session host bundle roadie-session-host-<version>.mjs and its .sha256
+# (docs/session-host.md). Nothing is published to npm
 # (release.publish: false); hosts install the tarball from the release.
 
 name: Release

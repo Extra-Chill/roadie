@@ -25,12 +25,15 @@ export function isSessionsServeInvocation(argv: readonly string[] = process.argv
   return argv[2] === 'sessions' && argv[3] === 'serve'
 }
 
-/** Run `sessions serve` on its own, without cli.ts and the bot's setup. */
-export function runSessionsServe(): void {
+/**
+ * Run `sessions serve` on its own, without cli.ts and the bot's setup.
+ * `argv` is as node sees it, `sessions serve` included (default: process.argv).
+ */
+export function runSessionsServe(argv: string[] = process.argv): void {
   const standalone = goke('roadie')
   standalone.use(cli)
   standalone.help()
-  void standalone.parse()
+  void standalone.parse(argv)
 }
 
 function exitWithError(message: string): never {

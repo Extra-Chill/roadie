@@ -53,7 +53,10 @@ jobs:
 
   # `roadie sessions serve` must boot on Node 22 (the managed site-agent
   # runtime ships Node 22, #514): build the CLI, boot the built host on
-  # Node 22 and ask it for /status.
+  # Node 22 and ask it for /status. Then build the standalone bundle the
+  # release publishes (#517), boot it alone in an empty directory (no
+  # node_modules) on Node 22 with the installed pi, get /status and run one
+  # turn against the fake model server.
   session-host-node22:
     name: Session host boots on Node 22
     runs-on: ubuntu-latest
@@ -110,3 +113,18 @@ jobs:
           kill -TERM "$host"
           wait "$host"
           test ! -e "$socket"
+
+      - name: Build the standalone session host bundle
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          bundle=$(pnpm --silent run build:session-host --out "$RUNNER_TEMP/session-host" | tail -n 1)
+          ls -l "$bundle" "$bundle.sha256"
+          echo "ROADIE_SESSION_HOST_BUNDLE=$bundle" >> "$GITHUB_ENV"
+
+      - name: Boot the bundle alone on Node 22, get /status and run a turn
+        run: pnpm exec vitest run src/session-host/session-host-bundle.e2e.test.ts
+        working-directory: cli
+        env:
+          NODE_ENV: test
+          ROADIE_REQUIRE_PI: '1'
