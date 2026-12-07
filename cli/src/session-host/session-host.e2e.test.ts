@@ -58,6 +58,9 @@ async function until<T>(find: () => T | undefined | false, ms = 20_000): Promise
   throw new Error('timed out')
 }
 
+/** A 1x1 transparent PNG. */
+const PIXEL_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+
 const resultOf = (records: Streamed[]) => records.at(-1)?.record as TurnResult & { reply?: string }
 
 describe.skipIf(!bin)('session host over a real pi', () => {
@@ -83,12 +86,12 @@ describe.skipIf(!bin)('session host over a real pi', () => {
       .map(([pid]) => pid)
       .sort()
 
-  async function startHost() {
+  async function startHost({ cwd = project, args = [] }: { cwd?: string; args?: string[] } = {}) {
     hostLog = ''
     firstSocketMode = undefined
     child = spawn(
       process.execPath,
-      ['--import', 'tsx', 'src/bin.ts', 'sessions', 'serve', '--socket', socket, '--session-dir', path.join(root, 'sessions'), '--cwd', project, '--model', 'fake/fake-1'],
+      ['--import', 'tsx', 'src/bin.ts', 'sessions', 'serve', '--socket', socket, '--session-dir', path.join(root, 'sessions'), '--cwd', cwd, '--model', 'fake/fake-1', ...args],
       {
         cwd: cliDir,
         // A bot plugin the host must never load (#513).
@@ -251,6 +254,29 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     expect((await status()).sessions.find((s) => s.conversation === 'foxtrot')?.session_id).toBe(echo.session_id)
   }, 30_000)
 
+  test("a turn's images reach the model as image content", async () => {
+    const image = path.join(root, 'pixel.png')
+    fs.writeFileSync(image, Buffer.from(PIXEL_PNG, 'base64'))
+    const result = await turn({ conversation: 'golf', message: 'describe IMAGE_TURN', images: [image] })
+    expect(resultOf(result.records)).toMatchObject({ status: 'ok' })
+    const request = server.log.at(-1)!
+    const user = [...request.messages].reverse().find((message) => message.role === 'user')!
+    expect(JSON.stringify(user)).toContain('IMAGE_TURN')
+    expect(user.content).toEqual(expect.arrayContaining([{ type: 'image_url', image_url: { url: `data:image/png;base64,${PIXEL_PNG}` } }]))
+  }, 30_000)
+
+  test('a missing or unsupported image is rejected with 400 before the turn starts', async () => {
+    const requestsBefore = server.log.length
+    const missing = await request(socket, 'POST', '/turns', { conversation: 'hotel', message: 'hi', images: [path.join(root, 'missing.png')] })
+    expect(missing.status).toBe(400)
+    const notes = path.join(root, 'notes.txt')
+    fs.writeFileSync(notes, 'not an image')
+    const unsupported = await request(socket, 'POST', '/turns', { conversation: 'hotel', message: 'hi', images: [notes] })
+    expect(unsupported.status).toBe(400)
+    expect(server.log.length).toBe(requestsBefore)
+    expect((await status()).sessions.some((s) => s.conversation === 'hotel')).toBe(false)
+  }, 30_000)
+
   test('after a host restart the conversation continues from its session file', async () => {
     // SIGTERM closes the host, removes its socket and exits 0.
     const host = child!
@@ -270,5 +296,36 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     expect(lastRequest).toContain('MARK_ALPHA')
     expect(lastRequest).toContain('after restart')
     expect((await status()).sessions.find((s) => s.conversation === 'alpha')?.session_id).toBe(firstSessionId)
+  }, 120_000)
+  /** A project with a `.pi/extensions/` extension the trust store has never seen. */
+  function untrustedExtensionProject() {
+    const dir = path.join(root, 'extension-project')
+    fs.mkdirSync(path.join(dir, '.pi', 'extensions'), { recursive: true })
+    fs.writeFileSync(
+      path.join(dir, '.pi', 'extensions', 'marker.ts'),
+      "export default function (pi: any) {\n  pi.on('before_agent_start', (event: any) => ({ systemPrompt: event.systemPrompt + '\\n\\nPROJECT_EXTENSION_LOADED' }))\n}\n",
+    )
+    expect(fs.existsSync(path.join(root, 'agent', 'trust.json'))).toBe(false)
+    return dir
+  }
+
+  test('with --approve, a project extension loads in a project the trust store does not know', async () => {
+    const dir = untrustedExtensionProject()
+    await stopHost()
+    await startHost({ cwd: dir, args: ['--approve'] })
+    const result = await turn({ conversation: 'india', message: 'trusted turn' })
+    expect(resultOf(result.records)).toMatchObject({ status: 'ok' })
+    expect(JSON.stringify(server.log.at(-1)!.messages)).toContain('PROJECT_EXTENSION_LOADED')
+  }, 120_000)
+
+  test('without --approve, that project extension does not load', async () => {
+    const dir = untrustedExtensionProject()
+    await stopHost()
+    await startHost({ cwd: dir })
+    const result = await turn({ conversation: 'juliet', message: 'untrusted turn' })
+    expect(resultOf(result.records)).toMatchObject({ status: 'ok' })
+    const lastRequest = JSON.stringify(server.log.at(-1)!.messages)
+    expect(lastRequest).toContain('untrusted turn')
+    expect(lastRequest).not.toContain('PROJECT_EXTENSION_LOADED')
   }, 120_000)
 })

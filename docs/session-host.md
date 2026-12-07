@@ -24,7 +24,7 @@ children (see [Agent backend](agent-backend.md)).
 
 ```bash
 roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> \
-  [--model <provider/id>] [--idle-timeout <s>]
+  [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve]
 ```
 
 | Option | Meaning |
@@ -34,6 +34,8 @@ roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> \
 | `--cwd` | The working directory of every session: tool paths, context files (`AGENTS.md`), project skills, prompt templates and extensions. |
 | `--model` | The default model, as `provider/id` from Pi's model registry. Without it, Pi picks its own default (settings, then the first available model). |
 | `--idle-timeout` | The number of seconds after which an idle session is disposed (default 600). Its next turn reopens it from its file. |
+| `--approve` | Trust the project's local files in every session the host opens, whatever Pi's trust store says. Same meaning as Pi's `--approve`. |
+| `--no-approve` | Ignore the project's trust-gated local files in every session. Same meaning as Pi's `--no-approve`. Pass at most one of the two flags. |
 
 The host loads no Roadie plugins (`ROADIE_PLUGINS` is ignored) and no bot
 config: it resolves no agent backend, opens no bot database and reads nothing
@@ -58,9 +60,21 @@ directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`) with its `auth.json`,
 Each session loads the same default resources the CLI loads: context files,
 skills, prompt templates and extensions. It also loads the CLI's built-in
 codemode, tool-search and MCP extensions, through `DefaultResourceLoader`
-`extensionFactories`. Project resources that need trust load only when the
-project has none, or when Pi's trust store trusts `--cwd`. With nobody to
-prompt, the host never asks. Tools run with Pi's default allow, like `pi -p`.
+`extensionFactories`. Tools run with Pi's default allow, like `pi -p`.
+
+**Project trust.** Some project resources need trust: `.pi/settings.json`,
+`.pi/mcp.json`, `.pi/extensions`, `.pi/skills`, `.pi/prompts` and the other
+files Pi's `docs/security.md` lists. `--approve` and `--no-approve` decide
+trust for every session, like Pi's flags of the same name: `--approve` loads
+those resources, `--no-approve` skips them. Without either flag, they load only
+when the project has none, or when Pi's trust store (`trust.json` in the agent
+directory) trusts `--cwd`. With nobody to prompt, the host never asks, so in a
+fresh sandbox a project with trust-gated resources loads untrusted unless the
+host runs with `--approve`.
+
+**Node version.** The host runs on Node 22 or later. Everything
+`roadie sessions serve` loads stays within Node 22 syntax (no `await using`),
+and CI boots the built host on Node 22 and checks `/status`.
 
 ## API
 
@@ -82,7 +96,8 @@ curl -N --unix-socket /run/roadie/sessions.sock http://host/turns \
   "env": { "WP_TOKEN": "..." },
   "model": "anthropic/claude-sonnet-4-5",
   "deadline_ms": 120000,
-  "append_system_prompt": ["You are working on site 42."]
+  "append_system_prompt": ["You are working on site 42."],
+  "images": ["/srv/site/uploads/screenshot.png"]
 }
 ```
 
@@ -94,8 +109,11 @@ curl -N --unix-socket /run/roadie/sessions.sock http://host/turns \
 | `model` | no | `provider/id`. It switches the session's model for this turn and later ones. It isn't saved as Pi's global default. |
 | `deadline_ms` | no | Abort the turn after this many milliseconds. The turn then ends with `status: "timeout"`. |
 | `append_system_prompt` | no | Text appended to the system prompt, for this turn only. |
+| `images` | no | Image attachments, as absolute file paths. The host reads each file and infers its MIME type from the extension: `.png`, `.jpg`/`.jpeg`, `.gif` or `.webp`. They reach the model as image content in the user message, as `@/path/file.png` does for `pi -p`. |
 
-A body that fails validation gets `400` with `{"error": "..."}`. Otherwise the
+A body that fails validation gets `400` with `{"error": "..."}`. So does a
+turn whose image file is missing, unreadable or of an unsupported type: the
+host rejects it before the turn starts. Otherwise the
 response is `200` with `content-type: application/x-ndjson`, and the stream
 contains:
 
@@ -133,8 +151,8 @@ after the current assistant response and its tool calls, so the next model
 request includes it. The response contains a single
 `{"type":"turn_result","status":"steered"}`. The running turn's stream carries
 the rest, including the steered message's `message_start`/`message_end` and the
-final reply. The steered request's `env`, `model`, `deadline_ms` and
-`append_system_prompt` are ignored.
+final reply. The steered request's `images` go with the steered message. Its
+`env`, `model`, `deadline_ms` and `append_system_prompt` are ignored.
 
 If the client disconnects, it stops receiving events, but the turn runs on.
 Use the abort endpoint to stop it.
