@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.98.0] - 2026-12-07
+
+### Added
+- --approve trust override, per-turn images and a Node 22 boot check for sessions serve
+
 ## [0.97.1] - 2026-12-07
 
 ### Changed
