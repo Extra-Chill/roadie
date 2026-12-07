@@ -76,6 +76,57 @@ host runs with `--approve`.
 `roadie sessions serve` loads stays within Node 22 syntax (no `await using`),
 and CI boots the built host on Node 22 and checks `/status`.
 
+## Standalone bundle
+
+A runtime that needs only the host doesn't have to install the whole
+`@extrachill/roadie` package (about 220 packages: Discord, the database and
+the rest, none of which the host loads). Each release also publishes a
+single-file build of the host, next to the tarball:
+
+- `roadie-session-host-<version>.mjs`: one ESM file for Node 22 or later
+  (about 130 KB) with no runtime dependencies. Pi isn't in it: the bundle
+  loads Pi from the installed `pi` (see **Which Pi** above), so the runtime
+  needs `pi` on `PATH` or `ROADIE_PI_BIN`.
+- `roadie-session-host-<version>.mjs.sha256`: its SHA-256, in `sha256sum`
+  format.
+
+The bundle takes the same flags as `roadie sessions serve`, without the
+`sessions serve` prefix:
+
+```bash
+node roadie-session-host-<version>.mjs --socket <path> --session-dir <dir> --cwd <dir> \
+  [--model <provider/id>] [--idle-timeout <s>] [--approve | --no-approve]
+```
+
+It runs from any directory, with no `node_modules` next to it.
+
+**Pinning.** Pin the release version and the bundle's SHA-256, and check the
+hash before installing:
+
+```bash
+ROADIE_VERSION=0.99.0
+ROADIE_SESSION_HOST_SHA256=<sha256 from that release's .sha256 asset>
+file=roadie-session-host-$ROADIE_VERSION.mjs
+curl -fsSLO "https://github.com/Extra-Chill/roadie/releases/download/v$ROADIE_VERSION/$file"
+echo "$ROADIE_SESSION_HOST_SHA256  $file" | sha256sum -c -
+install -m 0644 "$file" /opt/roadie/session-host.mjs
+```
+
+Record the hash once, from the release's `.sha256` asset, and keep it in the
+runtime's configuration next to the version. Don't fetch the `.sha256` at
+install time: it then only proves the download wasn't truncated.
+
+**Building it.** `pnpm --filter @extrachill/roadie run build:session-host
+[--out <dir>]` (`cli/scripts/build-session-host.ts`) bundles
+`cli/src/session-host/standalone.ts` with esbuild (`--platform=node
+--format=esm --target=node22`, with a `createRequire` banner for bundled
+CommonJS code) and writes the `.mjs` and its `.sha256`, by default to
+`cli/release/`. The release package script (`scripts/release-package.sh`)
+runs it and uploads both files as release assets. CI builds the bundle,
+copies it alone into an empty directory, boots it on Node 22 with an
+installed `pi`, gets `/status` and runs one turn against the fake model
+server (`cli/src/session-host/session-host-bundle.e2e.test.ts`).
+
 ## API
 
 The API is HTTP over the Unix socket. Request bodies are JSON. Turn responses

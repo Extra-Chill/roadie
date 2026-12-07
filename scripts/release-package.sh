@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Homeboy release package step (nodejs extension `release_package_script`).
 #
-# Builds everything the CLI needs, packs the installable Roadie tarball, and
-# prints its artifact JSON as the last line of stdout. All other output goes to
+# Builds everything the CLI needs, packs the installable Roadie tarball and the
+# standalone session host bundle (roadie-session-host-<version>.mjs and its
+# .sha256, docs/session-host.md), and prints their artifact JSON array as the
+# last line of stdout. All other output goes to
 # stderr, as the package step contract requires.
 set -euo pipefail
 
@@ -27,4 +29,8 @@ pnpm run generate
 tarball="$(cd cli && pnpm exec tsx scripts/pack-release.ts --out "$root/cli/release" | tail -n 1)"
 [[ -f "$tarball" ]] || { echo "pack-release did not produce a tarball" >&2; exit 1; }
 
-printf '{"path":"%s","type":"npm_tarball","platform":null}\n' "$tarball" >&3
+session_host="$(cd cli && pnpm exec tsx scripts/build-session-host.ts --out "$root/cli/release" | tail -n 1)"
+[[ -f "$session_host" && -f "$session_host.sha256" ]] || { echo "build-session-host did not produce the bundle and its .sha256" >&2; exit 1; }
+
+printf '[{"path":"%s","type":"npm_tarball","platform":null},{"path":"%s","type":"file","platform":null},{"path":"%s","type":"file","platform":null}]\n' \
+  "$tarball" "$session_host" "$session_host.sha256" >&3

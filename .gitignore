@@ -15,7 +15,7 @@ roadie.log
 app.log
 generated
 
-# Release tarballs built by cli/scripts/pack-release.ts
+# Release artifacts built by cli/scripts/pack-release.ts and build-session-host.ts
 /cli/release
 
 # Node module compile cache (module.enableCompileCache from vite/prettier/jiti bins)
