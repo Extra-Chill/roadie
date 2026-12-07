@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.97.1] - 2026-12-07
+
+### Changed
+- boot `sessions serve` without bot setup; create its socket 0600
+
 ## [0.97.0] - 2026-12-07
 
 ### Added
