@@ -50,6 +50,7 @@ import {
   expireOperatorRequest,
   finishOperatorRequest,
   isAllowedOperatorCommand,
+  OPERATOR_REQUEST_TIMEOUT_MS,
   waitForOperatorDecision,
   type OperatorRequest,
 } from './operator-requests.js'
@@ -172,7 +173,17 @@ export async function runAgentCommand({
   return relayRemoteRun(response.body, { stdout, stderr })
 }
 
-/** Submit an allowlisted operator command and relay the bot's streamed result. */
+/** Exit code when the operator denied the request; the command did not run. */
+export const OPERATOR_REQUEST_DENIED_EXIT = 77
+/** Exit code when the request expired without a decision; the command did not run. */
+export const OPERATOR_REQUEST_EXPIRED_EXIT = 75
+
+/**
+ * Submit an allowlisted operator command and relay the bot's streamed result:
+ * a pending line on stderr as soon as the request exists, then the approved
+ * command's output, or a terminal line with a distinct exit code on denial
+ * or expiry.
+ */
 export async function runAgentOperatorRequest(argv: string[]): Promise<number> {
   if (!isAllowedOperatorCommand(argv)) {
     process.stderr.write(`${AGENT_OPERATOR_ONLY_MESSAGE}\n`)
@@ -662,18 +673,26 @@ async function runOperatorRequest(
     expireOperatorRequest(request.id)
     return
   }
+  const emit = (event: RemoteSendEvent) => res.write(`${JSON.stringify(event)}\n`)
   res.writeHead(200, { 'content-type': 'application/x-ndjson' })
-  res.flushHeaders()
-  const keepalive = setInterval(() => res.write(`${JSON.stringify({ keepalive: true })}\n`), 20_000)
+  // The first event: the agent learns right away that approval is pending.
+  emit({ pending: { id: request.id, timeoutSeconds: OPERATOR_REQUEST_TIMEOUT_MS / 1000 } })
+  const keepalive = setInterval(() => emit({ keepalive: true }), 20_000)
   try {
-    const decision = await waitForOperatorDecision(request.id, { timeoutMs: 5 * 60_000 })
+    const decision = await waitForOperatorDecision(request.id, { timeoutMs: OPERATOR_REQUEST_TIMEOUT_MS })
     clearInterval(keepalive)
     if (res.destroyed) return
     if (decision.state === 'approved') {
       await runApprovedOperatorRequest(decision, res)
     } else {
-      res.write(`${JSON.stringify({ stream: 'stderr', data: `Operator request ${decision.state}.\n` })}\n`)
-      res.write(`${JSON.stringify({ exit: 1 })}\n`)
+      const denied = decision.state === 'denied'
+      emit({
+        stream: 'stderr',
+        data: denied
+          ? `Operator request ${request.id} was denied; the command did not run.\n`
+          : `Operator request ${request.id} expired without a decision; the command did not run. Run it again to request approval.\n`,
+      })
+      emit({ exit: denied ? OPERATOR_REQUEST_DENIED_EXIT : OPERATOR_REQUEST_EXPIRED_EXIT })
       res.end()
     }
   } finally {

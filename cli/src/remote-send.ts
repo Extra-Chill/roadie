@@ -121,6 +121,17 @@ export type RemoteSendEvent =
   | { stream: 'stdout' | 'stderr'; data: string }
   | { keepalive: true }
   | { exit: number }
+  /** An operator request is waiting for approval in the requesting thread. */
+  | { pending: { id: string; timeoutSeconds: number } }
+
+function formatWait(seconds: number): string {
+  return seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60}m` : `${seconds}s`
+}
+
+/** The line an agent shell prints while its operator request awaits approval. */
+export function operatorPendingLine({ id, timeoutSeconds }: { id: string; timeoutSeconds: number }): string {
+  return `Operator approval requested in this thread (request ${id}); waiting up to ${formatWait(timeoutSeconds)}.\n`
+}
 
 /** Read a request body, refusing anything past `limit` bytes. */
 export async function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer | Error> {
@@ -156,6 +167,7 @@ export async function relayRemoteRun(
     if (!line.trim()) return
     const event = JSON.parse(line) as RemoteSendEvent
     if ('exit' in event) exitCode = event.exit
+    else if ('pending' in event) stderr.write(operatorPendingLine(event.pending))
     else if ('stream' in event) (event.stream === 'stdout' ? stdout : stderr).write(event.data)
   }
   try {
