@@ -349,6 +349,7 @@ The CLI covers the same ground for scripts and other agents: `roadie send` (star
 - [Host prompt configuration](docs/prompt-config.md)
 - [Discord voice message transcription](docs/voice-messages.md)
 - [Debugging and profiling](docs/debugging-roadie.md)
+- [Headless session host](docs/session-host.md) (`roadie sessions serve`)
 
 ## Troubleshooting
 

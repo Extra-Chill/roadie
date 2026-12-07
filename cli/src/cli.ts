@@ -23,6 +23,7 @@ import miscCommands from './cli-commands/misc.js'
 import projectCommands from './cli-commands/project.js'
 import sendCommands from './cli-commands/send.js'
 import sessionCommands from './cli-commands/session.js'
+import sessionsCommands from './cli-commands/sessions.js'
 import taskCommands from './cli-commands/task.js'
 import threadCommands from './cli-commands/thread.js'
 import channelCommands from './cli-commands/channel.js'
@@ -544,6 +545,7 @@ cli.use(threadCommands)
 cli.use(channelCommands)
 cli.use(userCommands)
 cli.use(sessionCommands)
+cli.use(sessionsCommands)
 cli.use(maintenanceCommands)
 
 cli.version(getCurrentVersion())
