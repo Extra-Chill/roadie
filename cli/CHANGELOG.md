@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.100.0] - 2026-12-07
+
+### Added
+- implement the wca-turn/1 turn contract
+
 ## [0.99.0] - 2026-12-07
 
 ### Added
