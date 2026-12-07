@@ -29,7 +29,11 @@ const firstArg = process.argv[2]
 const isSubcommand = firstArg && !firstArg.startsWith('-')
 const isHelpFlag = process.argv.includes('--help')
 
-if (process.env.__ROADIE_CHILD || isSubcommand || isHelpFlag) {
+if (firstArg === 'sessions' && process.argv[3] === 'serve') {
+  // The headless session host boots without the bot's CLI setup (#513).
+  const { runSessionsServe } = await import('./cli-commands/sessions.js')
+  runSessionsServe()
+} else if (process.env.__ROADIE_CHILD || isSubcommand || isHelpFlag) {
   await import('./cli.js')
 } else {
   console.error('no subcommand detected. roadie will automatically restart on crash')

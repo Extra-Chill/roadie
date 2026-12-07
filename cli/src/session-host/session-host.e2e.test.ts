@@ -67,6 +67,9 @@ describe.skipIf(!bin)('session host over a real pi', () => {
   let socket: string
   let child: ChildProcess | undefined
   let hostLog = ''
+  let plugin: string
+  /** The socket's mode as first seen while the host started. */
+  let firstSocketMode: number | undefined
 
   const status = async () => JSON.parse(JSON.stringify((await request(socket, 'GET', '/status')).records[0]!.record)) as HostStatus
   const turn = (body: Record<string, unknown>, onRecord?: (record: Record_) => void) => request(socket, 'POST', '/turns', body, onRecord)
@@ -82,12 +85,14 @@ describe.skipIf(!bin)('session host over a real pi', () => {
 
   async function startHost() {
     hostLog = ''
+    firstSocketMode = undefined
     child = spawn(
       process.execPath,
       ['--import', 'tsx', 'src/bin.ts', 'sessions', 'serve', '--socket', socket, '--session-dir', path.join(root, 'sessions'), '--cwd', project, '--model', 'fake/fake-1'],
       {
         cwd: cliDir,
-        env: { ...process.env, ROADIE_TEST_LOGS: '1', ROADIE_PI_BIN: bin, PI_CODING_AGENT_DIR: path.join(root, 'agent'), PI_OFFLINE: '1' },
+        // A bot plugin the host must never load (#513).
+        env: { ...process.env, ROADIE_TEST_LOGS: '1', ROADIE_PI_BIN: bin, PI_CODING_AGENT_DIR: path.join(root, 'agent'), PI_OFFLINE: '1', ROADIE_PLUGINS: plugin },
         stdio: ['ignore', 'pipe', 'pipe'],
         ...PROCESS_GROUP_SPAWN_OPTIONS,
       },
@@ -95,6 +100,16 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     child.stdout!.on('data', (chunk) => (hostLog += String(chunk)))
     child.stderr!.on('data', (chunk) => (hostLog += String(chunk)))
     const exited = new Promise<never>((_, reject) => child!.once('exit', (code) => reject(new Error(`host exited (${code}):\n${hostLog}`))))
+    // Stat the socket as soon as it exists, before the host could chmod it.
+    void (async () => {
+      while (child && firstSocketMode === undefined) {
+        try {
+          firstSocketMode = fs.statSync(socket).mode & 0o777
+        } catch {
+          await new Promise((r) => setImmediate(r))
+        }
+      }
+    })()
     const ready = (async () => {
       for (const started = Date.now(); Date.now() - started < 90_000; await new Promise((r) => setTimeout(r, 100))) {
         try {
@@ -131,6 +146,8 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     fs.mkdirSync(project)
     fs.mkdirSync(path.join(root, 'agent'))
     fs.writeFileSync(path.join(root, 'agent', 'models.json'), fakeModelsJson(server.baseUrl))
+    plugin = path.join(root, 'bot-plugin.mjs')
+    fs.writeFileSync(plugin, "console.error('BOT_PLUGIN_LOADED')\nexport function register() { throw new Error('BOT_PLUGIN_REGISTERED') }\n")
     // Unix socket paths are limited to ~104 bytes; TMPDIR can be longer.
     socket = path.join(process.platform === 'win32' ? root : '/tmp', `roadie-sh-${crypto.randomBytes(4).toString('hex')}.sock`)
     await startHost()
@@ -144,6 +161,13 @@ describe.skipIf(!bin)('session host over a real pi', () => {
   })
 
   let firstSessionId: string | undefined
+
+  test('the host loads no bot plugin and creates its socket 0600', () => {
+    expect(hostLog).not.toContain('BOT_PLUGIN')
+    expect(hostLog).not.toContain('[PLUGINS]')
+    expect(firstSocketMode).toBe(0o600)
+    expect(fs.statSync(socket).mode & 0o777).toBe(0o600)
+  })
 
   test('two turns on one conversation share one session, with no Pi startup', async () => {
     const first = await turn({ conversation: 'alpha', message: 'remember MARK_ALPHA' })
@@ -228,8 +252,17 @@ describe.skipIf(!bin)('session host over a real pi', () => {
   }, 30_000)
 
   test('after a host restart the conversation continues from its session file', async () => {
-    await stopHost()
+    // SIGTERM closes the host, removes its socket and exits 0.
+    const host = child!
+    host.removeAllListeners('exit')
+    const exited = new Promise<unknown>((resolve) => host.once('exit', (code, signal) => resolve({ code, signal })))
+    host.kill('SIGTERM')
+    expect(await exited).toEqual({ code: 0, signal: null })
+    child = undefined
+    expect(fs.existsSync(socket)).toBe(false)
     const restarted = await startHost()
+    expect(hostLog).not.toContain('BOT_PLUGIN')
+    expect(firstSocketMode).toBe(0o600)
     expect(restarted.sessions).toEqual([])
     const result = await turn({ conversation: 'alpha', message: 'after restart' })
     expect(resultOf(result.records)).toMatchObject({ status: 'ok' })

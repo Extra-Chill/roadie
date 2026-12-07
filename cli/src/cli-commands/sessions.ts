@@ -3,12 +3,33 @@
 // Runs many Pi sessions in this one process through the installed Pi's SDK
 // and serves a turn API on a Unix socket. It starts no chat platform and
 // opens no bot database.
+//
+// bin.ts runs `sessions serve` through runSessionsServe() instead of cli.ts,
+// so the host boots without the bot's setup: no plugins (ROADIE_PLUGINS), no
+// agent backend provider, no bot database, no Roadie config directory reads.
+// Keep this module's imports light for the same reason.
+import fs from 'node:fs'
 import { goke } from 'goke'
 import { createLogger, LogPrefix } from '../logger.js'
-import { EXIT_NO_RESTART } from '../cli-runner.js'
+
+// Same value as EXIT_NO_RESTART in cli-runner.ts, which is too heavy to import here.
+const EXIT_NO_RESTART = 64
 
 const cliLogger = createLogger(LogPrefix.CLI)
 const cli = goke()
+
+/** `roadie sessions serve ...`: argv as node sees it (node, script, ...args). */
+export function isSessionsServeInvocation(argv: readonly string[] = process.argv): boolean {
+  return argv[2] === 'sessions' && argv[3] === 'serve'
+}
+
+/** Run `sessions serve` on its own, without cli.ts and the bot's setup. */
+export function runSessionsServe(): void {
+  const standalone = goke('roadie')
+  standalone.use(cli)
+  standalone.help()
+  void standalone.parse()
+}
 
 function exitWithError(message: string): never {
   cliLogger.error(message)
@@ -44,9 +65,11 @@ cli
       idleTimeoutS,
     })
     if (running instanceof Error) exitWithError(running.message)
+    // Close the host in order (abort turns, dispose sessions), then remove the socket.
     const stop = async (signal: string) => {
       cliLogger.log(`${signal}: closing the session host`)
-      await running.close().catch(() => {})
+      await running.close().catch((error: unknown) => cliLogger.error(`Session host close failed: ${error instanceof Error ? error.message : String(error)}`))
+      fs.rmSync(running.socket, { force: true })
       process.exit(0)
     }
     process.once('SIGTERM', () => void stop('SIGTERM'))

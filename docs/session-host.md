@@ -35,8 +35,14 @@ roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> \
 | `--model` | The default model, as `provider/id` from Pi's model registry. Without it, Pi picks its own default (settings, then the first available model). |
 | `--idle-timeout` | The number of seconds after which an idle session is disposed (default 600). Its next turn reopens it from its file. |
 
-SIGTERM or SIGINT aborts running turns, disposes every session, removes the
-socket and exits 0.
+The host loads no Roadie plugins (`ROADIE_PLUGINS` is ignored) and no bot
+config: it resolves no agent backend, opens no bot database and reads nothing
+from the Roadie data directory. `roadie sessions serve` boots straight into the
+host, without the rest of the CLI's setup.
+
+The socket is created under `umask 177`, so it is `0600` from the moment it
+exists. A socket directory the host creates is `0700`. SIGTERM or SIGINT aborts
+running turns, disposes every session, removes the socket and exits 0.
 
 **Which Pi.** The host loads Pi from the installed `pi`, not from Roadie's own
 dependency. It resolves the `pi` on `PATH` (or `ROADIE_PI_BIN`) to its real

@@ -23,7 +23,7 @@ import miscCommands from './cli-commands/misc.js'
 import projectCommands from './cli-commands/project.js'
 import sendCommands from './cli-commands/send.js'
 import sessionCommands from './cli-commands/session.js'
-import sessionsCommands from './cli-commands/sessions.js'
+import sessionsCommands, { isSessionsServeInvocation } from './cli-commands/sessions.js'
 import taskCommands from './cli-commands/task.js'
 import threadCommands from './cli-commands/thread.js'
 import channelCommands from './cli-commands/channel.js'
@@ -532,8 +532,9 @@ cli
 // Every subcommand — and the agent-remote child, which execs this entry with a
 // subcommand — must resolve the same agent backend the bot does (plugins plus
 // Pi channels), or Pi sessions stay invisible to session commands. Runs once
-// per process, before the matched command action.
-cli.use(() => resolveSubcommandAgentBackendProvider())
+// per process, before the matched command action. The headless session host
+// (`sessions serve`, normally routed past this file by bin.ts) needs none of it.
+cli.use(() => (isSessionsServeInvocation() ? undefined : resolveSubcommandAgentBackendProvider()))
 
 cli.use(botCommands)
 cli.use(credentialsCommands)
