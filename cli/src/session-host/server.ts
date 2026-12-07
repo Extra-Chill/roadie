@@ -161,14 +161,17 @@ export async function serveSessionHost(options: ServeOptions): Promise<RunningSe
   const initialized = await host.init().catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
   if (initialized instanceof Error) return initialized
   const socket = path.resolve(options.socket)
-  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  // Directories the host creates are 0700; existing ones keep their mode.
+  fs.mkdirSync(path.dirname(socket), { recursive: true, mode: 0o700 })
   const claimed = await claimSocket(socket)
   if (claimed instanceof Error) return claimed
   const server = createSessionHostServer(host)
+  // listen() creates the socket file as 0777 & ~umask: umask 177 makes it 0600 from the start.
+  const umask = process.umask(0o177)
   const listening = await new Promise<void | Error>((resolve) => {
     server.once('error', (error) => resolve(error))
     server.listen(socket, () => resolve())
-  })
+  }).finally(() => process.umask(umask))
   if (listening instanceof Error) return listening
   fs.chmodSync(socket, 0o600)
   logger.log(`Session host (Pi ${installed.version} from ${installed.packageDir}) serving ${socket} for ${realCwd}`)
@@ -176,10 +179,13 @@ export async function serveSessionHost(options: ServeOptions): Promise<RunningSe
     host,
     socket,
     async close() {
-      await host.close()
-      server.closeAllConnections()
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-      fs.rmSync(socket, { force: true })
+      try {
+        await host.close()
+      } finally {
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+        fs.rmSync(socket, { force: true })
+      }
     },
   }
 }
