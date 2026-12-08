@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.100.2] - 2026-12-08
+
+### Fixed
+- register person MCP servers after restart and only advertise registered scopes
+
 ## [0.100.1] - 2026-12-08
 
 ### Fixed
