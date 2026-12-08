@@ -207,6 +207,7 @@ function describeAccount({ account, now }: { account: PoolAccountView; now: numb
   const name = account.name ?? account.label
   if (name) parts.push(name)
   if (account.expiresAt) parts.push(`access expires ${account.expiresAt}`)
+  if (account.externallyRefreshed) parts.push('externally refreshed')
   if (typeof account.coolingUntil === 'number' && account.coolingUntil > now) {
     parts.push(`cooling ${Math.ceil((account.coolingUntil - now) / 1000)}s`)
   }

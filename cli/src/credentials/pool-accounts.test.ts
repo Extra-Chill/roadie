@@ -7,7 +7,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { startMessagesProxy, type MessagesProxy } from './messages-proxy.js'
 import { addPoolClient } from './pool-clients.js'
-import { localPoolAccounts, resolvePoolAccounts, toPoolAccountView } from './pool-accounts.js'
+import { importPoolAccessToken, localPoolAccounts, resolvePoolAccounts, toPoolAccountView } from './pool-accounts.js'
 import { createPoolAdminHandler } from './pool-admin.js'
 import { readPoolAccounts, readPoolRotations, SHARED_POOL_ID } from './store.js'
 
@@ -89,6 +89,30 @@ describe('account names', () => {
     const view = toPoolAccountView({ account: { ...base, id: 'c', email: 'max@example.com' }, position: 1 })
     expect(view).not.toHaveProperty('email')
     expect(JSON.stringify(view)).not.toContain('secret')
+  })
+})
+
+describe('importPoolAccessToken', () => {
+  test('re-importing the same ChatGPT account replaces its token in place; another account is added', async () => {
+    const dataDir = tempDir()
+    const codexToken = (accountId: string, nonce: string) =>
+      `h.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: accountId }, nonce })).toString('base64url')}.s`
+    const expires = Date.now() + 8 * 86_400_000
+    const first = await importPoolAccessToken({ dataDir, poolId: SHARED_POOL_ID, provider: 'openai-codex', access: codexToken('acct-a', '1'), expires })
+    if (first instanceof Error) throw first
+    expect(first.replaced).toBe(false)
+    const again = await importPoolAccessToken({ dataDir, poolId: SHARED_POOL_ID, provider: 'openai-codex', access: codexToken('acct-a', '2'), expires: expires + 1_000 })
+    if (again instanceof Error) throw again
+    expect(again).toMatchObject({ replaced: true, account: { id: first.account.id, position: 1, externallyRefreshed: true } })
+    const other = await importPoolAccessToken({ dataDir, poolId: SHARED_POOL_ID, provider: 'openai-codex', access: codexToken('acct-b', '1'), expires })
+    if (other instanceof Error) throw other
+    expect(other.replaced).toBe(false)
+    const accounts = readPoolAccounts({ dataDir, poolId: SHARED_POOL_ID })
+    if (accounts instanceof Error) throw accounts
+    expect(accounts.map((account) => account.type === 'oauth' && { id: account.id, refresh: account.refresh, access: account.access, expires: account.expires })).toEqual([
+      { id: first.account.id, refresh: null, access: codexToken('acct-a', '2'), expires: expires + 1_000 },
+      { id: other.account.id, refresh: null, access: codexToken('acct-b', '1'), expires },
+    ])
   })
 })
 

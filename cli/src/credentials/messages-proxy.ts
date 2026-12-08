@@ -26,7 +26,7 @@ import zlib from 'node:zlib'
 import { stream as piStream } from '@earendil-works/pi-ai/compat'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { accountServesProvider, markCooldown, parseRotationEntry, type PoolCandidate } from './router.js'
-import { markUsed, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount } from './store.js'
+import { isExpiredExternallyRefreshed, markUsed, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount } from './store.js'
 import { CODEX_RESPONSES_BASE_URL } from './adapters/openai-codex-oauth.js'
 import { XAI_API_BASE_URL } from './adapters/xai-oauth.js'
 import { clearSessionRoute, setSessionRoute } from './routes.js'
@@ -93,6 +93,8 @@ export function poolCatalog({ dataDir, poolIds }: { dataDir: string; poolIds: st
  * of the accounts the rotation can use (every account when the rotation is
  * missing) and the soonest cooldown expiry among them, ISO UTC.
  * e.g. `anthropic: 4 accounts; next reset 2026-05-01T18:42:00.000Z`.
+ * Expired externally refreshed accounts are named, since only a fresh
+ * imported access token brings them back.
  */
 export function poolExhaustionDetail({ dataDir, poolIds, rotationName, now }: {
   dataDir: string
@@ -102,6 +104,7 @@ export function poolExhaustionDetail({ dataDir, poolIds, rotationName, now }: {
 }): string {
   const counts = new Map<string, number>()
   let soonest: number | undefined
+  const expired: string[] = []
   for (const poolId of poolIds) {
     const accounts = readPoolAccounts({ dataDir, poolId })
     if (accounts instanceof Error) continue
@@ -116,10 +119,14 @@ export function poolExhaustionDetail({ dataDir, poolIds, rotationName, now }: {
       counts.set(account.provider, (counts.get(account.provider) ?? 0) + 1)
       const until = state instanceof Error ? undefined : state.cooldowns[account.id]
       if (typeof until === 'number' && until > now && (soonest === undefined || until < soonest)) soonest = until
+      if (account.type === 'oauth' && isExpiredExternallyRefreshed({ account, now })) {
+        expired.push(`${account.provider} account ${account.id} expired ${new Date(account.expires).toISOString()} and is externally refreshed`)
+      }
     }
   }
   const summary = [...counts].map(([provider, count]) => `${provider}: ${count} account${count === 1 ? '' : 's'}`).join(', ') || 'no accounts'
-  return `${summary}; ${soonest === undefined ? 'no known reset' : `next reset ${new Date(soonest).toISOString()}`}`
+  const reset = soonest === undefined ? 'no known reset' : `next reset ${new Date(soonest).toISOString()}`
+  return [summary, reset, ...expired].join('; ')
 }
 
 /** Pool provider id for ChatGPT (Codex) subscription accounts. */

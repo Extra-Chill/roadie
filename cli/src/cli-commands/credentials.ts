@@ -3,6 +3,7 @@
 // per-person servers can manage other pools:
 //   roadie credentials list [--pool <id>]
 //   roadie credentials add-key --provider <anthropic|openai|...> [--label] [--pool <id>]
+//   roadie credentials add-access-token --provider <openai-codex|anthropic|xai> [--label] [--pool <id>]   ({access, expires} on stdin)
 //   roadie credentials login <anthropic|openai-codex> [--label] [--pool <id>]
 //   roadie credentials remove <id> [--pool <id>]
 //   roadie credentials rotation set <name> <provider/model>... [--pool <id>] [--hidden|--shown]
@@ -20,23 +21,16 @@
 // the PoolAccounts seam: this host's pool, or the pool host's admin API when
 // ROADIE_POOL_URL is set (#238). API keys are read from stdin (never argv); no
 // key or token is ever printed. `list` shows an OAuth account's access expiry
-// instead.
+// instead, and marks accounts without a refresh token `externally refreshed`.
 import { goke } from 'goke'
 import fs from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { createLogger, LogPrefix } from '../logger.js'
 import { getDataDir } from '../config.js'
 import {
-  isValidPoolId,
-  SHARED_POOL_ID,
-} from '../credentials/store.js'
-import {
   isPoolOAuthProvider,
-  resolvePoolAccounts,
   type PoolAccountView,
-  type PoolAccounts,
 } from '../credentials/pool-accounts.js'
-import { EXIT_NO_RESTART } from '../cli-runner.js'
 import { isAgentMode, runAgentOperatorRequest } from '../agent-remote.js'
 import {
   formatSubrouterImportReport,
@@ -51,10 +45,8 @@ import {
   removePersonMcpToken,
   setPersonMcpToken,
 } from '../credentials/person-mcp-store.js'
-import { addPoolClient, readPoolClients, removePoolClient } from '../credentials/pool-clients.js'
-import { resolvePoolServeAddress, servePool } from '../credentials/serve.js'
-import { writePiPoolAgentDir } from '../agent-backend/pi/pool.js'
-import { poolCatalog } from '../credentials/messages-proxy.js'
+import { readPoolClients, removePoolClient } from '../credentials/pool-clients.js'
+import { exitWithError, poolAccounts, poolHostCommands, resolvePoolId } from './credentials-pool-host.js'
 import { formatPoolUsage } from '../credentials/pool-usage-format.js'
 
 const cliLogger = createLogger(LogPrefix.CLI)
@@ -66,6 +58,7 @@ function describeAccount(account: PoolAccountView, now: number): string {
   if (account.expiresAt) {
     parts.push(Date.parse(account.expiresAt) <= now ? `expires ${account.expiresAt} (expired)` : `expires ${account.expiresAt}`)
   }
+  if (account.externallyRefreshed) parts.push('externally refreshed')
   if (account.baseURL) parts.push(account.baseURL)
   const name = account.name ?? account.label
   if (name) parts.push(name)
@@ -77,36 +70,15 @@ function describeAccount(account: PoolAccountView, now: number): string {
   return parts.join(' | ')
 }
 
-function exitWithError(message: string): never {
-  cliLogger.error(message)
-  process.exit(EXIT_NO_RESTART)
-}
-
 /** Credential pool management is operator-only: agent shells never read pool files. */
 async function refuseAgentMode(): Promise<void> {
   if (isAgentMode()) process.exit(await runAgentOperatorRequest(process.argv.slice(2)))
 }
 
-/**
- * The account seam: this host's pool, or the pool host's admin API when
- * ROADIE_POOL_URL is set (ROADIE_POOL_ADMIN_KEY_FILE holds an admin key, #238).
- */
-function poolAccounts(): PoolAccounts {
-  const accounts = resolvePoolAccounts({ env: process.env, dataDir: getDataDir() })
-  if (accounts instanceof Error) exitWithError(accounts.message)
-  return accounts
-}
-
-/** Resolve --pool (default `shared`), exiting when the id is malformed. */
-function resolvePoolId(poolId: string | undefined): string {
-  const value = poolId?.trim() || SHARED_POOL_ID
-  if (!isValidPoolId(value)) {
-    exitWithError(
-      `Invalid pool id: ${value}. Use lowercase letters, digits, dots, dashes, colons or underscores (max 128 chars).`,
-    )
-  }
-  return value
-}
+// The headless pool verbs (serve, client add, client pi-agent-dir, add-key,
+// add-access-token, rotation set) live in ./credentials-pool-host.ts, shared
+// with the standalone pool host bundle.
+cli.use(poolHostCommands({ guard: refuseAgentMode }))
 
 cli
   .command('credentials usage', 'Report per-account plan usage and reset without inference')
@@ -153,53 +125,6 @@ cli
       const rotation = rotations[name]!
       cliLogger.log(`${name}: ${rotation.entries.join(' ')}${rotation.description ? ` — ${rotation.description}` : ''}${rotation.hidden ? ' (hidden)' : ''}`)
     }
-    process.exit(0)
-  })
-
-cli
-  .command(
-    'credentials add-key',
-    'Add an API key account to a credential pool (default: shared). The key is read from stdin: echo <key> | roadie credentials add-key --provider <provider>',
-  )
-  .option('--provider <provider>', 'Provider the key belongs to, as named in the models.dev catalog (anthropic, zai-coding-plan, groq, ...)')
-  .option('--base-url <url>', 'Optional base URL override for custom or self-hosted endpoints (wins over the models.dev catalog)')
-  .option('--label <label>', 'Optional human-readable label for the account')
-  .option('--pool <id>', 'Pool to add the account to (default: shared)')
-  .action(async (options) => {
-    await refuseAgentMode()
-    const poolId = resolvePoolId(options.pool)
-    const provider = options.provider?.trim()
-    if (!provider) {
-      exitWithError('Provider is required. Use --provider <anthropic|zai-coding-plan|groq|...>')
-    }
-    if (process.stdin.isTTY) {
-      exitWithError('Pipe the API key on stdin: echo <key> | roadie credentials add-key --provider <provider>')
-    }
-    const key = (() => {
-      try {
-        return fs.readFileSync(0, 'utf8').trim()
-      } catch (cause) {
-        return new Error('Failed to read the API key from stdin', { cause })
-      }
-    })()
-    if (key instanceof Error) exitWithError(key.message)
-    if (!key) {
-      exitWithError('No API key received on stdin')
-    }
-
-    // The seam checks the free-text provider against the models.dev catalog;
-    // an explicit --base-url bypasses the check (custom endpoints are exactly
-    // the case the catalog cannot know).
-    const added = await poolAccounts().addApiKey({
-      poolId,
-      provider,
-      key,
-      ...(options.baseUrl && { baseURL: options.baseUrl }),
-      ...(options.label && { label: options.label }),
-    })
-    if (added instanceof Error) exitWithError(added.message)
-    cliLogger.log(`Added ${added.account.provider} account ${added.account.id} to pool ${poolId}`)
-    if (added.note) cliLogger.warn(added.note)
     process.exit(0)
   })
 
@@ -300,36 +225,6 @@ cli
     process.exit(0)
   })
 
-cli
-  .command(
-    'credentials rotation set <name> [...models]',
-    'Set (or replace) a named rotation in a credential pool (default: shared) as ordered provider/model entries. Empty list removes the rotation.',
-  )
-  .option('--pool <id>', 'Pool to set the rotation in (default: shared)')
-  .option('--description <text>', 'When to use this rotation (empty string clears; omitted preserves)')
-  .option('--hidden', 'Hide the rotation from the /model picker; it stays routable (roadie/<name>, ROADIE_PI_MODEL, cooks) (#343)')
-  .option('--shown', 'Show the rotation in the /model picker again (undoes --hidden)')
-  .action(async (name: string, models: string[] | undefined, options) => {
-    await refuseAgentMode()
-    const poolId = resolvePoolId(options.pool)
-    const entries = models ?? []
-    if (options.hidden === true && options.shown === true) {
-      exitWithError('Pass --hidden or --shown, not both')
-    }
-    // Neither flag preserves the current value, matching --description.
-    const hidden = options.hidden === true ? true : options.shown === true ? false : undefined
-    const accounts = poolAccounts()
-    const result = await accounts.setRotation({ poolId, name, entries, description: options.description, hidden })
-    if (result instanceof Error) exitWithError(result.message)
-    const where = accounts.location === 'local' ? '' : ` on ${accounts.location}`
-    if (entries.length === 0) {
-      cliLogger.log(`Removed rotation ${name} from pool ${poolId}${where}`)
-    } else {
-      cliLogger.log(`Set rotation ${name} in pool ${poolId}${where}: ${entries.join(' ')}${hidden === true ? ' (hidden)' : ''}`)
-    }
-    process.exit(0)
-  })
-
 function requirePersonKey(person: string | undefined): string {
   const key = person?.trim()
   if (!key) exitWithError('--person is required: the person filter personId, or <platform>:<actorId>')
@@ -409,30 +304,6 @@ cli
     process.exit(0)
   })
 
-/** Parse `--pools a,b` into validated pool ids (default: shared). */
-function resolvePoolIds(value: string | undefined): string[] {
-  const ids = (value ?? '').split(',').map((id) => id.trim()).filter(Boolean)
-  return (ids.length > 0 ? ids : [SHARED_POOL_ID]).map((id) => resolvePoolId(id))
-}
-
-cli
-  .command(
-    'credentials client add <name>',
-    'Register an external pool client (e.g. a Homeboy Pi runner). Prints its key once; Roadie stores only a hash. The client sends it as x-roadie-key to the pool proxy (ROADIE_POOL_PROXY_PORT).',
-  )
-  .option('--pools <ids>', 'Comma-separated pools the client bills to (default: shared)')
-  .option('--admin', "Also let the client manage its pools' accounts through the pool host admin API (a remote bot's ROADIE_POOL_ADMIN_KEY_FILE)")
-  .action(async (name: string, options) => {
-    await refuseAgentMode()
-    const added = addPoolClient({ dataDir: getDataDir(), name, pools: resolvePoolIds(options.pools), admin: options.admin === true })
-    if (added instanceof Error) exitWithError(added.message)
-    cliLogger.log(`Registered ${added.client.admin ? 'admin ' : ''}pool client ${added.client.name} (pools: ${added.client.pools.join(', ')})`)
-    cliLogger.log('Key (shown once; store it with the client, e.g. as ROADIE_PI_KEY):')
-    process.stdout.write(`${added.key}\n`)
-    cliLogger.log('Restart Roadie so the pool proxy starts for registered clients.')
-    process.exit(0)
-  })
-
 cli
   .command('credentials client list', 'List registered external pool clients (never their keys)')
   .action(async () => {
@@ -455,51 +326,6 @@ cli
     if (!removed) exitWithError(`Pool client ${name} not found`)
     cliLogger.log(`Removed pool client ${name}`)
     process.exit(0)
-  })
-
-cli
-  .command(
-    'credentials client pi-agent-dir <dir>',
-    'Write a Pi agent dir (models.json) whose roadie provider points at the pool proxy, one model per rotation. Copy it to the client and set PI_CODING_AGENT_DIR and ROADIE_PI_KEY there.',
-  )
-  .option('--base-url <url>', 'Pool proxy URL as the client reaches it (e.g. http://127.0.0.1:47120)')
-  .option('--pools <ids>', 'Pools whose rotations to offer (default: shared)')
-  .action(async (dir: string, options) => {
-    await refuseAgentMode()
-    const baseUrl = String(options.baseUrl ?? '').trim()
-    if (!/^https?:\/\/[^\s]+$/.test(baseUrl)) exitWithError('--base-url must be an http(s) URL')
-    const dataDir = getDataDir()
-    const poolIds = resolvePoolIds(options.pools)
-    const catalog = poolCatalog({ dataDir, poolIds })
-    if (Object.keys(catalog.rotations).length === 0) exitWithError(`Pools ${poolIds.join(', ')} have no rotation`)
-    writePiPoolAgentDir({ agentDir: dir, baseUrl: baseUrl.replace(/\/+$/, ''), ...catalog })
-    cliLogger.log(`Wrote Pi agent dir ${dir} (rotations: ${Object.keys(catalog.rotations).join(', ')})`)
-    process.exit(0)
-  })
-
-cli
-  .command(
-    'credentials serve',
-    'Run this host as a headless credential pool: the pool proxy for registered clients, with no chat platform and no agent backend. Clients reach it with their key (x-roadie-key). Binds 127.0.0.1 unless --host or ROADIE_POOL_PROXY_HOST names another address.',
-  )
-  .option('--host <addr>', 'Listen address (default: ROADIE_POOL_PROXY_HOST, else 127.0.0.1)')
-  .option('--port <n>', 'Listen port (default: ROADIE_POOL_PROXY_PORT; required)')
-  .action(async (options) => {
-    await refuseAgentMode()
-    const address = resolvePoolServeAddress({ host: options.host, port: options.port })
-    if (address instanceof Error) exitWithError(address.message)
-    const proxy = await servePool({ dataDir: getDataDir(), ...address })
-    if (proxy instanceof Error) exitWithError(proxy.message)
-    const clients = readPoolClients(getDataDir())
-    cliLogger.log(`Credential pool serving ${proxy.baseUrl} for ${clients instanceof Error ? 0 : clients.length} registered client(s)`)
-    const stop = async (signal: string) => {
-      cliLogger.log(`${signal}: closing the credential pool`)
-      await proxy.close().catch(() => {})
-      process.exit(0)
-    }
-    process.once('SIGTERM', () => void stop('SIGTERM'))
-    process.once('SIGINT', () => void stop('SIGINT'))
-    await new Promise<never>(() => {})
   })
 
 export default cli

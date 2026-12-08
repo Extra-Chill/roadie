@@ -2,7 +2,7 @@
 // Response parsing mirrors homeboy-extensions/agent-runtimes/lib/provider-capacity.js.
 import fs from 'node:fs'
 import path from 'node:path'
-import { getPoolDir, readPoolAccounts, readPoolState, setPoolAccountEmailIfMissing, withPoolLockAt, type PoolAccount } from './store.js'
+import { getPoolDir, isExternallyRefreshed, readPoolAccounts, readPoolState, setPoolAccountEmailIfMissing, withPoolLockAt, type PoolAccount } from './store.js'
 import { accountDisplayName } from './pool-usage-format.js'
 import { ensureFreshOAuthAccount, type PoolFetch } from './pool-routing.js'
 import { fetchAnthropicProfile, isPermanentRefreshFailure } from './adapters/anthropic-oauth.js'
@@ -19,6 +19,8 @@ export type AccountCapacity = {
   extra_usage?: { enabled: boolean; limit_reached: boolean; user_disabled?: boolean }
   /** ISO time the router's 429 cooldown on this account ends, while it is cooling. */
   cooling_until?: string
+  /** No refresh token: the system that owns the sign-in hands in fresh access tokens (#530). */
+  externally_refreshed?: true
 }
 export type PoolCapacity = {
   state: AccountCapacity['state']
@@ -91,11 +93,23 @@ function xaiUserId(token: string): string | undefined {
 }
 
 async function probe(account: PoolAccount, options: { dataDir: string; poolId: string; fetchImpl: PoolFetch }): Promise<AccountCapacity> {
-  const result: AccountCapacity = { id: account.id, provider: account.provider, label: accountDisplayName(account), state: 'unmeasured', windows: [] }
+  const result: AccountCapacity = {
+    id: account.id,
+    provider: account.provider,
+    label: accountDisplayName(account),
+    state: 'unmeasured',
+    windows: [],
+    ...(isExternallyRefreshed(account) && { externally_refreshed: true as const }),
+  }
   const url = URLS[account.provider]
   if (!url) return result
   try {
     const fresh = await ensureFreshOAuthAccount({ ...options, account, now: Date.now() })
+    if (fresh instanceof Error && isExternallyRefreshed(account)) {
+      result.state = 'auth_failed'
+      result.diagnostic = 'Access token expired; import a fresh one (externally refreshed)'
+      return result
+    }
     if (fresh instanceof Error) {
       result.state = isPermanentRefreshFailure(fresh) || ('status' in fresh && fresh.status === 403) ? 'auth_failed' : 'unmeasured'
       result.diagnostic = 'OAuth token refresh failed'

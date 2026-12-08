@@ -10,6 +10,7 @@ import { startMessagesProxy, type MessagesProxy } from './messages-proxy.js'
 import { addPoolAccount, addPoolOAuthAccount, readPoolState, setPoolRotation, SHARED_POOL_ID } from './store.js'
 import { readSessionRoute } from './routes.js'
 import { CLAUDE_CODE_IDENTITY } from './adapters/anthropic-oauth.js'
+import { importPoolAccessToken } from './pool-accounts.js'
 
 type Seen = { url: string; headers: Headers; body: Record<string, unknown> }
 
@@ -366,6 +367,33 @@ describe('messages proxy: ChatGPT (Codex) candidates, translated', () => {
     expect(ctx.seen[0]?.url).toBe('https://auth.openai.com/oauth/token')
     expect(ctx.seen[0]?.body).toContain('grant_type=refresh_token')
     expect(ctx.seen[1]?.url).toBe('https://chatgpt.com/backend-api/codex/responses')
+  })
+})
+
+describe('messages proxy: externally refreshed accounts (#530)', () => {
+  test('an account without a refresh token is served while valid, never refreshed, and skipped as expired after', async () => {
+    const ctx = await mixedSetup([codexStream('external')], { rotation: ['openai/gpt-6-luna'], zai: [] })
+    proxy = ctx.proxy
+    // Inside the 60s refresh lead: a refreshable account would refresh first.
+    const imported = await importPoolAccessToken({ dataDir: ctx.dataDir, poolId: SHARED_POOL_ID, provider: 'openai-codex', access: jwt('acct-a'), expires: Date.now() + 30_000 })
+    if (imported instanceof Error) throw imported
+    expect(imported.account.externallyRefreshed).toBe(true)
+    const key = ctx.proxy.issueKey(() => 'ses-e1')
+    const served = await post(ctx.proxy.baseUrl, key, request())
+    expect(served.status).toBe(200)
+    await served.text()
+    expect(ctx.seen.map((call) => call.url)).toEqual(['https://chatgpt.com/backend-api/codex/responses'])
+
+    const file = path.join(ctx.dataDir, 'credentials', SHARED_POOL_ID, 'accounts.json')
+    const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as { accounts: Array<Record<string, unknown>> }
+    fs.writeFileSync(file, JSON.stringify({ accounts: stored.accounts.map((account) => ({ ...account, expires: Date.now() - 1_000 })) }))
+    const expired = await post(ctx.proxy.baseUrl, key, request())
+    expect(expired.status).toBe(401)
+    const body = await expired.json() as { error: { message: string } }
+    expect(body.error.message).toContain(`openai-codex account ${imported.account.id} expired`)
+    expect(body.error.message).toContain('externally refreshed')
+    // No refresh request and no upstream call for the expired account.
+    expect(ctx.seen).toHaveLength(1)
   })
 })
 

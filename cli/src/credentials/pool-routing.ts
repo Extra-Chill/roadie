@@ -8,7 +8,9 @@
 //   (./routes.ts) whose candidate is still resolved, it is tried first, so tool
 //   follow-ups stay on one account until the session is idle.
 // - ensureFreshOAuthAccount refreshes an OAuth account under the pool lock
-//   before it is used, and cools it down on a permanent refresh failure.
+//   before it is used, and cools it down on a permanent refresh failure. An
+//   externally refreshed account (no refresh token) is never refreshed: it is
+//   served until it expires, then skipped.
 // - makeAnthropicOAuthFetch shapes an Anthropic OAuth request as Claude Code
 //   (./adapters/anthropic-oauth.ts).
 // - cooldownUntilFromRetryAfter turns a 429's `retry-after` into a cooldown.
@@ -16,6 +18,7 @@
 // State lives in <dataDir>/credentials/ via ./store.ts.
 
 import {
+  isExternallyRefreshed,
   markCooldownLocked,
   readPoolAccounts,
   readPoolRotations,
@@ -83,6 +86,10 @@ export type PoolFetch = (input: string | URL | Request, init?: RequestInit) => P
  * moves on to the next candidate. Any other failure skips the candidate for
  * this request without a cooldown. A returned Error never escapes as a crash;
  * it only means "skip this candidate".
+ *
+ * An account without a refresh token (externally refreshed) is returned as is
+ * while its access token is unexpired and is an Error once it has expired: no
+ * refresh request is ever sent for it.
  */
 export async function ensureFreshOAuthAccount({
   dataDir,
@@ -98,6 +105,9 @@ export async function ensureFreshOAuthAccount({
   fetchImpl: PoolFetch
 }): Promise<PoolAccount | Error> {
   try {
+    if (isExternallyRefreshed(account)) {
+      return account.expires > now ? account : externallyRefreshedExpiredError(account)
+    }
     // Refresh dispatches per provider through OAUTH_REFRESHERS; oauth
     // providers without a registered adapter are served as-is.
     if (account.type !== 'oauth' || !OAUTH_REFRESHERS[account.provider]) return account
@@ -114,6 +124,8 @@ export async function ensureFreshOAuthAccount({
         return new Error(`account ${latest.id} is no longer an oauth account`)
       }
       if (latest.expires > now + OAUTH_REFRESH_LEAD_MS) return latest
+      // Re-imported as an access token meanwhile: never refreshed.
+      if (latest.refresh === null) return latest.expires > now ? latest : externallyRefreshedExpiredError(latest)
       const refreshed = await OAUTH_REFRESHERS[latest.provider]!({ refreshToken: latest.refresh, fetchImpl })
       if (refreshed instanceof Error) {
         if (isPermanentRefreshFailure(refreshed)) {
@@ -144,6 +156,13 @@ export async function ensureFreshOAuthAccount({
     // request: the caller just skips to the next candidate.
     return new Error(`oauth refresh for account ${account.id} failed`, { cause })
   }
+}
+
+/** Why an expired externally refreshed account is skipped. */
+export function externallyRefreshedExpiredError(account: PoolAccount & { type: 'oauth' }): Error {
+  return new Error(
+    `${account.provider} account ${account.id} expired at ${new Date(account.expires).toISOString()} and is externally refreshed: import a fresh access token with roadie credentials add-access-token`,
+  )
 }
 
 /**

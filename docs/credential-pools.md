@@ -171,6 +171,7 @@ with one previous segment retained.
 roadie credentials list --pool <poolId>
 roadie credentials usage --pool <poolId> [--json]
 echo <key> | roadie credentials add-key --provider <provider> [--pool <poolId>] [--base-url <url>]
+echo '{"access":"...","expires":<ms>}' | roadie credentials add-access-token --provider <openai-codex|anthropic|xai> [--pool <poolId>] [--label <label>]
 roadie credentials login <anthropic|openai-codex> --pool <poolId>
 roadie credentials remove <id> --pool <poolId>
 roadie credentials rotation set <name> <provider/model> ... --pool <poolId> [--description <text>] [--hidden|--shown]
@@ -258,6 +259,72 @@ Copy the generated agent directory to the client. Run Pi there with
 by `client add`. The generated `models.json` offers one `roadie/<rotation>`
 model per rotation. Requests authenticate with `x-roadie-key` and bill to the
 client's registered pools, not a chat session owner.
+
+#### Pool host bundle
+
+A sandbox or other runtime that only needs the pool host doesn't have to
+install `@extrachill/roadie`. Each release publishes, next to the session host
+bundle ([session host](session-host.md#standalone-bundle)):
+
+- `roadie-pool-host-<version>.mjs`: one ESM file for Node 22 or later with no
+  runtime dependencies (the pool proxy's model translation is built in; it
+  needs no `node_modules` and no installed Pi). It loads no chat platform, bot
+  database or agent backend.
+- `roadie-pool-host-<version>.mjs.sha256`: its SHA-256, in `sha256sum` format.
+  Pin the version and hash as for the session host bundle.
+
+It serves the headless verbs only, with the same flags as `roadie
+credentials ...` (the leading `credentials` may be left out). The data dir is
+`ROADIE_DATA_DIR` (default `~/.roadie`):
+
+```bash
+export ROADIE_DATA_DIR=/var/lib/roadie-pool
+node roadie-pool-host-<version>.mjs credentials client add sandbox --pools shared   # prints the key once
+echo '{"access":"...","expires":<ms>}' | node roadie-pool-host-<version>.mjs credentials add-access-token --provider openai-codex
+echo <key> | node roadie-pool-host-<version>.mjs credentials add-key --provider anthropic
+node roadie-pool-host-<version>.mjs credentials rotation set gpt openai/gpt-5.4
+node roadie-pool-host-<version>.mjs credentials client pi-agent-dir ./pi-agent --base-url http://127.0.0.1:47120 --pools shared
+node roadie-pool-host-<version>.mjs credentials serve --port 47120
+```
+
+Run the bundle as a privileged user that owns `ROADIE_DATA_DIR`, and Pi as an
+unprivileged user with `PI_CODING_AGENT_DIR=./pi-agent` and `ROADIE_PI_KEY`
+set to the client key: Pi never reads a credential. `pnpm --filter
+@extrachill/roadie run build:pool-host [--out <dir>]`
+(`cli/scripts/build-pool-host.ts`) builds it from
+`cli/src/credentials/pool-host-standalone.ts`; `scripts/release-package.sh`
+uploads it with the other release assets.
+
+#### Externally refreshed accounts
+
+OpenAI's refresh tokens are single-use: a sandbox that pauses, is recycled or
+crashes can lose a rotated refresh token and sign the person out. So the
+system that owns the sign-in keeps the refresh token and hands the pool host
+only a current access token:
+
+```bash
+echo '{"access":"<access token>","expires":<epoch ms>}' | \
+  roadie credentials add-access-token --provider <openai-codex|anthropic|xai> [--pool <poolId>] [--label <label>]
+```
+
+This stores an `oauth` account with no refresh token (`"refresh": null` in
+`accounts.json`) in this host's own pool (it refuses to run with
+`ROADIE_POOL_URL` set). For `openai-codex` the ChatGPT account id is read from
+the access token, as at login, and a token without one is refused.
+
+- The pool serves the account while `expires` is in the future and never
+  sends a refresh request for it.
+- Once it has expired it is skipped, like a cooling account. If nothing else
+  in the rotation is usable, the 401 names the account as expired and
+  externally refreshed.
+- Importing again replaces the access token in place (same account id,
+  position and history), with no host restart: for `openai-codex` the account
+  with the same ChatGPT account id (a logged-in account with that id becomes
+  externally refreshed); for `anthropic` and `xai`, the externally refreshed
+  account with the same `--label`. Without a label they are always added.
+- `credentials list`, `credentials usage` and `/credentials` show these
+  accounts as `externally refreshed`; `usage` reports an expired one as
+  `auth_failed`.
 
 ### Roadie bot clients
 

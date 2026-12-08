@@ -5,6 +5,8 @@
 //     { id, provider, type: 'api', key, label?, addedAt, lastUsed }
 //     or an OAuth subscription account
 //     { id, provider, type: 'oauth', refresh, access, expires, label?, email?, addedAt, lastUsed }
+//     (`refresh: null` marks an externally refreshed account: the system that
+//     owns the sign-in hands in fresh access tokens, the pool never refreshes)
 //   state.json     (mode 0600) — per-account cooldowns and last used, keyed by
 //     account id with epoch-ms values
 //   rotation.json  (mode 0600) — named rotations: { entries, description?, hidden? },
@@ -51,8 +53,12 @@ export type OAuthPoolAccount = {
   id: string
   provider: string
   type: 'oauth'
-  /** Rotated on every refresh; always the newest refresh token. */
-  refresh: string
+  /**
+   * Rotated on every refresh; always the newest refresh token. null for an
+   * externally refreshed account (`credentials add-access-token`): the pool
+   * never refreshes it, and skips it once `expires` has passed.
+   */
+  refresh: string | null
   /** Short-lived bearer token sent as `authorization` on requests. */
   access: string
   /** Epoch ms after which `access` is considered expired. */
@@ -65,6 +71,16 @@ export type OAuthPoolAccount = {
 }
 
 export type PoolAccount = ApiPoolAccount | OAuthPoolAccount
+
+/** An OAuth account without a refresh token: its owner hands in fresh access tokens. */
+export function isExternallyRefreshed(account: PoolAccount): account is OAuthPoolAccount & { refresh: null } {
+  return account.type === 'oauth' && account.refresh === null
+}
+
+/** An externally refreshed account whose access token has expired: unusable until re-imported. */
+export function isExpiredExternallyRefreshed({ account, now }: { account: PoolAccount; now: number }): boolean {
+  return isExternallyRefreshed(account) && account.expires <= now
+}
 
 export type PoolState = {
   /** account id -> epoch ms until which the account is cooling down */
@@ -221,7 +237,7 @@ function normalizePoolAccount(account: unknown): PoolAccount | null {
   }
   if (record.type === 'oauth') {
     if (
-      typeof record.refresh !== 'string' ||
+      (typeof record.refresh !== 'string' && record.refresh !== null) ||
       typeof record.access !== 'string' ||
       typeof record.expires !== 'number'
     ) {
@@ -230,7 +246,7 @@ function normalizePoolAccount(account: unknown): PoolAccount | null {
     return {
       ...base,
       type: 'oauth',
-      refresh: record.refresh,
+      refresh: record.refresh || null,
       access: record.access,
       expires: record.expires,
       ...(typeof record.email === 'string' && record.email.trim() && { email: record.email.trim() }),
@@ -414,6 +430,78 @@ export async function addPoolOAuthAccount({
       data: JSON.stringify({ accounts: [...accounts, account] }, null, 2),
     })
     return account
+  })
+}
+
+/**
+ * Store an externally refreshed OAuth account (no refresh token). When
+ * `matches` picks an existing account of the pool, its access token and expiry
+ * are replaced in place (same id, position and history; the refresh token is
+ * dropped), so the owner hands in a fresh token without restarting the host.
+ * Otherwise a new account is appended.
+ */
+export async function putPoolAccessTokenAccount({
+  dataDir,
+  poolId,
+  provider,
+  access,
+  expires,
+  label,
+  email,
+  matches,
+  now = new Date(),
+}: {
+  dataDir: string
+  poolId: string
+  provider: string
+  access: string
+  expires: number
+  label?: string
+  email?: string
+  /** Checked under the pool lock; the first match is replaced in place. */
+  matches: (account: PoolAccount) => boolean
+  now?: Date
+}): Promise<{ account: OAuthPoolAccount; replaced: boolean } | Error> {
+  if (!isValidPoolId(poolId)) {
+    return new Error(`Invalid pool id: ${poolId}`)
+  }
+  const trimmedProvider = provider.trim()
+  const trimmedAccess = access.trim()
+  if (!trimmedProvider) return new Error('Account provider is required')
+  if (!trimmedAccess) return new Error('Account access token is required')
+  if (!Number.isFinite(expires) || expires <= 0) {
+    return new Error('Account expiry must be a positive epoch-ms number')
+  }
+  return await withPoolLockAt(dataDir, poolId, () => {
+    const accounts = readAccountsFile({ dataDir, poolId })
+    const existing = accounts.find((account) => account.type === 'oauth' && account.provider === trimmedProvider && matches(account))
+    const account: OAuthPoolAccount = existing?.type === 'oauth'
+      ? {
+          ...existing,
+          refresh: null,
+          access: trimmedAccess,
+          expires,
+          ...(label?.trim() && { label: label.trim() }),
+          ...(!existing.email && email?.trim() && { email: email.trim() }),
+        }
+      : {
+          id: crypto.randomUUID(),
+          provider: trimmedProvider,
+          type: 'oauth',
+          refresh: null,
+          access: trimmedAccess,
+          expires,
+          ...(label?.trim() && { label: label.trim() }),
+          ...(email?.trim() && { email: email.trim() }),
+          addedAt: now.toISOString(),
+          lastUsed: null,
+        }
+    const next = existing ? accounts.map((entry) => (entry.id === existing.id ? account : entry)) : [...accounts, account]
+    atomicWriteFileSync({
+      filePath: path.join(getPoolDir({ dataDir, poolId }), 'accounts.json'),
+      data: JSON.stringify({ accounts: next }, null, 2),
+    })
+    return { account, replaced: existing !== undefined }
   })
 }
 
