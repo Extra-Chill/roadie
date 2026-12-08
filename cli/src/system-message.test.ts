@@ -709,4 +709,16 @@ describe('person-scoped MCP turn note (issue #458)', () => {
     expect(none).toContain('do not call any this turn')
     expect(getPromptContext({ userId: '1', username: 'a' })).not.toContain('Person-scoped MCP')
   })
+
+  test('with no registered server, says none and points a missing credential at /connect (issue #525)', () => {
+    const missing = getPromptContext({ userId: '1', username: 'a', personMcpScope: '', personMcpMissing: ['extrachill'] })
+    expect(missing).toContain('the current speaker has none')
+    expect(missing).toContain('run /connect and connect extrachill')
+    expect(missing).not.toContain('only mcp__rpm_')
+    expect(getPersonMcpScopeLine('')).not.toContain('/connect')
+    // A registered scope is named; missing servers alone do not add /connect.
+    const own = getPromptContext({ userId: '1', username: 'a', personMcpScope: 'rpm_0123456789ab', personMcpMissing: [] })
+    expect(own).toContain('only mcp__rpm_0123456789ab_*')
+    expect(own).not.toContain('/connect')
+  })
 })

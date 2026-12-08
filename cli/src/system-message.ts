@@ -444,6 +444,7 @@ export function getPromptContext({
   forkOrigin,
   personMcpScope,
   personMcpReconnect,
+  personMcpMissing,
 }: {
   platform?: string
   sessionId?: string
@@ -451,6 +452,8 @@ export function getPromptContext({
   personMcpScope?: string
   /** The speaker's person-scoped MCP servers whose connection expired. */
   personMcpReconnect?: readonly string[]
+  /** The speaker's person-scoped MCP servers with no stored credential (none registered). */
+  personMcpMissing?: readonly string[]
   /** Display name of the agent backend running this session (e.g. "Pi"). */
   backend?: string
   threadId?: string
@@ -509,7 +512,7 @@ export function getPromptContext({
         ]
       : []),
     ...(parentSessionId ? [getParentSessionInstructions(parentSessionId)] : []),
-    ...(personMcpScope === undefined ? [] : [getPersonMcpScopeLine(personMcpScope)]),
+    ...(personMcpScope === undefined ? [] : [getPersonMcpScopeLine(personMcpScope, personMcpMissing)]),
     ...(personMcpReconnect?.length ? [getPersonMcpReconnectLine(personMcpReconnect)] : []),
   ]
   const identityReminder = identityLines.length > 0
@@ -545,10 +548,17 @@ ${escapePromptText(repliedMessage.text)}
 /**
  * Per-turn note on person-scoped MCP tools (`mcp__rpm_<hash>_<server>__…`).
  * Each belongs to the person who connected it and is denied on anyone else's
- * turn, so name the speaker's own scope (issue #458).
+ * turn, so name the speaker's own scope (issue #458). The scope is only named
+ * when one of its servers was registered this turn (issue #525); `missing`
+ * lists the speaker's servers skipped for lack of a stored credential.
  */
-export function getPersonMcpScopeLine(scope: string): string {
-  if (!scope) return `Person-scoped MCP tools (mcp__${PERSON_MCP_PREFIX}*) belong to whoever connected them; the current speaker has none, so do not call any this turn. They will be denied or not found. Use other tools, or ask the account owner to send the request.`
+export function getPersonMcpScopeLine(scope: string, missing: readonly string[] = []): string {
+  if (!scope) {
+    const none = `Person-scoped MCP tools (mcp__${PERSON_MCP_PREFIX}*) belong to whoever connected them; the current speaker has none, so do not call any this turn. They will be denied or not found. Use other tools, or ask the account owner to send the request.`
+    if (missing.length === 0) return none
+    const list = missing.join(', ')
+    return `${none} The current speaker has not connected ${list}; if the request needs ${missing.length === 1 ? 'it' : 'them'}, tell them to run /connect and connect ${list}, then ask again.`
+  }
   return `Person-scoped MCP tools usable this turn: only mcp__${scope}_* (the current speaker's own connected accounts). Tools under any other mcp__${PERSON_MCP_PREFIX}* scope belong to other people and will be denied or not found.`
 }
 

@@ -27,7 +27,14 @@ import {
   isAllowedMcpUrl,
   isPersonMcpReconnectRequired,
 } from './credentials/person-mcp-store.js'
-import { getKnownPerson, isIdentityConfigured, type PersonMcpServer } from './identity.js'
+import {
+  getKnownPerson,
+  isIdentityConfigured,
+  resolvePerson,
+  type IdentityContext,
+  type Person,
+  type PersonMcpServer,
+} from './identity.js'
 import { personKeyFrom } from './credentials/person-pool.js'
 import { getDataDir } from './config.js'
 import { createLogger, LogPrefix } from './logger.js'
@@ -36,40 +43,124 @@ const logger = createLogger(LogPrefix.MCP)
 const sessionLogger = createLogger(LogPrefix.SESSION)
 
 /**
+ * What registering the speaker's person-scoped MCP servers did this turn.
+ * `registered` holds the backend server names that are usable or registered
+ * as unavailable (expired credential); only those back an advertised scope.
+ */
+export type SpeakerMcpRegistration = {
+  /** Person key of the resolved, allowed speaker (unset when unresolved). */
+  personKey?: string
+  /** Backend server names registered (or registered as unavailable) this turn. */
+  registered: string[]
+  /** Speaker's servers whose credential expired; they must run /connect again. */
+  reconnect: string[]
+  /** Speaker's servers with no stored credential; they can run /connect. */
+  missingCredential: string[]
+}
+
+const NO_SPEAKER_MCP: SpeakerMcpRegistration = { registered: [], reconnect: [], missingCredential: [] }
+
+/**
  * Connect an allowed chat speaker's own servers; registration is never fatal.
- * Returns the names of the speaker's servers whose credential expired, so the
- * turn can tell the agent (and through it the person) to run /connect again.
+ * Returns null for turns without a chat person (identity not configured, no
+ * user, CLI-asserted actor), else what was registered for the speaker.
  */
 export async function registerSpeakerMcpServers(
   client: AgentBackend,
   platform: string,
   directory: string,
   input: { userId?: string; actorVia?: 'chat' | 'cli'; personId?: string },
-): Promise<string[]> {
-  if (!isIdentityConfigured()) return []
-  if (!input.userId || (input.actorVia ?? 'chat') !== 'chat') return []
+  context?: IdentityContext,
+): Promise<SpeakerMcpRegistration | null> {
+  if (!isIdentityConfigured()) return null
+  if (!input.userId || (input.actorVia ?? 'chat') !== 'chat') return null
   const actor = { platform, id: input.userId }
   // A queued turn can run long after ingress resolved the speaker, when the
-  // cache entry has expired. Fall back to the last known lookup so the
-  // person's MCP tokens are still refreshed for this turn (issue #412).
-  const person = getKnownPerson(actor)
-  if (!person) {
+  // cache entry has expired. Fall back to the last known lookup (issue #412),
+  // and after a restart, when neither survives, look the speaker up again
+  // (deduplicated and bounded by the identity timeout, issue #525).
+  const person = getKnownPerson(actor) ?? await resolveSpeaker(actor, context)
+  if (!person?.allowed) {
     sessionLogger.warn(`[PERSON-MCP] no known identity for ${platform}:${input.userId}; person MCP servers not refreshed for this turn`)
-    return []
+    return { ...NO_SPEAKER_MCP }
   }
-  if (!person.allowed || !person.mcpServers?.length) return []
-  const personKey = personKeyFrom({ personId: person.personId, platform: actor.platform, actorId: actor.id })
-  if (!personKey) return []
+  const personKey = personKeyFrom({ personId: person.personId, platform: actor.platform, actorId: actor.id }) ?? undefined
+  if (!personKey || !person.mcpServers?.length) return { ...NO_SPEAKER_MCP, ...(personKey ? { personKey } : {}) }
   const reconnect: string[] = []
-  await registerPersonMcpServers({
+  const missingCredential: string[] = []
+  const registered = await registerPersonMcpServers({
     backend: client,
     directory,
     dataDir: getDataDir(),
     personKey,
     servers: person.mcpServers,
     onReconnectRequired: (server) => reconnect.push(server.name),
-  }).catch((e: unknown) => sessionLogger.warn(`[PERSON-MCP] registration failed: ${String(e)}`))
-  return reconnect
+    onMissingCredential: (server) => missingCredential.push(server.name),
+  }).catch((e: unknown) => {
+    sessionLogger.warn(`[PERSON-MCP] registration failed: ${String(e)}`)
+    return [] as string[]
+  })
+  return { personKey, registered, reconnect, missingCredential }
+}
+
+async function resolveSpeaker(actor: { platform: string; id: string }, context?: IdentityContext): Promise<Person | undefined> {
+  const resolved = await resolvePerson({ actor, ...(context ? { context } : {}) }).catch((e: unknown) => {
+    sessionLogger.warn(`[PERSON-MCP] identity lookup for ${actor.platform}:${actor.id} failed: ${String(e)}`)
+    return null
+  })
+  return resolved?.allowed ? resolved : undefined
+}
+
+/**
+ * The person-MCP scope and permission rules for a turn, from what was
+ * actually registered: the scope is advertised (and allowed) only when at
+ * least one of the speaker's servers was registered this turn, so the model
+ * is never pointed at tools that would be "not found" (issue #525).
+ */
+export function speakerMcpTurn({
+  ingressScope,
+  permissions,
+  registration,
+}: {
+  /** Scope applyPersonToIngress set ('' none, undefined unknown). */
+  ingressScope?: string
+  permissions?: string[]
+  registration: SpeakerMcpRegistration | null
+}): { personMcpScope?: string; permissions?: string[]; personMcpMissing: string[] } {
+  if (!registration) return { personMcpScope: ingressScope, permissions, personMcpMissing: [] }
+  const scope = registration.personKey && registration.registered.length > 0
+    ? personMcpScope(registration.personKey)
+    : (registration.personKey || ingressScope !== undefined ? '' : undefined)
+  return {
+    personMcpScope: scope,
+    permissions: alignPersonMcpPermissions({ permissions, ingressScope, scope }),
+    personMcpMissing: scope ? [] : registration.missingCredential,
+  }
+}
+
+/**
+ * Replace the ingress person-MCP rule pair with the one for the turn scope,
+ * keeping its position (before the person's own rules, which may refine it).
+ */
+export function alignPersonMcpPermissions({
+  permissions,
+  ingressScope,
+  scope,
+}: {
+  permissions?: string[]
+  ingressScope?: string
+  scope?: string
+}): string[] | undefined {
+  const reset = `${PERSON_MCP_TOOL_GLOB}:deny`
+  const stale = new Set([reset, ...[ingressScope, scope].filter(Boolean).map((s) => `${s}_*:allow`)])
+  const list = permissions ?? []
+  const resetAt = list.indexOf(reset)
+  const kept = list.filter((rule) => !stale.has(rule))
+  // No person pair was set: only drop an allow for a scope not registered.
+  if (resetAt === -1 && !scope) return kept.length === list.length ? permissions : kept
+  const at = resetAt === -1 ? kept.length : list.slice(0, resetAt).filter((rule) => !stale.has(rule)).length
+  const pair = scope ? [reset, `${scope}_*:allow`] : [reset]
+  return [...kept.slice(0, at), ...pair, ...kept.slice(at)]
 }
 
 /**
@@ -123,7 +214,8 @@ function fingerprint(value: string): string {
  * fails transiently, are skipped (and logged without the token). A server whose
  * credential expired for good (the person must reconnect) stays registered as
  * unavailable: its tools answer with the reconnect instructions instead of
- * vanishing, and `onReconnectRequired` reports it. Returns the names
+ * vanishing, and `onReconnectRequired` reports it. A server with no stored
+ * credential is reported through `onMissingCredential`. Returns the names
  * registered or already current.
  */
 export async function registerPersonMcpServers({
@@ -133,6 +225,7 @@ export async function registerPersonMcpServers({
   personKey,
   servers,
   onReconnectRequired,
+  onMissingCredential,
 }: {
   backend: AgentBackend
   directory: string
@@ -140,6 +233,7 @@ export async function registerPersonMcpServers({
   personKey: string
   servers: readonly PersonMcpServer[]
   onReconnectRequired?: (server: PersonMcpServer) => void
+  onMissingCredential?: (server: PersonMcpServer) => void
 }): Promise<string[]> {
   if (!backend.mcp || servers.length === 0) return []
   const known = registered.get(backend) ?? new Map<string, string>()
@@ -190,6 +284,7 @@ export async function registerPersonMcpServers({
     if (token === null || token instanceof Error) {
       if (token === null) {
         logger.warn(`[PERSON-MCP] no stored credential ${server.credential} for server ${server.name}`)
+        onMissingCredential?.(server)
       } else {
         logger.warn(`[PERSON-MCP] credential ${server.credential} unusable for server ${server.name}: ${token.message}`)
       }

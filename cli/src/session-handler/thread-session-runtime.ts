@@ -35,7 +35,7 @@ import type { AgentBackend, AgentBackendEvent, AgentBackendGetter } from '../age
 import type { AgentFormRequest } from '../agent-backend/events.js'
 import { agentBackendLabel, getAgentBackendProvider, isRetiredSession } from '../agent-backend/registry.js'
 import { seedFromRetiredSession } from './retired-session-seed.js'
-import { registerSpeakerMcpServers } from '../person-mcp.js'
+import { registerSpeakerMcpServers, speakerMcpTurn } from '../person-mcp.js'
 import { applicationDirectory } from '../channel-policy.js'
 import { writeInjectionGuardConfig } from '../injection-guard-config.js'
 import { isAbortError } from '../utils.js'
@@ -2862,11 +2862,11 @@ export class ThreadSessionRuntime {
       const { session, getClient, createdNewSession } = sessionResult
       schedulePendingSessionTitle({ session, prompt: sessionTitlePrompt(input), backend: getClient(), directory: this.sdkDirectory })
 
-      const personMcpReconnect = await registerSpeakerMcpServers(getClient(), this.chat.platform, this.sdkDirectory, input)
+      const speakerMcp = await this.registerSpeakerMcp(getClient(), input)
       const updatePermissionsResult = await this.updateExistingSessionPermissions({
         client: getClient(),
         sessionId: session.id,
-        permissions: input.permissions,
+        permissions: speakerMcp.permissions,
         noReply: input.noReply,
         owner: input.personId ?? input.userId,
       })
@@ -3048,8 +3048,9 @@ export class ThreadSessionRuntime {
         sourceThreadId: input.sourceThreadId || this.thread.id,
         threadName: this.chat.name || undefined,
         repliedMessage: input.repliedMessage,
-        personMcpScope: input.personMcpScope,
-        personMcpReconnect,
+        personMcpScope: speakerMcp.personMcpScope,
+        personMcpReconnect: speakerMcp.personMcpReconnect,
+        personMcpMissing: speakerMcp.personMcpMissing,
         workingDirectory,
         currentAgent: resolvedAgent,
         workingDirectoryChanged,
@@ -3577,11 +3578,11 @@ export class ThreadSessionRuntime {
     const { session, getClient, createdNewSession } = sessionResult
     schedulePendingSessionTitle({ session, prompt: sessionTitlePrompt(input), backend: getClient(), directory: this.sdkDirectory })
 
-    const personMcpReconnect = await registerSpeakerMcpServers(getClient(), this.chat.platform, this.sdkDirectory, input)
+    const speakerMcp = await this.registerSpeakerMcp(getClient(), input)
     const updatePermissionsResult = await this.updateExistingSessionPermissions({
       client: getClient(),
       sessionId: session.id,
-      permissions: input.permissions,
+      permissions: speakerMcp.permissions,
       owner: input.personId ?? input.userId,
     })
     if (updatePermissionsResult instanceof Error) {
@@ -3775,8 +3776,9 @@ export class ThreadSessionRuntime {
       sourceThreadId: input.sourceThreadId || this.thread.id,
       threadName: this.chat.name || undefined,
       repliedMessage: input.repliedMessage,
-      personMcpScope: input.personMcpScope,
-      personMcpReconnect,
+      personMcpScope: speakerMcp.personMcpScope,
+      personMcpReconnect: speakerMcp.personMcpReconnect,
+      personMcpMissing: speakerMcp.personMcpMissing,
       workingDirectory,
       currentAgent: earlyAgentPreference,
       workingDirectoryChanged,
@@ -3818,8 +3820,9 @@ export class ThreadSessionRuntime {
         sourceThreadId: input.sourceThreadId || this.thread.id,
         threadName: this.chat.name || undefined,
         repliedMessage: input.repliedMessage,
-        personMcpScope: input.personMcpScope,
-        personMcpReconnect,
+        personMcpScope: speakerMcp.personMcpScope,
+        personMcpReconnect: speakerMcp.personMcpReconnect,
+        personMcpMissing: speakerMcp.personMcpMissing,
         systemPromptFromSourceSession,
         forkOrigin,
         parentSessionId: this.getParentSessionIdMissingFromSystem({ system, input }),
@@ -3990,6 +3993,21 @@ export class ThreadSessionRuntime {
     if (!parentSessionId) return undefined
     if (systemPromptHasParentSession({ system, parentSessionId })) return undefined
     return parentSessionId
+  }
+
+  /**
+   * Register the speaker's person-scoped MCP servers for this turn and derive
+   * the scope the turn context names and the rules that allow it, from what
+   * was actually registered (issue #525).
+   */
+  private async registerSpeakerMcp(client: AgentBackend, input: IngressInput | QueuedMessage) {
+    const registration = await registerSpeakerMcpServers(client, this.chat.platform, this.sdkDirectory, input, {
+      channelId: this.channelId || this.chat.parentId || this.threadId,
+    })
+    return {
+      ...speakerMcpTurn({ ingressScope: input.personMcpScope, permissions: input.permissions, registration }),
+      personMcpReconnect: registration?.reconnect ?? [],
+    }
   }
 
   private async updateExistingSessionPermissions({
