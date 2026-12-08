@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.100.1] - 2026-12-08
+
+### Fixed
+- stream pending status to agent shells and mark expired prompts
+
 ## [0.100.0] - 2026-12-07
 
 ### Added
