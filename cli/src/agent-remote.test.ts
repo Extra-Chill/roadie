@@ -43,6 +43,8 @@ import {
   buildAgentThreadMessagesArgs,
   AgentRequestError,
   AgentScopeError,
+  OPERATOR_REQUEST_DENIED_EXIT,
+  OPERATOR_REQUEST_EXPIRED_EXIT,
   runAgentCommand,
   type AgentCommandRequest,
 } from './agent-remote.js'
@@ -51,6 +53,7 @@ import {
   consumeInterruptedOperatorRequests,
   createOperatorRequest,
   decideOperatorRequest,
+  expireOperatorRequest,
   onOperatorRequestCreated,
   onOperatorRequestFinished,
   operatorRequestContinuations,
@@ -92,6 +95,11 @@ async function runClient(
   const exit = await runAgentCommand({ agent, request, stdout: sink(out), stderr: sink(err) })
   return { exit, out: out.join(''), err: err.join('') }
 }
+
+/** An operator request's stderr: the pending line, then `rest`. */
+const afterPending = (rest: string) => expect.stringMatching(new RegExp(
+  `^Operator approval requested in this thread \\(request [\\w-]+\\); waiting up to 5m\\.\\n${rest.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
+))
 
 const post = (endpoint: string, auth: string, body: unknown) =>
   fetch(`${url}${endpoint}`, {
@@ -212,7 +220,7 @@ describe('operator requests', () => {
     try {
       const result = await runClient({ method: 'POST', path: AGENT_OPERATOR_REQUESTS_PATH, body: { argv } })
       expect(createdId).not.toBe('')
-      expect(result).toEqual({ exit: 0, out: 'stub stdout line\n', err: 'stub stderr line\n' })
+      expect(result).toEqual({ exit: 0, out: 'stub stdout line\n', err: afterPending('stub stderr line\n') })
       expect(runs.at(-1)).toEqual(['credentials', 'list'])
     } finally {
       unsubscribe()
@@ -226,10 +234,57 @@ describe('operator requests', () => {
     })
     try {
       const result = await runClient({ method: 'POST', path: AGENT_OPERATOR_REQUESTS_PATH, body: { argv: ['upgrade'] } })
-      expect(result.exit).not.toBe(0)
-      expect(result.err).toContain('denied')
+      expect(result.exit).toBe(OPERATOR_REQUEST_DENIED_EXIT)
+      expect(result.err).toContain('was denied; the command did not run.')
       expect(runs.length).toBe(before)
     } finally {
+      unsubscribe()
+    }
+  })
+
+  test('the agent CLI prints the pending line before any decision, then a terminal line and exit on expiry', async () => {
+    const before = runs.length
+    let createdId = ''
+    const unsubscribe = onOperatorRequestCreated(({ id }) => { createdId = id })
+    const err: string[] = []
+    const out: string[] = []
+    let decided = false
+    // Nothing decides until the pending line reaches stderr; the fallback only
+    // keeps a missing line from hanging the test.
+    const expire = () => {
+      if (decided || !createdId) return
+      decided = true
+      expireOperatorRequest(createdId)
+    }
+    const fallback = setTimeout(expire, 2000)
+    const stderr = {
+      write: (chunk: string) => {
+        err.push(chunk)
+        if (!decided && chunk.includes('Operator approval requested')) {
+          err.push('<decided>')
+          setTimeout(expire, 0)
+        }
+        return true
+      },
+    } as unknown as NodeJS.WritableStream
+    try {
+      const exit = await runAgentCommand({
+        agent: { token: token(), port: Number(process.env.ROADIE_LOCK_PORT) },
+        request: { method: 'POST', path: AGENT_OPERATOR_REQUESTS_PATH, body: { argv: ['upgrade', '--skip-restart'] } },
+        stdout: sink(out),
+        stderr,
+      })
+      expect(createdId).not.toBe('')
+      expect(err).toEqual([
+        `Operator approval requested in this thread (request ${createdId}); waiting up to 5m.\n`,
+        '<decided>',
+        `Operator request ${createdId} expired without a decision; the command did not run. Run it again to request approval.\n`,
+      ])
+      expect(exit).toBe(OPERATOR_REQUEST_EXPIRED_EXIT)
+      expect(out).toEqual([])
+      expect(runs.length).toBe(before)
+    } finally {
+      clearTimeout(fallback)
       unsubscribe()
     }
   })
@@ -354,7 +409,7 @@ describe('approved operator requests are restart-safe', () => {
     try {
       const result = await runClient({ method: 'POST', path: AGENT_OPERATOR_REQUESTS_PATH, body: { argv: ['upgrade'] } })
       await vi.waitFor(() => expect(restart).toHaveBeenCalledOnce())
-      expect(result).toEqual({ exit: 0, out: 'Upgraded roadie v1.0.0 -> v1.1.0. Restarting bot...\n', err: '' })
+      expect(result).toEqual({ exit: 0, out: 'Upgraded roadie v1.0.0 -> v1.1.0. Restarting bot...\n', err: afterPending('') })
       expect(order).toEqual(['upgrade', 'posted', 'restart'])
       expect(runs.length).toBe(before)
       // The restart's continuation tells the session it followed its command.
@@ -381,9 +436,9 @@ describe('approved operator requests are restart-safe', () => {
     const unsubscribe = autoApprove('thread-no-restart')
     try {
       const skipped = await runClient({ method: 'POST', path: AGENT_OPERATOR_REQUESTS_PATH, body: { argv: ['upgrade', '--skip-restart'] } })
-      expect(skipped).toEqual({ exit: 0, out: 'Upgraded roadie v1.0.0 -> v1.1.0. Not restarting (--skip-restart).\n', err: '' })
+      expect(skipped).toEqual({ exit: 0, out: 'Upgraded roadie v1.0.0 -> v1.1.0. Not restarting (--skip-restart).\n', err: afterPending('') })
       const failed = await runClient({ method: 'POST', path: AGENT_OPERATOR_REQUESTS_PATH, body: { argv: ['upgrade'] } })
-      expect(failed).toEqual({ exit: 1, out: '', err: 'Upgrade failed: offline\n' })
+      expect(failed).toEqual({ exit: 1, out: '', err: afterPending('Upgrade failed: offline\n') })
       expect(restart).not.toHaveBeenCalled()
       expect(operatorRequestContinuations().filter((s) => s.threadId === 'thread-no-restart')).toEqual([])
     } finally {

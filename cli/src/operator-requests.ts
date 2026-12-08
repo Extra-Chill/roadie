@@ -20,8 +20,14 @@ export type OperatorRequest = {
   prompt?: OperatorRequestPrompt
 }
 
-/** What an approved request ended with, posted on its prompt. */
-export type OperatorRequestOutcome = { exitCode: number; output: string } | { interrupted: true }
+/**
+ * How a request ended, posted on its prompt: an approved request's result or
+ * interruption, or a pending request that expired without a decision.
+ */
+export type OperatorRequestOutcome = { exitCode: number; output: string } | { interrupted: true } | { expired: true }
+
+/** How long a pending request waits for a decision before it expires. */
+export const OPERATOR_REQUEST_TIMEOUT_MS = 5 * 60_000
 
 const requests = new Map<string, OperatorRequest>()
 // Approved and still running. Mirrored to disk so a restart that drops one is
@@ -30,6 +36,10 @@ const running = new Map<string, OperatorRequest>()
 // Sessions whose approved command restarts Roadie (`upgrade`): the restart's
 // continuation tells them it followed their command.
 const restartFollowUps = new Map<string, { threadId: string; argv: string[]; exitCode: number; at: number }>()
+// Expired before their prompt was attached (the prompt post was still in
+// flight): attaching it later still marks it expired.
+const expiredAwaitingPrompt = new Map<string, OperatorRequest>()
+const EXPIRED_PROMPT_GRACE_MS = 60_000
 const finishListeners = new Set<(request: OperatorRequest, outcome: OperatorRequestOutcome) => Promise<void> | void>()
 const waiters = new Map<string, Set<(request: OperatorRequest) => void>>()
 const listeners = new Set<(request: OperatorRequest) => void>()
@@ -128,12 +138,22 @@ export function decideOperatorRequest({
   return snapshot(request)
 }
 
-/** Expire a still-pending request when its agent disconnects. */
+/**
+ * Expire a still-pending request (its agent disconnected or it timed out).
+ * Its approval prompt, once attached, is marked expired through the same
+ * finish listeners that show approved outcomes.
+ */
 export function expireOperatorRequest(id: string): void {
   const request = requests.get(id)
   if (!request || request.state !== 'pending') return
   request.state = 'expired'
   notify(request)
+  if (request.prompt) {
+    void postOutcome(request, { expired: true })
+    return
+  }
+  expiredAwaitingPrompt.set(id, request)
+  setTimeout(() => expiredAwaitingPrompt.delete(id), EXPIRED_PROMPT_GRACE_MS).unref()
 }
 
 export function waitForOperatorDecision(
@@ -164,6 +184,13 @@ export function waitForOperatorDecision(
 
 /** Record where the approval prompt was posted, so the outcome can be shown on it. */
 export function attachOperatorRequestPrompt(id: string, prompt: OperatorRequestPrompt): void {
+  const expired = expiredAwaitingPrompt.get(id)
+  if (expired) {
+    expiredAwaitingPrompt.delete(id)
+    expired.prompt = { ...prompt }
+    void postOutcome(expired, { expired: true })
+    return
+  }
   const request = requests.get(id) ?? running.get(id)
   if (!request) return
   request.prompt = { ...prompt }

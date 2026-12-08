@@ -40,8 +40,14 @@ export function summarizeOutput(output: string): string {
   return summary
 }
 
-/** The prompt after an approved request finished: who approved it and how it ended. */
+/**
+ * The prompt once a request ended: who approved it and how it ended, or that
+ * it expired without a decision.
+ */
 export function outcomeContent(request: Pick<OperatorRequest, 'argv' | 'approverId'>, outcome: OperatorRequestOutcome): string {
+  if ('expired' in outcome) {
+    return `${promptContent(request.argv)}\nStatus: expired without a decision; the command did not run.`
+  }
   const approved = `approved by <@${request.approverId ?? 'unknown'}>.`
   if ('interrupted' in outcome) {
     return `${promptContent(request.argv)}\nStatus: ${approved} Interrupted by a Roadie restart before it finished; it did not complete.`
