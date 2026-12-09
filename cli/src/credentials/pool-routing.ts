@@ -13,7 +13,8 @@
 //   served until it expires, then skipped.
 // - makeAnthropicOAuthFetch shapes an Anthropic OAuth request as Claude Code
 //   (./adapters/anthropic-oauth.ts).
-// - cooldownUntilFromRetryAfter turns a 429's `retry-after` into a cooldown.
+// - cooldownUntilFromRetryAfter turns a 429's `retry-after` (or the account's
+//   known plan reset) into a cooldown.
 //
 // State lives in <dataDir>/credentials/ via ./store.ts.
 
@@ -62,13 +63,18 @@ const OAUTH_REFRESH_LEAD_MS = 60_000
 /** Cooldown after a permanent (HTTP 400/401) refresh failure. */
 const OAUTH_REFRESH_FAILURE_COOLDOWN_MS = 60 * 60 * 1000
 
-/** `retry-after` seconds when parseable (capped), else the 60s default. */
-export function cooldownUntilFromRetryAfter({ retryAfter, now }: { retryAfter: string | null; now: number }): number {
+/**
+ * `retry-after` seconds when parseable (capped), else the 60s default. When
+ * the account's capacity windows show an exhausted plan resetting later
+ * (`planResetAt`), the cooldown runs until that reset instead: re-probing a
+ * weekly limit daily only re-cools it.
+ */
+export function cooldownUntilFromRetryAfter({ retryAfter, now, planResetAt }: { retryAfter: string | null; now: number; planResetAt?: number }): number {
   const seconds = Number.parseFloat(retryAfter ?? '')
-  if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.min(now + Math.round(seconds * 1000), now + MAX_COOLDOWN_MS)
-  }
-  return now + DEFAULT_COOLDOWN_MS
+  const until = Number.isFinite(seconds) && seconds > 0
+    ? Math.min(now + Math.round(seconds * 1000), now + MAX_COOLDOWN_MS)
+    : now + DEFAULT_COOLDOWN_MS
+  return planResetAt !== undefined && planResetAt > until ? planResetAt : until
 }
 
 export type PoolFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -134,6 +140,7 @@ export async function ensureFreshOAuthAccount({
             poolId,
             accountId: latest.id,
             untilMs: now + OAUTH_REFRESH_FAILURE_COOLDOWN_MS,
+            refreshFailedAt: now,
           })
           if (cooldown instanceof Error) {
             // Swallowed on purpose: losing the cooldown write only means the

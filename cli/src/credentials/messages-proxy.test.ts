@@ -390,8 +390,7 @@ describe('messages proxy: externally refreshed accounts (#530)', () => {
     const expired = await post(ctx.proxy.baseUrl, key, request())
     expect(expired.status).toBe(401)
     const body = await expired.json() as { error: { message: string } }
-    expect(body.error.message).toContain(`openai-codex account ${imported.account.id} expired`)
-    expect(body.error.message).toContain('externally refreshed')
+    expect(body.error.message).toContain(`#${imported.account.id.slice(0, 8)}: access token expired; import a fresh one (externally refreshed)`)
     // No refresh request and no upstream call for the expired account.
     expect(ctx.seen).toHaveLength(1)
   })
@@ -443,19 +442,64 @@ describe('messages proxy: one rotation across formats', () => {
     await (await post(ctx.proxy.baseUrl, key, request())).text()
     expect(ctx.seen.map((call) => call.headers.get('authorization'))).toEqual(['Bearer zai-key-a', 'Bearer zai-key-b', 'Bearer zai-key-b'])
   })
+})
 
-  test('every candidate rate limited is a 429 naming the soonest reset', async () => {
-    const limited = (seconds: number) => () => new Response('{}', { status: 429, headers: { 'retry-after': String(seconds) } })
-    const ctx = await mixedSetup([limited(600), limited(120)], { rotation: ['zai-coding-plan/glm-5.3-flash'] })
-    proxy = ctx.proxy
-    const before = Date.now()
-    const response = await post(ctx.proxy.baseUrl, ctx.proxy.issueKey(() => 'ses-x4'), request())
-    expect(response.status).toBe(429)
-    const body = await response.json() as { error: { type: string; message: string } }
-    expect(body.error.type).toBe('rate_limit_error')
-    expect(body.error.message).toMatch(/^every account in pools shared is rate limited \(zai-coding-plan: 2 accounts; next reset (\S+Z)\)$/)
-    const reset = Date.parse(body.error.message.match(/next reset (\S+Z)/)![1]!)
-    expect(reset).toBeGreaterThanOrEqual(before + 110_000)
-    expect(reset).toBeLessThan(before + 300_000)
+describe('messages proxy: pool exhaustion (#532)', () => {
+  test('a refresh-failed and a plan-exhausted account: 429 with the real plan reset, stable across refresh retries', async () => {
+    const dataDir = fs.mkdtempSync(path.join(process.env['TMPDIR'] || os.tmpdir(), 'pool-exhausted-'))
+    let clock = Date.parse('2026-12-09T01:00:00.000Z')
+    const planReset = '2026-12-11T03:00:00.000Z'
+    const add = async (added: Promise<{ id: string } | Error>) => {
+      const account = await added
+      if (account instanceof Error) throw account
+      return account.id
+    }
+    const dead = await add(addPoolOAuthAccount({ dataDir, poolId: SHARED_POOL_ID, provider: 'anthropic', refresh: 'refresh-dead', access: 'access-dead', expires: clock - 60_000 }))
+    const limited = await add(addPoolOAuthAccount({ dataDir, poolId: SHARED_POOL_ID, provider: 'anthropic', refresh: 'refresh-limited', access: 'access-limited', expires: clock + 30 * 86_400_000 }))
+    const codex = await add(addPoolOAuthAccount({ dataDir, poolId: SHARED_POOL_ID, provider: 'openai-codex', refresh: 'refresh-codex', access: jwt('acct-a'), expires: clock + 30 * 86_400_000 }))
+    await setPoolRotation({ dataDir, poolId: SHARED_POOL_ID, name: 'claude-best', entries: ['anthropic/claude-opus-5-5'] })
+    // The last `credentials usage` report: what the proxy reads for plan resets.
+    fs.writeFileSync(path.join(dataDir, 'credentials', SHARED_POOL_ID, 'usage.jsonl'), JSON.stringify({
+      timestamp: new Date(clock).toISOString(),
+      accounts: [
+        { id: dead, provider: 'anthropic', label: `#${dead.slice(0, 8)}`, state: 'auth_failed', windows: [] },
+        { id: limited, provider: 'anthropic', label: 'chubes@extrachill.com', state: 'exhausted', windows: [{ name: 'five_hour', used_percent: 20, reset_at: '2026-12-09T04:00:00.000Z' }, { name: 'seven_day', used_percent: 100, reset_at: planReset }] },
+        { id: codex, provider: 'openai-codex', label: 'codex@extrachill.com', state: 'exhausted', windows: [{ name: '7_day', used_percent: 100, reset_at: '2026-12-10T07:27:00.000Z' }] },
+      ],
+    }) + '\n')
+    const urls: string[] = []
+    proxy = await startMessagesProxy({
+      dataDir,
+      resolvePools: async () => SHARED_POOL_ID,
+      now: () => clock,
+      fetchImpl: async (input) => {
+        const url = String(input)
+        urls.push(url)
+        if (url.includes('/oauth/token')) return Response.json({ error: 'invalid_grant' }, { status: 400 })
+        return new Response('{}', { status: 429, headers: { 'retry-after': '60' } })
+      },
+    })
+    const key = proxy.issueKey(() => 'ses-exhausted')
+    const ask = async () => {
+      const response = await post(proxy!.baseUrl, key, { model: 'claude-best', messages: [] })
+      return { status: response.status, body: await response.json() as { error: { type: string; message: string } } }
+    }
+    const expected = `no usable account in pools shared for claude-best (#${dead.slice(0, 8)}: needs re-login; chubes@extrachill.com: plan limit, resets ${planReset}; next reset ${planReset}; other providers: openai-codex: 1 exhausted until 2026-12-10T07:27:00.000Z)`
+
+    // Refresh rejected, then the live account's 429 cools it until its plan resets, not for 24h.
+    const first = await ask()
+    expect(first).toEqual({ status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: expected } } })
+    const state = readPoolState({ dataDir, poolId: SHARED_POOL_ID })
+    if (state instanceof Error) throw state
+    expect(state.cooldowns[limited]).toBe(Date.parse(planReset))
+
+    // Inside the refresh-failure cooldown nothing is tried; past it the refresh is retried and fails again.
+    clock += 30 * 60_000
+    expect(await ask()).toEqual(first)
+    clock += 31 * 60_000
+    expect(await ask()).toEqual(first)
+    expect(urls.filter((url) => url.includes('/oauth/token'))).toHaveLength(2)
+    expect(urls.filter((url) => url.includes('/v1/messages'))).toHaveLength(1)
+    fs.rmSync(dataDir, { recursive: true, force: true })
   })
 })

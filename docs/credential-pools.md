@@ -93,11 +93,18 @@ the proxy; the proxy serves each entry in its own wire format:
 
 A candidate that fails before its answer starts (a 429, an auth or quota
 failure, a 5xx, a network error) falls through to the next. A 429 also cools
-the account down (honoring `retry-after`, else 60 seconds). When every
-candidate is cooling, the 429 (`every account in pools <ids> is rate limited`)
-and 401 (`no usable account in pools <ids> for <rotation>`) errors end with the
-rotation's per-provider account counts and the soonest cooldown expiry, e.g.
-`(anthropic: 4 accounts; next reset 2026-05-01T18:42:00.000Z)`. Other errors, such
+the account down (honoring `retry-after`, else 60 seconds); when the last
+`credentials usage` report shows the account's plan exhausted with a later
+reset, the cooldown runs until that reset. When no candidate is left, the
+error (`no usable account in pools <ids> for <rotation>`) is a 429 if some
+account is only rate limited, else a 401. It lists each account the rotation
+can use with its state, the soonest reset among the rate-limited ones (a plan
+reset from the usage report, else the cooldown; accounts whose OAuth refresh
+was rejected never reset on their own and show as `needs re-login`), and the
+pool's other providers by state, e.g.
+`(#4d05411c: needs re-login; chubes@extrachill.com: plan limit, resets
+2026-12-11T03:00:00.000Z; next reset 2026-12-11T03:00:00.000Z; other providers:
+openai-codex: 2 exhausted until 2026-12-10T07:27:00.000Z)`. Other errors, such
 as a 400 for a malformed request, go back to the client. Set rotations with
 `roadie credentials rotation set <name> <provider/model> ...`. For example,
 `zai-coding-plan/glm-5.3-flash opencode-go/glm-5.3-flash openai/gpt-6-luna

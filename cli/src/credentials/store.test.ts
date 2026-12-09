@@ -367,7 +367,7 @@ describe('removePoolAccount', () => {
     expect(removed).toBe(true)
     expect(await readPoolAccounts({ dataDir, poolId: SHARED_POOL_ID })).toEqual([])
     const state = await readPoolState({ dataDir, poolId: SHARED_POOL_ID })
-    expect(state).toEqual({ cooldowns: {}, lastUsed: {} })
+    expect(state).toEqual({ cooldowns: {}, lastUsed: {}, refreshFailed: {} })
   })
 
   test('returns false for unknown ids', async () => {
@@ -502,7 +502,7 @@ describe('pool state', () => {
     expect(await markUsed({ dataDir, poolId: SHARED_POOL_ID, accountId: account.id, now: 999 })).toBe(true)
 
     const state = await readPoolState({ dataDir, poolId: SHARED_POOL_ID })
-    expect(state).toEqual({ cooldowns: { [account.id]: 12345 }, lastUsed: { [account.id]: 999 } })
+    expect(state).toEqual({ cooldowns: { [account.id]: 12345 }, lastUsed: { [account.id]: 999 }, refreshFailed: {} })
 
     // markUsed also stamps the account record
     const accounts = await readPoolAccounts({ dataDir, poolId: SHARED_POOL_ID })
@@ -514,6 +514,7 @@ describe('pool state', () => {
     expect(readPoolState({ dataDir, poolId: SHARED_POOL_ID })).toEqual({
       cooldowns: {},
       lastUsed: {},
+      refreshFailed: {},
     })
   })
 })
