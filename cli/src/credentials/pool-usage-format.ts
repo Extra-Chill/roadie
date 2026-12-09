@@ -37,6 +37,7 @@ export function formatPoolUsage({ report, location = 'local', now = Date.now() }
       .map((entry) => `${entry.name} ${entry.used_percent}% (resets ${entry.reset_at || 'unknown'})`)
       .join(', ')
     const parts = [account.id, account.provider, account.label, account.state, windows || 'no usage windows']
+    if (account.externally_refreshed) parts.push('externally refreshed')
     if (account.cooling_until && Date.parse(account.cooling_until) > now) parts.push(`cooling until ${account.cooling_until}`)
     if (account.extra_usage) {
       parts.push(`extra usage ${account.extra_usage.enabled ? (account.extra_usage.limit_reached ? 'limit reached' : 'enabled') : 'disabled'}`)

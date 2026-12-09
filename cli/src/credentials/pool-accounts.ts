@@ -22,8 +22,10 @@ import {
   SHARED_POOL_ID,
   addPoolAccount,
   addPoolOAuthAccount,
+  isExternallyRefreshed,
   isValidPoolId,
   movePoolAccount,
+  putPoolAccessTokenAccount,
   readPoolAccounts,
   readPoolRotationRecords,
   type PoolRotations,
@@ -44,6 +46,7 @@ import {
 } from './adapters/anthropic-oauth.js'
 import {
   buildCodexAuthorizeUrl,
+  codexAccountEmail,
   codexAccountId,
   exchangeCodexAuthorizationCode,
 } from './adapters/openai-codex-oauth.js'
@@ -76,6 +79,8 @@ export type PoolAccountView = {
   lastUsed: string | null
   /** OAuth access token expiry, ISO 8601. */
   expiresAt?: string
+  /** An OAuth account with no refresh token: its owner hands in fresh access tokens (add-access-token). */
+  externallyRefreshed?: true
   /** Epoch ms until which the account cools down after a 429. */
   coolingUntil?: number
 }
@@ -139,6 +144,7 @@ export function toPoolAccountView({
     addedAt: account.addedAt,
     lastUsed: account.lastUsed,
     ...(account.type === 'oauth' && { expiresAt: new Date(account.expires).toISOString() }),
+    ...(isExternallyRefreshed(account) && { externallyRefreshed: true as const }),
     ...(typeof cooldownUntil === 'number' && cooldownUntil > now && { coolingUntil: cooldownUntil }),
   }
 }
@@ -352,6 +358,73 @@ export function localPoolAccounts({
       return result === 'exists' ? new Error(`Could not set rotation ${name}`) : result
     },
   }
+}
+
+// ── Externally refreshed accounts ───────────────────────────────
+
+/**
+ * Store an access token handed in by the system that owns the sign-in (#530)
+ * as an OAuth account with no refresh token, in this host's own pool. The pool
+ * serves it until `expires` and never refreshes it. Re-importing replaces the
+ * account in place: for `openai-codex` the one with the same ChatGPT account
+ * id (read from the token, as at login); for other providers the externally
+ * refreshed account with the same label, when a label is given.
+ */
+export async function importPoolAccessToken({
+  dataDir,
+  poolId,
+  provider,
+  access,
+  expires,
+  label,
+  now = Date.now(),
+}: {
+  dataDir: string
+  poolId: string
+  provider: PoolOAuthProvider
+  access: string
+  expires: number
+  label?: string
+  now?: number
+}): Promise<{ account: PoolAccountView; replaced: boolean; note?: string } | Error> {
+  const invalid = invalidPool(poolId)
+  if (invalid) return invalid
+  if (!isPoolOAuthProvider(provider)) return new Error(`Unsupported OAuth provider: ${String(provider)}. Use ${POOL_OAUTH_PROVIDERS.join(', ')}.`)
+  if (!Number.isFinite(expires) || expires <= now) return new Error('expires must be a future epoch-ms time')
+  const accountId = provider === 'openai-codex' ? codexAccountId(access) : undefined
+  if (provider === 'openai-codex' && !accountId) {
+    return new Error('The access token carries no ChatGPT account id: is it an openai-codex access token?')
+  }
+  const trimmedLabel = label?.trim()
+  const matches = (existing: PoolAccount): boolean => {
+    if (existing.type !== 'oauth') return false
+    if (accountId) return codexAccountId(existing.access) === accountId
+    return trimmedLabel !== undefined && trimmedLabel !== '' && existing.refresh === null && existing.label === trimmedLabel
+  }
+  const email = provider === 'openai-codex' ? codexAccountEmail(access) : undefined
+  const stored = await putPoolAccessTokenAccount({
+    dataDir,
+    poolId,
+    provider,
+    access,
+    expires,
+    ...(trimmedLabel && { label: trimmedLabel }),
+    ...(email && { email }),
+    matches,
+    now: new Date(now),
+  })
+  if (stored instanceof Error) return stored
+  const accounts = readPoolAccounts({ dataDir, poolId })
+  if (accounts instanceof Error) return accounts
+  const position = accounts.findIndex((candidate) => candidate.id === stored.account.id) + 1
+  const account = toPoolAccountView({ account: stored.account, position: position || accounts.length, now })
+  if (stored.replaced || poolId === SHARED_POOL_ID) return { account, replaced: stored.replaced }
+  // A new person pool needs rotations, as with any other first account.
+  const seeded = await seedPoolRotations({ dataDir, poolId })
+  if (seeded instanceof Error) {
+    return { account, replaced: false, note: `Could not copy the shared rotations into pool ${poolId}: ${seeded.message}` }
+  }
+  return { account, replaced: false }
 }
 
 // ── Resolution ──────────────────────────────────────────────────

@@ -130,7 +130,9 @@ install time: it then only proves the download wasn't truncated.
 CommonJS code, and Roadie's version built in for `/v1/status`) and writes
 the `.mjs` and its `.sha256`, by default to
 `cli/release/`. The release package script (`scripts/release-package.sh`)
-runs it and uploads both files as release assets. CI builds the bundle,
+runs it and uploads both files as release assets, next to the standalone
+pool host bundle (`roadie-pool-host-<version>.mjs`, see
+[credential pools](credential-pools.md#pool-host-bundle)). CI builds the bundle,
 copies it alone into an empty directory, boots it on Node 22 with an
 installed `pi`, gets `/v1/status` and runs one turn against the fake model
 server (`cli/src/session-host/session-host-bundle.e2e.test.ts`). It then runs

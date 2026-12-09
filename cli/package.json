@@ -10,6 +10,7 @@
     "generate": "pnpm generate:sql",
     "pack:release": "tsx scripts/pack-release.ts",
     "build:session-host": "tsx scripts/build-session-host.ts",
+    "build:pool-host": "tsx scripts/build-pool-host.ts",
     "generate:sql": "tsx scripts/generate-schema-sql.ts",
     "test": "vitest",
     "lint": "lintcn lint",

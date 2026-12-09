@@ -9,6 +9,7 @@
 
 import * as errore from 'errore'
 import {
+  isExpiredExternallyRefreshed,
   isValidPoolId,
   markCooldown as markCooldownInStore,
   readPoolAccounts,
@@ -77,7 +78,8 @@ export function accountServesProvider({ account, provider }: { account: PoolAcco
 /**
  * Ordered candidates: rotation entries tried top to bottom, each paired with
  * the pool's non-cooled accounts that serve the entry's provider (see
- * accountServesProvider) in account order.
+ * accountServesProvider) in account order. An expired externally refreshed
+ * account is skipped like a cooling one until a fresh token is imported.
  */
 export function resolveCandidates({
   poolId,
@@ -100,6 +102,7 @@ export function resolveCandidates({
       const provider = accountServesProvider({ account, provider: parsed.provider })
       if (provider === null) continue
       if (isCoolingDown({ cooldowns, accountId: account.id, now })) continue
+      if (isExpiredExternallyRefreshed({ account, now })) continue
       candidates.push({
         poolId,
         provider,
