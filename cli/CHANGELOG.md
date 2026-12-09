@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.101.3] - 2026-12-09
+
+### Fixed
+- fall back to the pool's default rotation when ROADIE_PI_MODEL names one the pool doesn't serve
+
 ## [0.101.2] - 2026-12-09
 
 ### Fixed
