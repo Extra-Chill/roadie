@@ -7,8 +7,8 @@ import { poolCatalog, startMessagesProxy } from '../../credentials/messages-prox
 import { clearSessionRoute } from '../../credentials/routes.js'
 import { resolveSessionPoolHeader } from '../../credentials/session-pools.js'
 import { fetchRemotePoolCatalogWithRetry, readRemotePoolConfig, startRemotePoolRelay } from '../../credentials/remote-pool.js'
-import { SHARED_POOL_ID } from '../../credentials/store.js'
-import { setPickerHiddenRotations, writePiPoolAgentDir } from './pool.js'
+import { SHARED_POOL_ID, type PoolRotations } from '../../credentials/store.js'
+import { defaultPoolRotation, PI_POOL_PROVIDER, setPickerHiddenRotations, writePiPoolAgentDir } from './pool.js'
 
 const logger = createLogger(LogPrefix.CREDENTIALS)
 
@@ -22,8 +22,25 @@ export function piPoolListenOptions(env: NodeJS.ProcessEnv = process.env): { hos
   return { host, port }
 }
 
+/**
+ * The model Pi sessions start on when ROADIE_PI_MODEL names a pool rotation
+ * the catalog does not serve (#537): the pool's default rotation, with one
+ * warning. Any other configured model is left as is (undefined).
+ */
+function poolFallbackModel(rotations: PoolRotations, configured = process.env['ROADIE_PI_MODEL']): string | undefined {
+  const prefix = `${PI_POOL_PROVIDER}/`
+  if (!configured?.startsWith(prefix) || Object.hasOwn(rotations, configured.slice(prefix.length))) return undefined
+  const fallback = defaultPoolRotation(rotations)
+  if (!fallback) return undefined
+  const served = Object.keys(rotations).sort().map((name) => `${prefix}${name}`).join(', ')
+  logger.warn(`ROADIE_PI_MODEL ${configured} is not served by the pool; using ${prefix}${fallback} instead (served: ${served})`)
+  return `${prefix}${fallback}`
+}
+
 export async function startPiPool(): Promise<Error | {
   agentDir: string
+  /** Replaces ROADIE_PI_MODEL when it names a rotation the pool does not serve. */
+  model?: string
   baseUrl: string
   issueKey(sessionId: () => string | undefined): string
   revokeKey(key: string): void
@@ -46,7 +63,9 @@ export async function startPiPool(): Promise<Error | {
     if (relay instanceof Error) return relay
     writePiPoolAgentDir({ agentDir, baseUrl: relay.baseUrl, ...catalog })
     setPickerHiddenRotations(catalog.rotations)
+    const model = poolFallbackModel(catalog.rotations)
     return {
+      ...(model && { model }),
       baseUrl: relay.baseUrl,
       agentDir,
       issueKey: (sessionId) => relay.issueKey(sessionId),
@@ -65,7 +84,9 @@ export async function startPiPool(): Promise<Error | {
   if (proxy instanceof Error) return proxy
   writePiPoolAgentDir({ agentDir, baseUrl: proxy.baseUrl, ...catalog })
   setPickerHiddenRotations(catalog.rotations)
+  const model = poolFallbackModel(catalog.rotations)
   return {
+    ...(model && { model }),
     baseUrl: proxy.baseUrl,
     agentDir,
     issueKey: (sessionId) => proxy.issueKey(sessionId),

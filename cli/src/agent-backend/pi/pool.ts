@@ -82,6 +82,16 @@ export function pickerHiddenRotations(): string[] {
 }
 
 /**
+ * The pool's default rotation: the first shown one in menu order (the
+ * picker's and the model-rotations prompt's order), else the first when every
+ * rotation is hidden, as the picker then shows them all.
+ */
+export function defaultPoolRotation(rotations: PoolRotations): string | undefined {
+  const names = Object.keys(rotations).sort()
+  return names.find((name) => rotations[name]?.hidden !== true) ?? names[0]
+}
+
+/**
  * Write the pool provider into a Roadie-owned Pi agent dir. Providers named
  * `roadie` or `roadie-*` are the pool's and are replaced; any other provider
  * there is kept. `adaptiveRotations` comes from whoever holds the rotation
