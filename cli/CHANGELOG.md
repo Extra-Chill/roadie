@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.101.1] - 2026-12-09
+
+### Fixed
+- report real per-account state and plan resets when a pool runs dry
+
 ## [0.101.0] - 2026-12-09
 
 ### Added
