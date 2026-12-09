@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.101.2] - 2026-12-09
+
+### Fixed
+- run the session list in the background at startup
+
 ## [0.101.1] - 2026-12-09
 
 ### Fixed
