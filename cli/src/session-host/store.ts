@@ -2,8 +2,10 @@
 // docs/session-host.md): shell commands that restore, save and list
 // conversations' session files somewhere that outlives the machine.
 //
-// Each command runs as `/bin/sh -c '<command> "$1"' sh <conversation>`; list
-// runs without the conversation. Saves run in the background, one at a time
+// Each command runs as `/bin/sh -c '<command> "$1"' sh <conversation>` (or
+// without the appended "$1" when the command uses $1 itself); list
+// runs without the conversation, once, in the background at startup; a
+// restore waits for it before deciding whether to skip. Saves run in the background, one at a time
 // per conversation, each reading the session file as it is when it starts,
 // so the latest state is saved last. A failed save is retried at the next
 // save or flush.
@@ -29,7 +31,8 @@ type CommandResult = { code: number | null; signal: NodeJS.Signals | null; stdou
 
 function runCommand(command: string, args: string[], stdin?: Buffer): Promise<CommandResult | Error> {
   return new Promise((resolve) => {
-    const script = args.length > 0 ? `${command} "$1"` : command
+    // A command that uses $1 itself gets the conversation only as $1.
+    const script = args.length > 0 && !command.includes('$1') ? `${command} "$1"` : command
     const child = spawn('/bin/sh', ['-c', script, 'sh', ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
     const stdout: Buffer[] = []
     let stderr = ''
@@ -60,30 +63,38 @@ type SaveState = {
 
 export class SessionStore {
   private readonly commands: SessionStoreCommands
-  /** Conversations the list command printed at startup; undefined without list. */
-  private listed?: Set<string>
+  /** The startup list: conversations it printed, or undefined without list or when it failed. */
+  private listing?: Promise<Set<string> | undefined>
   private readonly saves = new Map<string, SaveState>()
 
   constructor(commands: SessionStoreCommands) {
     this.commands = commands
   }
 
-  /** Run list once, at startup. A failing list is logged and every conversation is restored. */
+  /**
+   * Start list in the background, once, at startup, and return immediately.
+   * A restore waits for it. A failing list is logged and every conversation is restored.
+   */
   async init(): Promise<void> {
     if (!this.commands.list || !this.commands.restore) return
-    const result = await runCommand(this.commands.list, [])
+    this.listing = this.list(this.commands.list)
+  }
+
+  private async list(command: string): Promise<Set<string> | undefined> {
+    const result = await runCommand(command, [])
     if (result instanceof Error || result.code !== 0) {
       logger.warn(`${failure('Session list command', result).message}; restoring every new conversation`)
-      return
+      return undefined
     }
-    this.listed = new Set(
+    const listed = new Set(
       result.stdout
         .toString('utf8')
         .split('\n')
         .map((line) => line.trim())
         .filter(Boolean),
     )
-    logger.log(`Session store lists ${this.listed.size} conversation(s)`)
+    logger.log(`Session store lists ${listed.size} conversation(s)`)
+    return listed
   }
 
   /**
@@ -92,7 +103,10 @@ export class SessionStore {
    */
   async restore(conversation: string, file: string): Promise<boolean | Error> {
     if (!this.commands.restore) return false
-    if (this.listed && !this.listed.has(conversation)) return false
+    if (this.listing) {
+      const listed = await this.listing
+      if (listed && !listed.has(conversation)) return false
+    }
     const result = await runCommand(this.commands.restore, [conversation])
     if (!(result instanceof Error) && result.code === EXIT_NOT_STORED) return false
     if (result instanceof Error || result.code !== 0) return failure(`Session restore command for ${conversation}`, result)

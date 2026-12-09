@@ -56,7 +56,7 @@ cli
   .option('--no-approve', "Ignore project-local files in every session, as Pi's --no-approve")
   .option('--session-restore-command <cmd>', 'Shell command that writes a stored session to stdout; the conversation ID is appended. Exit 3: none stored')
   .option('--session-save-command <cmd>', 'Shell command that stores the session read from stdin; the conversation ID is appended')
-  .option('--session-list-command <cmd>', 'Shell command that prints every stored conversation ID, one per line; run once at startup')
+  .option('--session-list-command <cmd>', 'Shell command that prints every stored conversation ID, one per line; runs once in the background at startup and a restore waits for it')
   .action(async (options) => {
     const socket = options.socket ? String(options.socket) : ''
     const sessionDir = options.sessionDir ? String(options.sessionDir) : ''

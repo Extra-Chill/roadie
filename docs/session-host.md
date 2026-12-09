@@ -40,7 +40,7 @@ roadie sessions serve --socket <path> --session-dir <dir> --cwd <dir> \
 | `--no-approve` | Ignore the project's trust-gated local files in every session. Same meaning as Pi's `--no-approve`. Pass at most one of the two flags. |
 | `--session-restore-command` | The session store's restore command. See [Session store](#session-store). |
 | `--session-save-command` | The session store's save command. |
-| `--session-list-command` | The session store's list command, run once at startup. It needs `--session-restore-command`. |
+| `--session-list-command` | The session store's list command, run once in the background at startup; a restore waits for it. It needs `--session-restore-command`. |
 
 The host loads no Roadie plugins (`ROADIE_PLUGINS` is ignored) and no bot
 config: it resolves no agent backend, opens no bot database and reads nothing
@@ -293,7 +293,8 @@ conversation survives the machine being replaced. It's configured as three
 shell commands; wp-coding-agents' store is
 `wp coding-agents session pull|push|list`. Each command runs as
 `/bin/sh -c '<command> "$1"' sh <conversation>`, so the conversation ID is
-appended as its last argument. list runs without it. Without
+appended as its last argument; a command that uses `$1` itself isn't
+appended to. list runs without it. Without
 `--session-restore-command` and `--session-save-command`, the host keeps only
 its local files.
 
@@ -308,8 +309,9 @@ its local files.
   (a temporary file, then a rename). Exit `3`, or empty output, starts a new
   conversation. Any other failure ends the turn with `error` before anything
   is sent to the model.
-- **List** runs once at startup. A conversation it didn't print skips
-  restore. If list fails, the host logs it and restores every new
+- **List** runs once, in the background, at startup: the host answers
+  before it finishes, and a restore waits for it. A conversation it didn't
+  print skips restore. If list fails, the host logs it and restores every new
   conversation.
 - **Save** runs after every turn that wrote to the session file, whatever its
   status. It runs in the background after the `turn_result` is written, so it
