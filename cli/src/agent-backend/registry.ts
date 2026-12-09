@@ -45,13 +45,16 @@ export function checkPiVersion(bin: string, run: (bin: string) => string = (b) =
   return output
 }
 let piPool: (PiPoolHandle & { agentDir: string }) | undefined
+let piPoolModel: string | undefined
 
 /**
  * Bill Pi channels to the credential pools (call before resolveAgentBackendProvider,
  * once the pool proxy is running). Without it Pi uses its own credentials.
  */
-export function setPiPool(pool: PiPoolHandle & { agentDir: string }): void {
+export function setPiPool({ model, ...pool }: PiPoolHandle & { agentDir: string; model?: string }): void {
   piPool = pool
+  // The pool's default rotation when ROADIE_PI_MODEL names one it does not serve.
+  piPoolModel = model
 }
 
 type PiPoolHandle = NonNullable<ConstructorParameters<typeof PiBackendProvider>[0]['pool']>
@@ -102,7 +105,7 @@ export function resolvePiAgentDir({ pool = piPool, env = process.env, dataDir }:
 
 function buildPiProvider(): PiBackendProvider {
   const agent = resolvePiAgentDir()
-  const model = process.env['ROADIE_PI_MODEL'] || piSettingsDefaultModel(agent.agentDir)
+  const model = piPoolModel || process.env['ROADIE_PI_MODEL'] || piSettingsDefaultModel(agent.agentDir)
   // Opt-in shell isolation (--isolate-shells): Pi's bash tool goes through
   // the isolated-shell wrapper, and Pi only takes a shell through
   // `shellPath` in a Roadie-owned agent dir (the pools'). Without that dir the
