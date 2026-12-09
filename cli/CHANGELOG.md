@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.101.0] - 2026-12-09
+
+### Added
+- standalone pool host bundle and externally refreshed OAuth accounts
+
 ## [0.100.2] - 2026-12-08
 
 ### Fixed
