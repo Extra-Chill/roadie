@@ -87,6 +87,18 @@ export type PoolState = {
   cooldowns: Record<string, number>
   /** account id -> epoch ms of the last dispatch */
   lastUsed: Record<string, number>
+  /**
+   * account id -> epoch ms of its last permanent OAuth refresh failure. The
+   * account needs a re-login while its stored access token is no newer than
+   * that failure (see needsRelogin).
+   */
+  refreshFailed: Record<string, number>
+}
+
+/** An OAuth account whose refresh was rejected and that has not been signed in again since. */
+export function needsRelogin({ account, state }: { account: PoolAccount; state: PoolState }): boolean {
+  const failedAt = state.refreshFailed[account.id]
+  return account.type === 'oauth' && typeof failedAt === 'number' && account.expires <= failedAt + 60_000
 }
 
 type AccountsFile = { accounts: PoolAccount[] }
@@ -97,8 +109,6 @@ export type PoolRotation = {
   hidden?: boolean
 }
 export type PoolRotations = Record<string, PoolRotation>
-
-const EMPTY_POOL_STATE: PoolState = { cooldowns: {}, lastUsed: {} }
 
 export function isValidPoolId(poolId: string): boolean {
   return POOL_ID_PATTERN.test(poolId)
@@ -262,11 +272,8 @@ function readStateFile({ dataDir, poolId }: { dataDir: string; poolId: string })
   const file = readJsonFile<Partial<PoolState>>(
     path.join(getPoolDir({ dataDir, poolId }), 'state.json'),
   )
-  if (!file) return { ...EMPTY_POOL_STATE, cooldowns: {}, lastUsed: {} }
-  return {
-    cooldowns: file.cooldowns && typeof file.cooldowns === 'object' ? file.cooldowns : {},
-    lastUsed: file.lastUsed && typeof file.lastUsed === 'object' ? file.lastUsed : {},
-  }
+  const map = (value: unknown) => (value && typeof value === 'object' ? value as Record<string, number> : {})
+  return { cooldowns: map(file?.cooldowns), lastUsed: map(file?.lastUsed), refreshFailed: map(file?.refreshFailed) }
 }
 
 function readRotationFile({ dataDir, poolId }: { dataDir: string; poolId: string }): PoolRotations {
@@ -643,9 +650,10 @@ export async function removePoolAccount({
     const state = readStateFile({ dataDir, poolId })
     const { [accountId]: _cooldown, ...cooldowns } = state.cooldowns
     const { [accountId]: _lastUsed, ...lastUsed } = state.lastUsed
+    const { [accountId]: _refreshFailed, ...refreshFailed } = state.refreshFailed
     atomicWriteFileSync({
       filePath: path.join(getPoolDir({ dataDir, poolId }), 'state.json'),
-      data: JSON.stringify({ cooldowns, lastUsed }, null, 2),
+      data: JSON.stringify({ cooldowns, lastUsed, refreshFailed }, null, 2),
     })
     return true
   })
@@ -715,17 +723,24 @@ export function markCooldownLocked({
   poolId,
   accountId,
   untilMs,
+  refreshFailedAt,
 }: {
   dataDir: string
   poolId: string
   accountId: string
   untilMs: number
+  /** Set on a permanent OAuth refresh failure: records it for needsRelogin. */
+  refreshFailedAt?: number
 }): true | Error {
   const state = readStateFile({ dataDir, poolId })
   atomicWriteFileSync({
     filePath: path.join(getPoolDir({ dataDir, poolId }), 'state.json'),
     data: JSON.stringify(
-      { cooldowns: { ...state.cooldowns, [accountId]: untilMs }, lastUsed: state.lastUsed },
+      {
+        ...state,
+        cooldowns: { ...state.cooldowns, [accountId]: untilMs },
+        ...(refreshFailedAt !== undefined && { refreshFailed: { ...state.refreshFailed, [accountId]: refreshFailedAt } }),
+      },
       null,
       2,
     ),
@@ -769,7 +784,7 @@ export async function markUsed({
     atomicWriteFileSync({
       filePath: path.join(getPoolDir({ dataDir, poolId }), 'state.json'),
       data: JSON.stringify(
-        { cooldowns: state.cooldowns, lastUsed: { ...state.lastUsed, [accountId]: now } },
+        { ...state, lastUsed: { ...state.lastUsed, [accountId]: now } },
         null,
         2,
       ),

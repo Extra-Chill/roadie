@@ -26,7 +26,10 @@ import zlib from 'node:zlib'
 import { stream as piStream } from '@earendil-works/pi-ai/compat'
 import type { Api, Model } from '@earendil-works/pi-ai'
 import { accountServesProvider, markCooldown, parseRotationEntry, type PoolCandidate } from './router.js'
-import { isExpiredExternallyRefreshed, markUsed, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount } from './store.js'
+import { isExpiredExternallyRefreshed, markUsed, needsRelogin, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount, type PoolState } from './store.js'
+import { latestCapacity, planResetAt, type AccountCapacity } from './capacity.js'
+import { accountDisplayName } from './pool-usage-format.js'
+import { isPermanentRefreshFailure } from './adapters/anthropic-oauth.js'
 import { CODEX_RESPONSES_BASE_URL } from './adapters/openai-codex-oauth.js'
 import { XAI_API_BASE_URL } from './adapters/xai-oauth.js'
 import { clearSessionRoute, setSessionRoute } from './routes.js'
@@ -88,45 +91,96 @@ export function poolCatalog({ dataDir, poolIds }: { dataDir: string; poolIds: st
   return { rotations, adaptiveRotations: adaptiveAnthropicRotations({ dataDir, poolIds, rotations: Object.keys(rotations) }) }
 }
 
+/** Where one account stands when a pool list runs dry. */
+type AccountStanding = { provider: string; label: string; kind: 'plan' | 'cooling' | 'relogin' | 'expired' | 'available'; until?: number }
+
+function accountStanding({ account, state, capacity, now }: {
+  account: PoolAccount
+  state: PoolState | Error
+  capacity: AccountCapacity | undefined
+  now: number
+}): AccountStanding {
+  const base = { provider: account.provider, label: capacity?.label ?? accountDisplayName(account) }
+  if (!(state instanceof Error) && needsRelogin({ account, state })) return { ...base, kind: 'relogin' }
+  if (isExpiredExternallyRefreshed({ account, now })) return { ...base, kind: 'expired' }
+  const plan = planResetAt({ capacity, now })
+  if (plan !== undefined) return { ...base, kind: 'plan', until: plan }
+  const cooldown = state instanceof Error ? undefined : state.cooldowns[account.id]
+  if (typeof cooldown === 'number' && cooldown > now) return { ...base, kind: 'cooling', until: cooldown }
+  return { ...base, kind: 'available' }
+}
+
+const iso = (ms: number) => new Date(ms).toISOString()
+
+function describeAccount(standing: AccountStanding): string {
+  const state = {
+    plan: () => `plan limit, resets ${iso(standing.until!)}`,
+    cooling: () => `rate limited until ${iso(standing.until!)}`,
+    relogin: () => 'needs re-login',
+    expired: () => 'access token expired; import a fresh one (externally refreshed)',
+    available: () => 'available',
+  }[standing.kind]
+  return `${standing.label}: ${state()}`
+}
+
+/** e.g. `openai-codex: 2 exhausted until 2026-12-10T07:27:00.000Z, 1 needs re-login`. */
+function describeProvider(provider: string, standings: AccountStanding[]): string {
+  const kinds = [
+    ['plan', 'exhausted until'],
+    ['cooling', 'rate limited until'],
+    ['relogin', 'need re-login'],
+    ['expired', 'expired'],
+    ['available', 'available'],
+  ] as const
+  const parts = kinds.flatMap(([kind, text]) => {
+    const matching = standings.filter((standing) => standing.kind === kind)
+    if (!matching.length) return []
+    const soonest = Math.min(...matching.map((standing) => standing.until ?? Infinity))
+    return [`${matching.length} ${text}${Number.isFinite(soonest) ? ` ${iso(soonest)}` : ''}`]
+  })
+  return `${provider}: ${parts.join(', ')}`
+}
+
 /**
- * Why a pool list ran dry, from pool state alone (#509): per-provider counts
- * of the accounts the rotation can use (every account when the rotation is
- * missing) and the soonest cooldown expiry among them, ISO UTC.
- * e.g. `anthropic: 4 accounts; next reset 2026-05-01T18:42:00.000Z`.
- * Expired externally refreshed accounts are named, since only a fresh
- * imported access token brings them back.
+ * Why a pool list ran dry (#532), from pool state and the last capacity
+ * report: each account the rotation can use (every account when the
+ * rotation is missing) by label with its state, the soonest reset among the
+ * rate-limited ones (a plan reset from the capacity windows, else the 429
+ * cooldown; refresh-failed accounts never reset on their own and are left
+ * out), and the other providers in the pools by state. Status 429 when some
+ * account is only rate limited, else 401.
  */
-export function poolExhaustionDetail({ dataDir, poolIds, rotationName, now }: {
+export function poolExhaustion({ dataDir, poolIds, rotationName, now }: {
   dataDir: string
   poolIds: string[]
   rotationName: string
   now: number
-}): string {
-  const counts = new Map<string, number>()
-  let soonest: number | undefined
-  const expired: string[] = []
+}): { status: 429 | 401; detail: string } {
+  const relevant: AccountStanding[] = []
+  const others: AccountStanding[] = []
   for (const poolId of poolIds) {
     const accounts = readPoolAccounts({ dataDir, poolId })
     if (accounts instanceof Error) continue
     const rotations = readPoolRotations({ dataDir, poolId })
     const providers = (rotations instanceof Error ? [] : rotations[rotationName] ?? [])
       .flatMap((entry) => parseRotationEntry(entry)?.provider ?? [])
-    const relevant = providers.length
-      ? accounts.filter((account) => providers.some((provider) => accountServesProvider({ account, provider }) !== null))
-      : accounts
     const state = readPoolState({ dataDir, poolId })
-    for (const account of relevant) {
-      counts.set(account.provider, (counts.get(account.provider) ?? 0) + 1)
-      const until = state instanceof Error ? undefined : state.cooldowns[account.id]
-      if (typeof until === 'number' && until > now && (soonest === undefined || until < soonest)) soonest = until
-      if (account.type === 'oauth' && isExpiredExternallyRefreshed({ account, now })) {
-        expired.push(`${account.provider} account ${account.id} expired ${new Date(account.expires).toISOString()} and is externally refreshed`)
-      }
+    const capacities = latestCapacity({ dataDir, poolId })
+    for (const account of accounts) {
+      const standing = accountStanding({ account, state, capacity: capacities.get(account.id), now })
+      const serves = !providers.length || providers.some((provider) => accountServesProvider({ account, provider }) !== null)
+      ;(serves ? relevant : others).push(standing)
     }
   }
-  const summary = [...counts].map(([provider, count]) => `${provider}: ${count} account${count === 1 ? '' : 's'}`).join(', ') || 'no accounts'
-  const reset = soonest === undefined ? 'no known reset' : `next reset ${new Date(soonest).toISOString()}`
-  return [summary, reset, ...expired].join('; ')
+  const resets = relevant.flatMap((standing) => standing.kind === 'plan' || standing.kind === 'cooling' ? [standing.until!] : [])
+  const otherProviders = [...new Set(others.map((standing) => standing.provider))]
+    .map((provider) => describeProvider(provider, others.filter((standing) => standing.provider === provider)))
+  const detail = [
+    ...(relevant.length ? relevant.map(describeAccount) : ['no accounts']),
+    resets.length ? `next reset ${iso(Math.min(...resets))}` : 'no known reset',
+    ...(otherProviders.length ? [`other providers: ${otherProviders.join(', ')}`] : []),
+  ].join('; ')
+  return { status: resets.length ? 429 : 401, detail }
 }
 
 /** Pool provider id for ChatGPT (Codex) subscription accounts. */
@@ -323,21 +377,24 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     const timestamp = now()
     const candidates = resolvePoolListCandidates({ poolIds, dataDir: options.dataDir, rotationName, now: timestamp })
       .flatMap((resolution) => resolution.candidates)
+    const exhausted = () => {
+      const { status, detail } = poolExhaustion({ dataDir: options.dataDir, poolIds, rotationName, now: now() })
+      errorResponse(res, status, `no usable account in pools ${poolIds.join(',')} for ${rotationName} (${detail})`)
+    }
     if (candidates.length === 0) {
-      const detail = poolExhaustionDetail({ dataDir: options.dataDir, poolIds, rotationName, now: timestamp })
-      errorResponse(res, 401, `no usable account in pools ${poolIds.join(',')} for ${rotationName} (${detail})`)
+      exhausted()
       return
     }
     const held = heldCandidate({ sessionId, rotationName, candidates, dataDir: options.dataDir, now: timestamp })
     const ordered = held ? [held, ...candidates.filter((candidate) => candidate !== held)] : candidates
     // Translated candidates share one parse of the request.
     let translated: TranslatedRequest | undefined
-    let rateLimited = false
     let firstError: string | undefined
     for (const candidate of ordered) {
       const account = await ensureFreshOAuthAccount({ dataDir: options.dataDir, poolId: candidate.poolId, account: candidate.account, now: timestamp, fetchImpl })
       if (account instanceof Error) {
-        firstError ??= account.message
+        // A rejected refresh is pool state (needs re-login), not this request's error.
+        if (!isPermanentRefreshFailure(account)) firstError ??= account.message
         continue
       }
       const pin = async () => {
@@ -367,12 +424,12 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
         (attempt.status === 403 && /personal-team-blocked:spending-limit/i.test(attempt.message))
       )
       if (attempt.status === 429 || xaiExhausted) {
-        rateLimited = true
+        const capacity = latestCapacity({ dataDir: options.dataDir, poolId: candidate.poolId }).get(candidate.account.id)
         await markCooldown({
           dataDir: options.dataDir,
           poolId: candidate.poolId,
           accountId: candidate.account.id,
-          untilMs: cooldownUntilFromRetryAfter({ retryAfter: attempt.retryAfter ?? null, now: timestamp }),
+          untilMs: cooldownUntilFromRetryAfter({ retryAfter: attempt.retryAfter ?? null, now: timestamp, planResetAt: planResetAt({ capacity, now: timestamp }) }),
         }).catch(() => {})
         continue
       }
@@ -382,12 +439,11 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
         return
       }
     }
-    if (rateLimited && firstError === undefined) {
-      const detail = poolExhaustionDetail({ dataDir: options.dataDir, poolIds, rotationName, now: now() })
-      errorResponse(res, 429, `every account in pools ${poolIds.join(',')} is rate limited (${detail})`)
+    if (firstError === undefined) {
+      exhausted()
       return
     }
-    errorResponse(res, 502, firstError ?? 'no candidate answered')
+    errorResponse(res, 502, firstError)
   }
 
   /** An Anthropic candidate: the request goes upstream as is, with the account's auth. */

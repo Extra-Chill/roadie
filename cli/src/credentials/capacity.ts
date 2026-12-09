@@ -172,6 +172,27 @@ function accountReset(account: AccountCapacity): string | null {
   if (windows.length) return windows.map((entry) => entry.reset_at).filter((value): value is string => !!value).sort().pop() || null
   return [...account.windows].sort((a, b) => b.used_percent - a.used_percent)[0]?.reset_at || null
 }
+/**
+ * Each account's capacity from the pool's last usage report (usage.jsonl), by
+ * account id: the same record `credentials usage` showed. Empty when the pool
+ * was never measured.
+ */
+export function latestCapacity({ dataDir, poolId }: { dataDir: string; poolId: string }): Map<string, AccountCapacity> {
+  try {
+    const lines = fs.readFileSync(path.join(getPoolDir({ dataDir, poolId }), 'usage.jsonl'), 'utf8').trim().split('\n')
+    const accounts = record(JSON.parse(lines.at(-1) ?? '{}')).accounts
+    return new Map((Array.isArray(accounts) ? accounts as AccountCapacity[] : []).map((account) => [account.id, account]))
+  } catch {
+    return new Map()
+  }
+}
+
+/** Epoch ms an exhausted account's plan limit resets, when still ahead of `now`. */
+export function planResetAt({ capacity, now }: { capacity: AccountCapacity | undefined; now: number }): number | undefined {
+  if (capacity?.state !== 'exhausted') return undefined
+  const reset = Date.parse(accountReset(capacity) ?? '')
+  return reset > now ? reset : undefined
+}
 const remaining = (account: AccountCapacity): number => account.state === 'exhausted' ? 0 : Math.max(0, 100 - Math.max(...account.windows.map((entry) => entry.used_percent)))
 
 /** Public local report. Refreshes each account under the store lock, never the router's selected account. */
