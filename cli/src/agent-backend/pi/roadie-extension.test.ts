@@ -13,6 +13,7 @@ import {
   BUILTIN_RECONNECT_TIMING,
   FORM_TITLE,
   MAX_FORM_ROUNDS,
+  MCP_REFRESH_TITLE,
   ROADIE_INJECTION_GUARD_DIR_ENV,
   injectionGuardBlockedOutput,
   injectionGuardBuildUserMessage,
@@ -26,6 +27,7 @@ import {
   runNativeToolCall,
   type NativeToolAsk,
 } from './roadie-extension.js'
+import { personMcpAccessFingerprint } from '../../person-mcp-name.js'
 import type { NativeCallContinuation, NativeCallResult } from './mcp-native.js'
 
 describe('shared Pi spill hints', () => {
@@ -203,13 +205,15 @@ describe('person MCP token rotation between turns', () => {
       const registrations = registerTool.mock.calls.length
       const requests = fetchMock.mock.calls.length
       writeConfig('B')
+      // Roadie rewrites the config before it queues a steer; no new run needed.
+      await expect(call()).resolves.toMatchObject({ content: [{ text: 'found' }] })
       await turn()
-      expect(fetchMock).toHaveBeenCalledTimes(requests)
+      expect(fetchMock).toHaveBeenCalledTimes(requests + 1)
       expect(registerTool).toHaveBeenCalledTimes(registrations)
       expect(tools.get(toolName)).toBe(originalTool)
       expect(unregisterMcpServer).not.toHaveBeenCalled()
       await expect(call()).resolves.toMatchObject({ content: [{ text: 'found' }] })
-      expect(calls).toEqual(['Bearer A', 'Bearer B'])
+      expect(calls).toEqual(['Bearer A', 'Bearer B', 'Bearer B'])
 
       // A changed endpoint does need discovery and a fresh tool definition;
       // the awaited turn hook must finish registration before the first call.
@@ -217,13 +221,68 @@ describe('person MCP token rotation between turns', () => {
       await turn()
       expect(tools.get(toolName)).not.toBe(originalTool)
       await expect(call()).resolves.toMatchObject({ content: [{ text: 'found' }] })
-      expect(calls).toEqual(['Bearer A', 'Bearer B', 'Bearer C'])
+      expect(calls).toEqual(['Bearer A', 'Bearer B', 'Bearer B', 'Bearer C'])
     } finally {
       vi.unstubAllGlobals()
       vi.unstubAllEnvs()
       fs.rmSync(directory, { recursive: true, force: true })
     }
   })
+})
+
+test.each(['success', 'second 401', 'transient refresh', 'reconnect'] as const)('native MCP tool 401: %s', async (outcome) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-mcp-401-'))
+  const file = path.join(directory, 'mcp.json')
+  const server = 'rpm_abc123def456_extrachill'
+  const toolName = nativeMcpToolName(server, 'search')
+  const reconnect = 'Tell the person to run /connect.'
+  const write = (access: string, unavailable?: string) => fs.writeFileSync(file, JSON.stringify({
+    [server]: { url: 'https://example.com/mcp', headers: { Authorization: `Bearer ${access}` }, enabled: true, unavailable },
+  }))
+  const calls: Array<{ auth?: string; params: unknown }> = []
+  vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
+    const { method, params } = JSON.parse(String(init.body))
+    if (method === 'tools/call') {
+      const auth = (init.headers as Record<string, string>).Authorization
+      calls.push({ auth, params })
+      if (auth === 'Bearer old-token' || outcome === 'second 401') return new Response(null, { status: 401 })
+    }
+    const result = method === 'server/discover' ? { supportedVersions: ['2026-07-28'] }
+      : method === 'tools/list' ? { tools: [{ name: 'search' }] }
+      : { content: [{ type: 'text', text: 'found' }] }
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }))
+  })
+  vi.stubEnv('ROADIE_PI_MCP_FILE', file)
+  try {
+    write('old-token')
+    let start!: (event: { systemPrompt: string }) => Promise<unknown>
+    type Tool = { name: string; execute: (...args: unknown[]) => Promise<unknown> }
+    const tools = new Map<string, Tool>()
+    roadieExtension({
+      on: (event: string, handler: typeof start) => { if (event === 'before_agent_start') start = handler },
+      getAllTools: () => [...tools.values()],
+      registerTool: (tool: Tool) => tools.set(tool.name, tool),
+    } as unknown as Parameters<typeof roadieExtension>[0])
+    await start({ systemPrompt: '' })
+    const input = vi.fn(async () => {
+      if (outcome === 'reconnect') write('', reconnect)
+      else if (outcome !== 'transient refresh') write('new-token')
+      return outcome === 'transient refresh' ? undefined : 'ready'
+    })
+    const result = tools.get(toolName)!.execute('call', { q: 'example' }, undefined, undefined, { ui: { input } })
+    if (outcome === 'success') await expect(result).resolves.toMatchObject({ content: [{ text: 'found' }] })
+    else await expect(result).rejects.toThrow(outcome === 'reconnect' ? reconnect : /^tools\/call failed with HTTP 401$/)
+    expect(input).toHaveBeenCalledExactlyOnceWith(MCP_REFRESH_TITLE, JSON.stringify({
+      server, rejectedAccessFingerprint: personMcpAccessFingerprint('old-token'),
+    }), { signal: undefined })
+    const retried = outcome === 'success' || outcome === 'second 401'
+    expect(calls.map(({ auth }) => auth)).toEqual(retried ? ['Bearer old-token', 'Bearer new-token'] : ['Bearer old-token'])
+    if (retried) expect(calls[1]?.params).toEqual(calls[0]?.params)
+  } finally {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 describe('person MCP server with an expired connection', () => {
@@ -297,7 +356,8 @@ describe('person MCP token rotation on the built-in client (#490)', () => {
   // Pi's built-in MCP, as it behaves: a re-registered config is handled
   // asynchronously, hiding the server's tools until the new connection lists them.
   function fakeBuiltinPi(reconnectMs: number) {
-    const handlers = new Map<string, (event: { systemPrompt: string }) => Promise<unknown>>()
+    type HookEvent = { systemPrompt?: string; streamingBehavior?: 'steer' }
+    const handlers = new Map<string, (event: HookEvent) => Promise<unknown>>()
     const exposure = new Map<string, string>()
     const configs: Array<Record<string, unknown>> = []
     const registerMcpServer = vi.fn((name: string, config: Record<string, unknown>) => {
@@ -310,15 +370,16 @@ describe('person MCP token rotation on the built-in client (#490)', () => {
       }, 0)
     })
     const pi = {
-      on: (name: string, handler: (event: { systemPrompt: string }) => Promise<unknown>) => handlers.set(name, handler),
+      on: (name: string, handler: (event: HookEvent) => Promise<unknown>) => handlers.set(name, handler),
       getAllTools: () => [...exposure].map(([name, value]) => ({ name, exposure: value })),
       registerTool: vi.fn(),
       registerMcpServer,
       unregisterMcpServer: vi.fn(),
     }
     const turn = () => handlers.get('before_agent_start')!({ systemPrompt: '' })
+    const steer = () => handlers.get('input')!({ streamingBehavior: 'steer' })
     const visible = () => pi.getAllTools().filter((tool) => tool.exposure !== 'hidden').map((tool) => tool.name)
-    return { pi, turn, visible, configs, registerMcpServer }
+    return { pi, turn, steer, visible, configs, registerMcpServer }
   }
 
   test('a rotated token reconnects before the run starts and does not rediscover', async () => {
@@ -339,19 +400,19 @@ describe('person MCP token rotation on the built-in client (#490)', () => {
     vi.stubGlobal('fetch', fetchMock)
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      const { pi, turn, visible, configs, registerMcpServer } = fakeBuiltinPi(120)
+      const { pi, turn, steer, visible, configs, registerMcpServer } = fakeBuiltinPi(120)
       writeConfig('A')
       roadieExtension(pi as unknown as Parameters<typeof roadieExtension>[0])
       await turn()
       await vi.waitFor(() => expect(visible()).toEqual([toolName]))
       expect(discovers).toEqual(['https://example.com/mcp'])
 
-      for (const token of ['B', 'C']) {
-        writeConfig(token)
-        await turn()
-        // The run starts only once the reconnected tools are callable again.
-        expect(visible()).toEqual([toolName])
-      }
+      writeConfig('B')
+      await turn()
+      expect(visible()).toEqual([toolName])
+      writeConfig('C')
+      expect(await steer()).toEqual({ action: 'continue' })
+      expect(visible()).toEqual([toolName])
       expect(configs.map((config) => (config.headers as Record<string, string>).Authorization)).toEqual(['Bearer A', 'Bearer B', 'Bearer C'])
       expect(pi.unregisterMcpServer).not.toHaveBeenCalled()
       expect(discovers).toEqual(['https://example.com/mcp'])

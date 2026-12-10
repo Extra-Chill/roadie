@@ -43,6 +43,7 @@ import {
   callTool,
   discoverServer,
   listTools,
+  NativeMcpHttpError,
   parseFormSchema,
   supportsNativeProtocol,
   type NativeCallContinuation,
@@ -50,13 +51,15 @@ import {
   type NativeFormAnswer,
 } from './mcp-native.js'
 import { cleanMessageToolCalls } from './text-tool-calls.js'
-import { deniedToolReason, displayServerName, isPersonMcpServerName, mcpToolName } from '../../person-mcp-name.js'
+import { deniedToolReason, displayServerName, isPersonMcpServerName, mcpToolName, personMcpAccessFingerprint } from '../../person-mcp-name.js'
 
 export const ROADIE_PERMISSION_TITLE = 'roadie:permission'
 export const ROADIE_TOOL_TITLE = 'roadie:tool'
 export const ROADIE_QUESTION_TITLE = 'roadie:question'
 /** MCP form elicitation (form.asked); answered only by the asking person. */
 export const FORM_TITLE = 'roadie:form'
+/** Ask Roadie to refresh a person MCP bearer rejected by a tool request. */
+export const MCP_REFRESH_TITLE = 'roadie:mcp-refresh'
 /** Command the backend prompts with to record a message without a turn. */
 export const ROADIE_APPEND_COMMAND = 'roadie:append'
 /** customType marking the messages that command records (./events.ts maps them to user messages). */
@@ -189,6 +192,7 @@ type ExtensionApi = {
     exposure?: string
     execute(callId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: Context): Promise<ToolOutput>
   }): void
+  on(event: 'input', handler: (event: { streamingBehavior?: 'steer' | 'followUp' }) => Promise<{ action: 'continue' }>): void
   on(event: 'before_agent_start', handler: (event: { systemPrompt: string }) => Promise<{ systemPrompt?: string } | undefined>): void
   on(event: 'tool_call', handler: (event: ToolCallEvent, ctx: Context) => Promise<{ block: true; reason: string } | undefined>): void
   on(event: 'tool_result', handler: (event: ToolResultEvent, ctx: ToolResultContext) => Promise<{ content: ContentPart[] } | undefined>): void
@@ -231,15 +235,19 @@ async function syncMcpServers(pi: ExtensionApi, registered: Map<string, string>,
 }
 let syncChain: Promise<void> = Promise.resolve()
 
+function readMcpServers(file: string): Record<string, McpServerConfig> | undefined {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
 async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, string>, native: Map<string, NativeRegistration>, noNative: Set<string>): Promise<void> {
   const file = process.env['ROADIE_PI_MCP_FILE']
   if (!file) return
-  let servers: Record<string, McpServerConfig> = {}
-  try {
-    servers = JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    return
-  }
+  const servers = readMcpServers(file)
+  if (!servers) return
   const version = process.env['ROADIE_VERSION'] || '0.0.0'
   // Remember the tool names each person server exposed, so the tools can still
   // answer (with the reason) when the server later becomes unavailable, even in
@@ -268,9 +276,8 @@ async function syncMcpServersOnce(pi: ExtensionApi, registered: Map<string, stri
     const candidate = nativeCandidate(name, config)
     const existing = native.get(name)
     if (candidate && existing?.url === candidate.url) {
-      // Executing tools read this shared object: rotating credentials must not
-      // withdraw tools or rediscover the server between turns.
-      existing.headers = candidate.headers
+      // Native calls read the current file; rotating credentials does not
+      // withdraw tools or rediscover the server.
       existing.configKey = key
       continue
     }
@@ -425,10 +432,10 @@ function registerUnavailableServer(pi: ExtensionApi, input: {
       },
     })
   }
-  native.set(name, { configKey, tools, url: UNAVAILABLE_URL, headers: {} })
+  native.set(name, { configKey, tools, url: UNAVAILABLE_URL })
 }
 
-type NativeRegistration = { configKey: string; tools: string[]; url: string; headers: Record<string, string> }
+type NativeRegistration = { configKey: string; tools: string[]; url: string }
 
 /** Person-scoped remote servers are the native client's slice-1 targets. */
 function nativeCandidate(name: string, config: McpServerConfig): { url: string; headers: Record<string, string> } | undefined {
@@ -468,7 +475,7 @@ async function registerNativeServer(pi: ExtensionApi, input: {
   // a registered MCP server overrides nothing here, so drop it first.
   if (input.replaceBuiltin) pi.unregisterMcpServer?.(name)
   const names: string[] = []
-  const registration: NativeRegistration = { configKey, tools: names, url, headers }
+  const registration: NativeRegistration = { configKey, tools: names, url }
   for (const tool of tools) {
     const toolName = nativeMcpToolName(name, tool.name)
     names.push(toolName)
@@ -478,11 +485,36 @@ async function registerNativeServer(pi: ExtensionApi, input: {
       description: tool.description ?? tool.name,
       parameters: tool.inputSchema ?? { type: 'object', properties: {} },
       async execute(_callId, params, signal, _onUpdate, ctx) {
+        let triedRefresh = false
+        const currentHeaders = () => {
+          const file = process.env['ROADIE_PI_MCP_FILE']
+          const config = file && readMcpServers(file)?.[name]
+          if (!config || config.enabled === false || config.url !== url) return new Error('MCP server registration changed')
+          if (config.unavailable) return new Error(config.unavailable)
+          return config.headers ?? new Error('MCP server has no configured headers')
+        }
         const outcome = await runNativeToolCall({
           server: name,
           tool: tool.name,
           args: (params ?? {}) as Record<string, unknown>,
-          call: (args, continuation) => callTool({ url, headers: registration.headers, version, tool: tool.name, args, continuation, signal }),
+          call: async (args, continuation) => {
+            const current = currentHeaders()
+            if (current instanceof Error) return current
+            const send = (headers: Record<string, string>) => callTool({ url, headers, version, tool: tool.name, args, continuation, signal })
+            const result = await send(current)
+            const bearer = current.Authorization
+            if (!(result instanceof NativeMcpHttpError) || result.status !== 401 || triedRefresh || signal?.aborted || !bearer?.startsWith('Bearer ')) return result
+            triedRefresh = true
+            const ready = await ctx.ui.input(MCP_REFRESH_TITLE, JSON.stringify({
+              server: name,
+              rejectedAccessFingerprint: personMcpAccessFingerprint(bearer.slice('Bearer '.length)),
+            }), { signal })
+            if (ready !== 'ready' || signal?.aborted) return result
+            const updated = currentHeaders()
+            if (updated instanceof Error) return updated
+            // Retry the rejected request, not the whole tool/form flow.
+            return updated.Authorization ? send(updated) : result
+          },
           ask: async (payload) => {
             const answer = await ctx.ui.input(FORM_TITLE, JSON.stringify(payload), { signal })
             if (answer === undefined) return undefined
@@ -1122,6 +1154,12 @@ export default function roadieExtension(pi: ExtensionApi) {
       },
     })
   }
+
+  pi.on('input', async (event) => {
+    // A steer joins an existing run, so before_agent_start won't apply its config.
+    if (event.streamingBehavior) await syncMcpServers(pi, mcpServers, nativeServers, noNativeUrls)
+    return { action: 'continue' }
+  })
 
   pi.on('before_agent_start', async (event) => {
     await syncMcpServers(pi, mcpServers, nativeServers, noNativeUrls)

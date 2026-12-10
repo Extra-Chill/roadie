@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'vitest'
 import {
   MCP_PROTOCOL_VERSION,
+  NativeMcpHttpError,
   buildFormAnswer,
   buildRequestHeaders,
   buildRequestMeta,
@@ -73,6 +74,15 @@ describe('request envelope', () => {
     await listTools({ url: 'https://mcp.example.com/v2', headers: HEADERS, version: '1.0.0', fetchImpl })
     expect(JSON.stringify(requests[0]?.body)).not.toContain('secret-token')
   })
+})
+
+test('a tool call preserves the actual HTTP status for auth recovery', async () => {
+  const result = await callTool({
+    url: 'https://mcp.example.com/v2', headers: HEADERS, version: '1.0.0', tool: 'search', args: {},
+    fetchImpl: async () => new Response(null, { status: 401 }),
+  })
+  expect(result).toBeInstanceOf(NativeMcpHttpError)
+  expect(result).toMatchObject({ status: 401, message: 'tools/call failed with HTTP 401' })
 })
 
 describe('discover fallback', () => {
