@@ -4,12 +4,14 @@
 // - roadie_sleep: persist a wake time so the session can sleep hours or days
 // - roadie_user_lookup: find guild members' mention IDs without a shell
 // - roadie_thread_lookup: find channels and threads by name without a shell
+// - roadie_thread_messages: read the session's own Discord thread
 //
 // IPC tools talk to the bot via SQLite rows; sleep writes session_sleeps.
 // Pi forwards each call to the bot process (./agent-backend/pi/backend.ts).
 
 import dedent from 'string-dedent'
 import { z } from 'zod'
+import type { DiscordReadMessage } from './discord-channel-reads.js'
 
 const FILE_UPLOAD_TIMEOUT_MS = 6 * 60 * 1000
 const DEFAULT_FILE_UPLOAD_MAX_FILES = 5
@@ -388,7 +390,70 @@ export const roadieThreadLookup = defineTool({
   },
 })
 
-export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup] as unknown as RoadieTool[]
+const THREAD_MESSAGES_MAX_LIMIT = 50
+
+export type ThreadMessagesDeps = {
+  getThreadId(sessionId: string): Promise<string | undefined>
+  readMessages(args: { channelId: string; limit: number; before?: string }): Promise<DiscordReadMessage[] | Error>
+}
+
+async function defaultThreadMessagesDeps(): Promise<ThreadMessagesDeps> {
+  const { ChannelType } = await import('discord.js')
+  const { readChannelMessages } = await import('./discord-channel-reads.js')
+  const { Routes, getRest, getThreadId } = await guildLookupClient()
+  return {
+    getThreadId,
+    async readMessages(args) {
+      const rest = await getRest()
+      if (rest instanceof Error) return rest
+      const channel = await rest.get(Routes.channel(args.channelId))
+        .catch((cause: unknown) => new Error('Could not fetch thread', { cause }))
+      if (channel instanceof Error) return channel
+      const type = typeof channel === 'object' && channel !== null ? Reflect.get(channel, 'type') : undefined
+      if (type !== ChannelType.PublicThread && type !== ChannelType.PrivateThread && type !== ChannelType.AnnouncementThread) {
+        return new Error('This session is not in a Discord thread')
+      }
+      return readChannelMessages({ rest, ...args })
+    },
+  }
+}
+
+export async function readOwnThreadMessages({ sessionId, limit, before, deps }: {
+  sessionId: string; limit?: number; before?: string; deps: ThreadMessagesDeps
+}): Promise<string> {
+  const { clampReadLimit } = await import('./discord-channel-reads.js')
+  const { findInboundAttachment } = await import('./inbound-attachments.js')
+  const threadId = await deps.getThreadId(sessionId)
+  if (!threadId || !/^\d+$/.test(threadId)) return 'This tool is only available in a Discord thread session'
+  const messages = await deps.readMessages({ channelId: threadId, before, limit: Math.min(THREAD_MESSAGES_MAX_LIMIT, clampReadLimit(limit)) })
+  if (messages instanceof Error) return `Thread read failed: ${messages.message}`
+  return JSON.stringify(await Promise.all(messages.map(async ({ id, author, timestamp, content, files }) => ({
+    id, author, timestamp, content,
+    attachments: await Promise.all(files.map(async (file) => ({
+      filename: file.filename, url: file.url, contentType: file.contentType, size: file.size,
+      localPath: await findInboundAttachment({ sessionId, threadId }, id, file),
+    }))),
+  }))))
+}
+
+export const roadieThreadMessages = defineTool({
+  name: 'roadie_thread_messages',
+  description: dedent`
+    Read recent messages and their current attachments in this session's own
+    Discord thread. Use this to check what remains after an edit or recover
+    missed context. Results are oldest first within each page; pass the oldest
+    message ID as before to read an earlier page. Cached files have a localPath.
+  `,
+  args: {
+    limit: z.number().int().min(1).optional().describe('Number of messages (default 20, capped at 50).'),
+    before: z.string().regex(/^\d{1,20}$/).optional().describe('Read messages older than this Discord message ID.'),
+  },
+  async execute({ limit, before }, context) {
+    return readOwnThreadMessages({ limit, before, sessionId: context.sessionId, deps: await defaultThreadMessagesDeps() })
+  },
+})
+
+export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages] as unknown as RoadieTool[]
 
 /** Name, description and JSON Schema of each tool, for backends that register tools by schema. */
 export function roadieToolSchemas(): Array<{ name: string; description: string; parameters: Record<string, unknown> }> {
