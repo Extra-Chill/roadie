@@ -46,6 +46,22 @@ function promptNeedsFile(summary: string, prompt: string) {
 
 type CardAttachment = { name: string; contentType?: string | null }
 
+// Discord allows 1-10 items per MediaGallery.
+const MEDIA_GALLERY_LIMIT = 10
+
+function isImageAttachment(file: CardAttachment): boolean {
+  return Boolean(file.contentType?.startsWith('image/'))
+}
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? '' : 's'}`
+}
+
+function attachmentCountLine(images: number, files: number): string | undefined {
+  const parts = [images && plural(images, 'image'), files && plural(files, 'file')].filter(Boolean)
+  return parts.length ? `-# ${parts.join(' · ')} · expand to view` : undefined
+}
+
 export function renderPromptCard({ id, summary, prompt, expanded, attachments = [] }: {
   id: string
   summary: string
@@ -74,10 +90,23 @@ export function renderPromptCard({ id, summary, prompt, expanded, attachments = 
       files.push({ attachment: Buffer.from(prompt, 'utf8'), name: PROMPT_FILENAME })
     }
   }
-  for (const file of attachments) {
-    children.push(file.contentType?.startsWith('image/')
-      ? { type: ComponentType.MediaGallery, items: [{ media: { url: `attachment://${file.name}` } }] }
-      : cardFile(file.name))
+  // Discord doesn't animate component edits, so expand/collapse jumps by the full height
+  // difference. Keeping the collapsed card small (a count line instead of every image) limits
+  // that jump. Unreferenced attachments stay on the message under IS_COMPONENTS_V2 but aren't
+  // displayed, so expanding can still show them.
+  const images = attachments.filter(isImageAttachment)
+  const others = attachments.filter((file) => !isImageAttachment(file))
+  if (!expanded) {
+    const count = attachmentCountLine(images.length, others.length)
+    if (count) children.push({ type: ComponentType.TextDisplay, content: count })
+  } else {
+    for (let start = 0; start < images.length; start += MEDIA_GALLERY_LIMIT) {
+      children.push({
+        type: ComponentType.MediaGallery,
+        items: images.slice(start, start + MEDIA_GALLERY_LIMIT).map((file) => ({ media: { url: `attachment://${file.name}` } })),
+      })
+    }
+    for (const file of others) children.push(cardFile(file.name))
   }
   return { components: [{ type: ComponentType.Container as const, components: children }], files }
 }
