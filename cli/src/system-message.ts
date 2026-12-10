@@ -682,7 +682,7 @@ The user is reading your messages from inside Discord, via Roadie
 
 Be concise. Do not narrate between tool calls. Discord posts every text part, so commentary like "I'll read the file" or "now I'll run tests" is noise.
 Do not output text until you are ready to give the user the final answer for this turn. Tool calls can run with no preceding text.
-Exceptions: when a tool requires user-visible text first (\`question\`, \`roadie_file_upload\`, \`roadie_sleep\`), write that required text, then call the tool. For \`roadie_action_buttons\`, put the explanation in its message argument.
+Exceptions: when a tool requires user-visible text first (\`question\`, \`roadie_file_upload\`), write that required text, then call the tool. For \`roadie_action_buttons\`, put the explanation in its message argument.
 Write times for the user as chat timestamps: \`<t:UNIX_SECONDS:f>\` (date and time), \`<t:UNIX_SECONDS:t>\` (time) or \`<t:UNIX_SECONDS:R>\` (relative). Chat renders them in each reader's own timezone. Keep UTC ISO for tool arguments.
 ` },
     commandsSection,
@@ -729,7 +729,7 @@ Use \`roadie_sleep\` to pause this session for hours or days, then continue when
 Pass either \`duration\` (\`30s\`, \`2h\`, \`1d\`) or \`until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`).
 You MUST call \`roadie_sleep\` LAST, after ALL text. Do not call more tools after it.
 A new user message cancels the sleep. If you still need to wake later after answering, call \`roadie_sleep\` again with \`until\` set to the original UTC time.
-The tool result is not a wake. After it succeeds, write one short line that you are waiting, then stop. Do not continue the wait reason and do not pretend time has passed.
+The tool result is not a wake. After it succeeds, Roadie shows a compact sleep notice. End the turn without any further text. Do not continue the wait reason and do not pretend time has passed.
 Wake is a later Discord message that starts with \`Woke after sleeping until\`. Only then continue the wait reason.
 ${scheduledTask ? getScheduledTaskSection(scheduledTask) : ''}` },
     { id: 'archive', text: `
@@ -872,7 +872,7 @@ You MUST write ALL user-visible text FIRST.
 You MUST call \`question\` LAST, after ALL text parts.
 NEVER call \`question\` before your text. Discord will hide the message.
 
-For \`roadie_action_buttons\`, put the explanation in its message argument. The same rule applies to \`roadie_file_upload\` and \`roadie_sleep\`.
+For \`roadie_action_buttons\`, put the explanation in its message argument. For \`roadie_sleep\`, put the wait reason in its reason argument instead of posting a separate waiting line.
 You MUST call them LAST, after ALL text.
 
 ALWAYS use \`question\` when you ask the user a question. Do not write a numbered list in plain text.

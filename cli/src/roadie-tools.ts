@@ -145,9 +145,9 @@ export const roadieSleep = defineTool({
     Do not pass both. You MUST call roadie_sleep LAST, after ALL text.
     Do not call more tools after it.
 
-    The tool result is not a wake. After it succeeds, write one short
-    waiting line and stop. Do not continue the waited work until a later
-    chat message that starts with "Woke after sleeping until".
+    The tool result is not a wake. Roadie posts a sleep notice on success;
+    end the turn without any further text. Do not continue the waited work
+    until a later chat message that starts with "Woke after sleeping until".
     A new user message cancels the sleep. If you still need that later
     wake after answering, call roadie_sleep again with until set to the
     original UTC time.
@@ -155,7 +155,7 @@ export const roadieSleep = defineTool({
   args: {
     duration: z.string().optional().describe('Relative wait. Examples: 30s, 2h, 1d. Do not pass with until.'),
     until: z.string().optional().describe('UTC ISO date ending with Z. Example: 2026-08-20T09:00:00Z.'),
-    reason: z.string().optional().describe('Why the session is sleeping. Shown when it wakes.'),
+    reason: z.string().optional().describe('Why the session is sleeping. Previewed in the sleep notice and shown when it wakes.'),
   },
   async execute({ duration, until, reason }, context) {
     const { parseSleepWakeAt, formatSessionSleepToolOutput } = await import('./task-schedule.js')

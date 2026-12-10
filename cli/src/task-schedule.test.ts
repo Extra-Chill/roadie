@@ -182,24 +182,23 @@ describe('parseSleepWakeAt', () => {
 describe('formatSessionSleepToolOutput', () => {
   const wakeAt = new Date('2026-09-07T13:21:00Z')
 
-  test('starts with Sleeping until and tells the model to wait', () => {
+  test('starts with the exact re-arm time and tells the model to stop without an echo', () => {
     const output = formatSessionSleepToolOutput({
       wakeAt,
       reason: 'Wait 1 day, then check mail',
     })
 
-    expect(output).toBe(
-      'Sleeping until 2026-09-07 13:21 UTC. Reason: Wait 1 day, then check mail. This tool result is not a wake. Do not continue the waited work. Do not call more tools. Reply with one short line that you are waiting until <t:1788787260:f>, written exactly like that so chat shows the reader\'s local time, then stop. The real wake is a later Discord message that starts with "Woke after sleeping until". Only then continue the wait reason. A new user message in this thread cancels the sleep. If you still need that later wake after answering, call roadie_sleep again with until set to the same UTC time.',
-    )
-    expect(output.startsWith('Sleeping until ')).toBe(true)
-    expect(output).toContain('This tool result is not a wake')
-    expect(output).not.toContain('You will be woken')
-    expect(output).not.toContain('Stop now')
+    expect(output).toMatch(/^Sleeping until 2026-09-07T13:21:00\.000Z\. Reason: Wait 1 day, then check mail\./)
+    expect(output).toContain('This tool result is not a wake. Do not continue the waited work. Do not call more tools.')
+    expect(output).toContain('End the turn with no final text')
+    expect(output).not.toContain('Reply with one short line')
+    expect(output).toContain('Woke after sleeping until')
+    expect(output).toContain('call roadie_sleep again with until set to the same UTC timestamp above')
   })
 
   test('omits reason when none is passed', () => {
     const output = formatSessionSleepToolOutput({ wakeAt })
-    expect(output.startsWith('Sleeping until 2026-09-07 13:21 UTC.')).toBe(true)
+    expect(output.startsWith('Sleeping until 2026-09-07T13:21:00.000Z.')).toBe(true)
     expect(output).not.toContain('Reason:')
   })
 

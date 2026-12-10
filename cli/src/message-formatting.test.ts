@@ -99,6 +99,38 @@ describe('formatPart', () => {
 
 })
 
+describe('sleep notices', () => {
+  const part = {
+    id: 'sleep',
+    sessionId: 'ses_test',
+    messageId: 'msg_test',
+    kind: 'tool',
+    callId: 'call_sleep',
+    tool: 'roadie_sleep',
+    input: { duration: '2h' },
+  } as const
+
+  test('shows the resolved wake time and a single-line escaped preview', () => {
+    expect(formatPart({
+      ...part,
+      status: 'completed',
+      title: 'until <t:1893488400:f>',
+      input: { ...part.input, reason: `  Check *pins*\n\t${'x'.repeat(100)}  ` },
+    })).toBe(`-# 💤 Sleeping until <t:1893488400:f> · Check \\*pins\\* ${'x'.repeat(66)}…`)
+  })
+
+  test('omits the separator when the reason is blank', () => {
+    expect(formatPart({ ...part, status: 'completed', title: 'until <t:1893488400:f>' }))
+      .toBe('-# 💤 Sleeping until <t:1893488400:f>')
+  })
+
+  test('does not announce a sleep before the tool succeeds', () => {
+    expect(formatPart({ ...part, status: 'running' })).toBe('')
+    expect(formatPart({ ...part, status: 'completed', output: 'Pass duration or until' }))
+      .toBe('-# ┣ roadie_sleep · Pass duration or until')
+  })
+})
+
 describe('asSubtext', () => {
   test('prefixes every non-empty line', () => {
     expect(asSubtext('hello\n\nworld')).toMatchInlineSnapshot(`

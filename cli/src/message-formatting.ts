@@ -764,25 +764,6 @@ export function getToolSummaryText(part: AgentPart): string {
     return prompt ? `*${escapeInlineMarkdown(prompt.slice(0, 60))}*` : ''
   }
 
-  // LESSON: tool parts are sent to Discord at `running` status (see
-  // shouldSendPart in thread-session-runtime), so `state.title` from the tool
-  // result is never rendered here. Everything shown must come from state.input.
-  // `until` is already absolute; `duration` is relative, so say "for 2h" —
-  // never "until 2h".
-  if (part.tool.endsWith('roadie_sleep')) {
-    const until = (part.input?.until as string) || ''
-    const duration = (part.input?.duration as string) || ''
-    const reason = (part.input?.reason as string) || ''
-    const untilAt = until ? new Date(until) : null
-    const when = untilAt && !Number.isNaN(untilAt.getTime())
-      ? `until ${formatChatTime(untilAt)}`
-      : until ? escapeInlineMarkdown(`until ${until}`) : duration ? escapeInlineMarkdown(`for ${duration}`) : ''
-    const reasonText = reason ? `_${escapeInlineMarkdown(reason)}_` : ''
-    return [when, reasonText]
-      .filter(Boolean)
-      .join(' ')
-  }
-
   if (!part.input) return ''
 
   const inputFields = Object.entries(part.input)
@@ -835,6 +816,10 @@ export function formatTaskToolTitle(part: ToolPart): string {
 
   const agent = part.subagent.agent ?? 'task'
   return asSubtext(`${TOOL_PREFIX}${escapeInlineMarkdown(agent)} **${escapeInlineMarkdown(title)}**`)
+}
+
+export function isSleepNoticePart(part: AgentPart): boolean {
+  return part.kind === 'tool' && part.tool.endsWith('roadie_sleep') && part.status === 'completed' && Boolean(part.title)
 }
 
 // Non-text parts (tools, thinking, files) render as Discord subtext so they look dimmer than text.
@@ -910,6 +895,18 @@ function formatPartBody(part: AgentPart, prefix?: string): string {
     // Delegated (subagent) tool display is handled in session-handler with proper label
     if (part.subagent) {
       return ''
+    }
+
+    if (part.tool.endsWith('roadie_sleep')) {
+      // The result title contains the persisted wake time, including for duration inputs.
+      if (part.status === 'pending' || part.status === 'running') return ''
+      if (isSleepNoticePart(part)) {
+        const reason = typeof part.input?.reason === 'string' ? normalizeWhitespace(part.input.reason).trim() : ''
+        const chars = Array.from(reason)
+        const preview = chars.length > 80 ? `${chars.slice(0, 79).join('').trimEnd()}…` : reason
+        return `💤 ${pfx}Sleeping ${part.title}${preview ? ` · ${escapeInlineMarkdown(preview)}` : ''}`
+      }
+      return `${TOOL_PREFIX}${pfx}roadie_sleep · ${part.error || part.output || 'sleep failed'}`
     }
 
     if (part.status === 'pending') {
