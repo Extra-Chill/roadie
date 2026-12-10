@@ -84,6 +84,14 @@ export const conversation_participants = sqliteCore.sqliteTable('conversation_pa
   actor_id: sqliteCore.text('actor_id').notNull(),
 }, (table) => [sqliteCore.primaryKey({ columns: [table.platform, table.space_id, table.thread_id, table.actor_id] })])
 
+// Human speech is separate from admission: context-only messages also count.
+export const conversation_human_speakers = sqliteCore.sqliteTable('conversation_human_speakers', {
+  platform: sqliteCore.text('platform').notNull(),
+  space_id: sqliteCore.text('space_id').notNull(),
+  thread_id: sqliteCore.text('thread_id').notNull().references(() => thread_sessions.thread_id, { onDelete: 'cascade' }),
+  actor_id: sqliteCore.text('actor_id').notNull(),
+}, (table) => [sqliteCore.primaryKey({ columns: [table.platform, table.space_id, table.thread_id, table.actor_id] })])
+
 // Signed chat ingress is acknowledged only after it is durably inserted.
 // Keep handled IDs to deduplicate platform and host redelivery across restarts.
 export const chat_ingress_events = sqliteCore.sqliteTable('chat_ingress_events', {
@@ -451,6 +459,7 @@ export const relations = defineRelations({
   session_fork_origins,
   conversation_admissions,
   conversation_participants,
+  conversation_human_speakers,
   chat_ingress_events,
   chat_interactions,
   thread_sessions,

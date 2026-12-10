@@ -563,14 +563,16 @@ export async function consumeSessionSleepWake({ deliveryId }: { deliveryId: stri
  *
  * Runs on every ingress, so the binding is resolved with a correlated subquery
  * rather than a second round trip. thread_id is the primary key of
- * thread_sessions, so it yields at most one session.
+ * thread_sessions, so it yields at most one session. A delivery ID restricts
+ * deferred cancellation to the wake observed before the turn.
  */
-export async function cancelSessionSleepForThread({ threadId }: { threadId: string }) {
+export async function cancelSessionSleepForThread({ threadId, deliveryId }: { threadId: string; deliveryId?: string }) {
   const db = await getDb()
   const rows = await db.update(schema.session_sleeps)
     .set({ status: 'cancelled' })
     .where(orm.and(
       orm.eq(schema.session_sleeps.status, 'planned'),
+      deliveryId === undefined ? undefined : orm.eq(schema.session_sleeps.delivery_id, deliveryId),
       orm.eq(
         schema.session_sleeps.session_id,
         orm.sql`(SELECT ${schema.thread_sessions.session_id} FROM ${schema.thread_sessions} WHERE ${schema.thread_sessions.thread_id} = ${threadId})`,

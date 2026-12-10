@@ -8,9 +8,9 @@ import * as schema from './schema.js'
 import type { IdentityActor } from './identity.js'
 
 export type IntakeOutcome = 'respond' | 'context' | 'ignore'
-export type IntakeDecision = { outcome: IntakeOutcome; admit: boolean }
+export type IntakeDecision = { outcome: IntakeOutcome; admit: boolean; judge?: boolean }
 export type ConversationScope = { platform: string; spaceId: string; threadId: string }
-export type ConversationAdmission = { starterActorId: string | null; participants: string[]; pausedAt?: string | null }
+export type ConversationAdmission = { starterActorId: string | null; participants: string[]; pausedAt?: string | null; humanSpeakers?: string[] }
 export type ConversationIntakeRequest = {
   actor: IdentityActor
   personId?: string
@@ -26,6 +26,9 @@ export type ConversationIntakeRequest = {
   hasSession: boolean
   mentionsBot: boolean
   isCommand: boolean
+  repliesToBot?: boolean
+  isShellCommand?: boolean
+  isBot?: boolean
   directedElsewhere?: boolean
   /** Existing adapter behavior when no explicit intake policy is selected. */
   legacyOutcome: IntakeOutcome
@@ -54,6 +57,14 @@ export function decideConversationIntake({
     outcome: request.hasSession && policy.intake?.other === 'context' ? 'context' : 'ignore',
     admit: false,
   })
+  const continuation = policy.intake.continue ?? 'eligible'
+  if (continuation === 'judge' && !request.isNewConversation && request.hasSession) {
+    if (!request.isBot && !explicit && !request.isShellCommand && !request.repliesToBot &&
+      admission?.humanSpeakers?.some((id) => id !== request.actor.id)) {
+      return { outcome: 'respond', admit: true, judge: true }
+    }
+    if (request.repliesToBot) return { outcome: 'respond', admit: true }
+  }
   if (request.directedElsewhere && !explicit) return otherwise()
   if (request.isNewConversation) {
     const start = policy.intake.start ?? (policy.respond === 'mention' ? 'mention' : 'message')
@@ -63,9 +74,8 @@ export function decideConversationIntake({
       (start === 'command' && request.isCommand)
     return answer ? { outcome: 'respond', admit: true } : ignored
   }
-  const continuation = policy.intake.continue ?? 'eligible'
   const continues =
-    continuation === 'eligible' ||
+    continuation === 'eligible' || continuation === 'judge' ||
     (continuation === 'mention' && explicit) ||
     (continuation === 'starter' && admission?.starterActorId === request.actor.id) ||
     (continuation === 'participants' && Boolean(admission?.participants.includes(request.actor.id)))
@@ -107,6 +117,11 @@ export async function setConversationPaused(scope: ConversationScope, paused: bo
 export async function resetConversationAdmission(scope: ConversationScope): Promise<void> {
   const db = await getDb()
   await db.batch([
+    db.delete(schema.conversation_human_speakers).where(orm.and(
+      orm.eq(schema.conversation_human_speakers.platform, scope.platform),
+      orm.eq(schema.conversation_human_speakers.space_id, scope.spaceId),
+      orm.eq(schema.conversation_human_speakers.thread_id, scope.threadId),
+    )),
     db.delete(schema.conversation_participants).where(orm.and(
       orm.eq(schema.conversation_participants.platform, scope.platform),
       orm.eq(schema.conversation_participants.space_id, scope.spaceId),
@@ -125,21 +140,33 @@ export async function resolveConversationIntake(
   request: ConversationIntakeRequest,
 ): Promise<IntakeDecision> {
   const policy = resolveChannelPolicy(request.threadId ?? request.channelId)
-  const admission = request.threadId
+  if (
+    !request.eligible ||
+    policy === null ||
+    policy?.respond === 'never' ||
+    (request.createsThread && policy?.threads === 'existing-only')
+  ) return ignored
+
+  let admission = request.threadId
     ? await readConversationAdmission({
         platform: request.actor.platform,
         spaceId: request.spaceId,
         threadId: request.threadId,
       })
     : null
+  const judge = policy?.intake?.continue === 'judge'
+  if (judge && request.threadId && request.hasSession) {
+    const speakers = await (await getDb()).query.conversation_human_speakers.findMany({
+      where: { platform: request.actor.platform, space_id: request.spaceId, thread_id: request.threadId },
+    })
+    if (speakers.length > 0) {
+      admission = {
+        ...(admission ?? { starterActorId: null, participants: [] }),
+        humanSpeakers: speakers.map((row) => row.actor_id),
+      }
+    }
+  }
   const base = decideConversationIntake({ policy, request, admission })
-  if (
-    !request.eligible ||
-    policy === null ||
-    policy?.respond === 'never' ||
-    (request.createsThread && policy?.threads === 'existing-only')
-  )
-    return ignored
   const result = await applyFiltersAsync('conversation_intake', base, {
     request,
     admission,
@@ -153,7 +180,11 @@ export async function resolveConversationIntake(
     return ignored
   // Context-only messages neither establish a session nor admit a participant.
   if (result.outcome === 'context' && !request.hasSession) return ignored
-  return { outcome: result.outcome, admit: result.outcome === 'respond' && result.admit }
+  return {
+    outcome: result.outcome,
+    admit: result.outcome === 'respond' && result.admit,
+    ...(result.outcome === 'respond' && base.judge && result.judge && { judge: true }),
+  }
 }
 
 /** Record platform-authenticated admission. Local/CLI actor assertions never
@@ -165,21 +196,26 @@ export async function recordConversationAdmission({
   starter,
   decision,
   actorVia = 'chat',
+  humanMessage = false,
 }: {
   scope: ConversationScope
   actor: IdentityActor
   starter: boolean
   decision: IntakeDecision
   actorVia?: 'chat' | 'cli'
+  /** Authenticated human speech, not a bot, callback or slash interaction. */
+  humanMessage?: boolean
 }): Promise<void> {
-  if (
-    actorVia !== 'chat' ||
-    !decision.admit ||
-    decision.outcome !== 'respond' ||
-    actor.platform !== scope.platform
-  )
-    return
+  if (actorVia !== 'chat' || actor.platform !== scope.platform) return
+  const admit = decision.admit && decision.outcome === 'respond'
+  if (!admit && (!humanMessage || decision.outcome === 'ignore')) return
   const db = await getDb()
+  if (!admit) {
+    await db.insert(schema.conversation_human_speakers)
+      .values({ platform: scope.platform, space_id: scope.spaceId, thread_id: scope.threadId, actor_id: actor.id })
+      .onConflictDoNothing()
+    return
+  }
   await db.batch([
     db
       .insert(schema.thread_sessions)
@@ -204,6 +240,11 @@ export async function recordConversationAdmission({
       })
       .onConflictDoNothing(),
   ])
+  if (humanMessage) {
+    await db.insert(schema.conversation_human_speakers)
+      .values({ platform: scope.platform, space_id: scope.spaceId, thread_id: scope.threadId, actor_id: actor.id })
+      .onConflictDoNothing()
+  }
   // An earlier explicit join to a user-created thread may have reserved an
   // unknown starter. Only a trusted start event can fill it, never a reply.
   if (starter)

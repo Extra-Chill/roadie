@@ -227,6 +227,7 @@ export function createTestChatPlatform({
         actor,
         starter: !hasSession && !admission,
         decision: intake,
+        humanMessage: true,
       })
 
       let thread = threads.get(threadId)
@@ -252,6 +253,7 @@ export function createTestChatPlatform({
         mode: 'direct',
         noReply: intake.outcome === 'context',
         contextOnly: intake.outcome === 'context',
+        judgeResponse: intake.judge,
       })
       return { threadId, thread, runtime }
     },

@@ -48,7 +48,7 @@ function canShareTurn(first: QueuedMessage, next: QueuedMessage): boolean {
     || item.permissions || item.images?.length || item.injectionGuardPatterns
     || item.parentSessionId || item.sessionStartScheduleKind
     || item.sessionStartScheduledTaskId || item.titlePrompt || item.noReply
-    || item.contextOnly || item.isSleepWake || item.isRestartContinuation,
+    || item.contextOnly || item.judgeResponse || item.isSleepWake || item.isRestartContinuation,
   )
   return !hasOverrides(first) && !hasOverrides(next)
     && first.userId === next.userId
@@ -105,6 +105,7 @@ export class MessageQueue {
       titlePrompt: input.titlePrompt,
       noReply: input.noReply,
       contextOnly: input.contextOnly,
+      judgeResponse: input.judgeResponse,
       isSleepWake: input.isSleepWake,
       isRestartContinuation: input.isRestartContinuation,
     }
@@ -119,7 +120,7 @@ export class MessageQueue {
         : { queued: false, queueId }
 
       // Post the ack before the item is visible to any drain path.
-      const queueAckMessageId = result.queued && input.onLocalQueued
+      const queueAckMessageId = result.queued && !input.judgeResponse && input.onLocalQueued
         ? await input.onLocalQueued({ queueId, position }).catch((error) => {
           logger.error(`[QUEUE] Failed to post queue ack for ${queueId}:`, error)
           return undefined
@@ -422,7 +423,9 @@ export class MessageQueue {
     // Show queued message indicator only for messages that actually waited
     // behind a running request — not for the first immediate dispatch.
     if (showIndicator) {
-      for (const item of batch) await this.sendQueueDrainIndicator(item)
+      for (const item of batch) {
+        if (!item.judgeResponse) await this.sendQueueDrainIndicator(item)
+      }
     }
 
     // Start dispatch (detached — does not block the action queue).

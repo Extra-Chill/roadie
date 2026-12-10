@@ -34,14 +34,14 @@ the existing project/channel/category/default policy lookup.
 | Field | Values | Meaning |
 | --- | --- | --- |
 | `start` | `message`, `mention`, `command` | Start from any eligible message, explicit direction to the agent, or a command. |
-| `continue` | `starter`, `participants`, `eligible`, `mention` | Who can continue without another explicit direction to the agent. `mention` requires explicit direction (mention or command) on every turn. |
+| `continue` | `starter`, `participants`, `eligible`, `mention`, `judge` | Who can continue without another explicit direction to the agent. `mention` requires explicit direction on every turn. `judge` lets the agent decide whether to answer in group conversations. |
 | `join` | `mention`, `message`, `never` | Admit another eligible actor through explicit direction, any message, or never. |
 | `other` | `context`, `ignore` | Record other eligible messages as data in an existing session, or ignore them. |
 
 Explicit commands and native interactions are directed to the agent, so they
 can satisfy mention-style start/join rules. `command`-only initiation still
 requires a command. User-to-user messages take the `other` path unless they
-also explicitly address the agent.
+also explicitly address the agent or qualify for a judged turn.
 
 The default continuation is `eligible`, join is `mention`, and other is
 `ignore`. Start defaults to the channel's existing response rule. Without an
@@ -71,6 +71,32 @@ without the bot answering every message.
 `threads: existing-only` prevents physical thread creation, including a relayed
 Slack root whose `thread_ts` equals its own timestamp. It can still start an
 agent conversation inside an already existing platform thread when allowed.
+
+## Letting the agent judge group conversation
+
+```yaml
+intake:
+  start: mention
+  continue: judge
+```
+
+In an existing session, an untagged message from a human can be judged once
+another eligible human has spoken in the conversation. The current speaker
+counts, even on their first message. Roadie counts recorded chat messages,
+including context-only messages, not channel membership or bot/CLI posts.
+Mentions, commands, replies to Roadie, and one-human conversations do not
+use the judge instruction. Start rules and `/off` still apply.
+
+A judged message runs a normal model turn with conversation history. If the
+model returns exactly `<roadie:skip/>` without calling a tool, Roadie logs the
+skip, posts no text, activity card, or footer, and leaves any planned wake
+intact. The user's message stays in history. To override the instruction,
+use `replace.conversation-judge` in prompt-config and keep the sentinel if
+silence is desired.
+
+A small pre-turn model could classify messages as `respond` or `context`
+more cheaply, but would have less context. Judge mode uses the normal turn
+so it can make the decision with the conversation and task history in view.
 
 ## Durable admission
 

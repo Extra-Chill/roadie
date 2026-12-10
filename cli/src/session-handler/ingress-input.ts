@@ -162,6 +162,8 @@ export type IngressInput = {
   noReply?: boolean
   /** Intake data only: preserve execution identity and preferences as well as suppressing replies. */
   contextOnly?: boolean
+  /** Hold chat output until this turn responds or explicitly skips. */
+  judgeResponse?: boolean
   /**
    * True only for the wake prompt posted by the roadie_sleep task runner.
    * Every other ingress cancels a pending sleep; this one must not, because it

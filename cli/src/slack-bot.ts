@@ -94,6 +94,7 @@ const messageSchema = z.object({
   user: z.string().optional(),
   text: z.string().default(''),
   thread_ts: z.string().optional(),
+  parent_user_id: z.string().optional(),
   subtype: z.string().optional(),
   bot_id: z.string().optional(),
   bot_profile: z.object({ name: z.string().optional() }).optional(),
@@ -1060,10 +1061,12 @@ export class NativeSlackBot {
       eligible: true, isNewConversation: !hasSession && !admission, createsThread: !reply,
       hasSession, mentionsBot: mentioned, isCommand: message.text.trimStart().startsWith('/'),
       directedElsewhere: /^<@[A-Z0-9]+>/.test(message.text) && !mentioned,
+      repliesToBot: reply && message.parent_user_id === this.botUserId,
+      isBot: Boolean(message.bot_id || message.subtype === 'bot_message'),
       legacyOutcome,
     })
     if (intake.outcome === 'ignore') return
-    await recordConversationAdmission({ scope, actor: identity.actor, starter: !hasSession && !admission, decision: intake })
+    await recordConversationAdmission({ scope, actor: identity.actor, starter: !hasSession && !admission, decision: intake, humanMessage: Boolean(message.user && !message.bot_id && message.subtype !== 'bot_message') })
     const runtime = await this.runtimeFor(message.channel, threadTs)
     if (runtime instanceof Error) return runtime
     const prompt = message.text.replaceAll(`<@${this.botUserId}>`, '').trim()
@@ -1088,6 +1091,7 @@ export class NativeSlackBot {
       mode: 'direct',
       noReply: intake.outcome === 'context',
       contextOnly: intake.outcome === 'context',
+      judgeResponse: intake.judge,
     })
   }
 

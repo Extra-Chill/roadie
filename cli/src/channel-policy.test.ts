@@ -175,7 +175,7 @@ projects:
   shared:
     intake:
       start: mention
-      continue: participants
+      continue: judge
       join: mention
 channels:
   channel-ops:
@@ -183,7 +183,7 @@ channels:
     intake:
       other: context
 `)
-    expect(resolveChannelPolicy('thread-1')?.intake).toEqual({ start: 'mention', continue: 'participants', join: 'mention', other: 'context' })
+    expect(resolveChannelPolicy('thread-1')?.intake).toEqual({ start: 'mention', continue: 'judge', join: 'mention', other: 'context' })
   })
   test('multiple channels share project context while keeping independent intake policies', () => {
     write(`

@@ -171,7 +171,7 @@ import { createDiscordChatChannel } from './chat-platform/discord.js'
 import { discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
 import { claimParkedForward, isBareForward, parkForward } from './forward-pairing.js'
 import { postForwardedSnapshot } from './forward-thread-snapshot.js'
-import { readConversationAdmission, resetConversationAdmission, resolveConversationIntake, recordConversationAdmission } from './conversation-intake.js'
+import { readConversationAdmission, resetConversationAdmission, resolveConversationIntake, recordConversationAdmission, type IntakeDecision } from './conversation-intake.js'
 // Increase connection pool to prevent deadlock when multiple sessions have open SSE streams.
 // Each session's event.subscribe() holds a connection; without enough connections,
 // regular HTTP requests (question.reply, session.prompt) get blocked → deadlock.
@@ -933,13 +933,16 @@ export async function startDiscordBot({
         if (isLeadingMentionToOtherUser && !hasExistingSession && !explicitIntake) {
           return
         }
-        const intake = isCliInjectedPrompt ? { outcome: 'respond' as const, admit: false } : await resolveConversationIntake({
+        const intake: IntakeDecision = isCliInjectedPrompt ? { outcome: 'respond', admit: false } : await resolveConversationIntake({
           actor: { platform: 'discord', id: author.id }, spaceId: thread.guildId,
           personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
           channelId: thread.parentId ?? thread.id, threadId: thread.id, eligible: true,
           isNewConversation: !hasExistingSession && !admission, createsThread: false,
           hasSession: Boolean(hasExistingSession), mentionsBot: Boolean(botMentioned),
           isCommand: content.trimStart().startsWith('/'), directedElsewhere: Boolean(isLeadingMentionToOtherUser),
+          repliesToBot: Boolean(discordClient.user && message.mentions.repliedUser?.id === discordClient.user.id),
+          isBot: author.bot,
+          isShellCommand: !spoken && content.startsWith('!'),
           legacyOutcome: isLeadingMentionToOtherUser ? 'context' : 'respond',
         })
         if (intake.outcome === 'ignore') return
@@ -1021,13 +1024,13 @@ export async function startDiscordBot({
           channelId: parent?.id || undefined,
           appId: currentAppId,
         })
-        await recordConversationAdmission({ scope, actor: { platform: 'discord', id: author.id }, starter: !hasExistingSession && !admission, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat' })
+        await recordConversationAdmission({ scope, actor: { platform: 'discord', id: author.id }, starter: !hasExistingSession && !admission, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat', humanMessage: !author.bot })
 
         // Cancel interactive UI when a real user sends a message.
         // Context-only messages (user-to-user replies) should not interrupt
         // the active run or dismiss pending UI.
         const dismissSourceUi = async () => {
-          if (author.bot || isCliInjectedPrompt || intake.outcome === 'context') return
+          if (author.bot || isCliInjectedPrompt || intake.judge || intake.outcome === 'context') return
           cancelHtmlActionsForThread(thread.id)
           const dismissedPermission = await cancelPendingPermission(thread.id)
           if (dismissedPermission) {
@@ -1090,6 +1093,7 @@ export async function startDiscordBot({
           isSleepWake: isSleepWake || undefined,
           noReply: intake.outcome === 'context' || undefined,
           contextOnly: intake.outcome === 'context' || undefined,
+          judgeResponse: intake.judge,
           sessionStartSource: sessionStartSource
             ? {
                 scheduleKind: sessionStartSource.scheduleKind,
@@ -1208,13 +1212,15 @@ export async function startDiscordBot({
             discordClient.user && (spoken || message.mentions.has(discordClient.user.id)),
           )
           const isNewConversation = !hasExistingSession && !admission
-          const intake = isCliInjectedPrompt ? { outcome: 'respond' as const, admit: false } : await resolveConversationIntake({
+          const intake: IntakeDecision = isCliInjectedPrompt ? { outcome: 'respond', admit: false } : await resolveConversationIntake({
             actor: { platform: 'discord', id: author.id }, spaceId,
             personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
             channelId: channel.id, threadId: channel.id, eligible: true,
             isNewConversation, createsThread: false,
             hasSession: Boolean(hasExistingSession), mentionsBot: botMentioned,
             isCommand: content.trimStart().startsWith('/'), directedElsewhere: Boolean(isLeadingMentionToOtherUser),
+            repliesToBot: Boolean(discordClient.user && message.mentions.repliedUser?.id === discordClient.user.id),
+            isBot: author.bot,
             legacyOutcome: 'respond',
           })
           if (intake.outcome === 'ignore') return
@@ -1227,9 +1233,9 @@ export async function startDiscordBot({
             channelId: channel.id,
             appId: currentAppId,
           })
-          await recordConversationAdmission({ scope, actor: { platform: 'discord', id: author.id }, starter: isNewConversation, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat' })
+          await recordConversationAdmission({ scope, actor: { platform: 'discord', id: author.id }, starter: isNewConversation, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat', humanMessage: !author.bot })
 
-          if (!author.bot && !isCliInjectedPrompt && intake.outcome !== 'context') {
+          if (!author.bot && !isCliInjectedPrompt && !intake.judge && intake.outcome !== 'context') {
             cancelHtmlActionsForThread(channel.id)
             if (await cancelPendingPermission(channel.id)) {
               await runtime.abortActiveRunAndWait({ reason: 'user sent a new message while permission was pending' })
@@ -1258,6 +1264,7 @@ export async function startDiscordBot({
             parentSessionId: cliInjectedParentSessionId,
             noReply: intake.outcome === 'context' || undefined,
             contextOnly: intake.outcome === 'context' || undefined,
+            judgeResponse: intake.judge,
             preprocess: async () => {
               return preprocessChannelMessage({ message, isCliInjected: isCliInjectedPrompt, forwarded })
             },
@@ -1313,7 +1320,7 @@ export async function startDiscordBot({
           channelId: channel.id,
           appId: currentAppId,
         })
-        await recordConversationAdmission({ scope: { platform: 'discord', spaceId: channel.guildId, threadId: thread.id }, actor: { platform: 'discord', id: author.id }, starter: true, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat' })
+        await recordConversationAdmission({ scope: { platform: 'discord', spaceId: channel.guildId, threadId: thread.id }, actor: { platform: 'discord', id: author.id }, starter: true, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat', humanMessage: !author.bot })
         await channelRuntime.enqueueIncoming({
           prompt: '',
           userId: author.id,
