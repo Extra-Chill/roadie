@@ -96,6 +96,25 @@ test.each([
   ).toEqual({ outcome, admit: false })
 })
 
+test('judge only applies to unaddressed human speech in an existing multi-human session', () => {
+  const judge = (input: Partial<ConversationIntakeRequest>, humanSpeakers = ['alice', 'bob']) =>
+    decideConversationIntake({
+      policy: { intake: { continue: 'judge' } },
+      admission: { ...admission, humanSpeakers },
+      request: { ...request, ...input },
+    })
+  expect(judge({})).toEqual({ outcome: 'respond', admit: true, judge: true })
+  for (const input of [
+    { mentionsBot: true }, { isCommand: true }, { repliesToBot: true }, { isBot: true },
+    { hasSession: false }, { isNewConversation: true }, { isShellCommand: true },
+  ]) {
+    expect(judge(input)).toEqual({ outcome: 'respond', admit: true })
+  }
+  expect(judge({ eligible: false })).toEqual({ outcome: 'ignore', admit: false })
+  expect(judge({}, ['alice'])).toEqual({ outcome: 'respond', admit: true })
+  expect(judge({ actor: { platform: 'slack', id: 'bob' } }, ['alice']).judge).toBe(true)
+})
+
 test('starter-only continuation and never-join are independent from channel eligibility', () => {
   const strict = {
     intake: { continue: 'starter' as const, join: 'never' as const, other: 'ignore' as const },

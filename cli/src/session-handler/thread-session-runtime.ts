@@ -94,6 +94,7 @@ import {
   appendSessionEventsSinceLastTimestamp,
   getSessionEventSnapshot,
   cancelSessionSleepForThread,
+  getSessionSleep,
 } from '../database.js'
 import * as orm from 'drizzle-orm'
 import * as schema from '../schema.js'
@@ -187,6 +188,7 @@ import { ToolCallWatchdog, formatElapsed, readToolCallWatchdogConfig } from './t
 import { InteractiveUi } from './interactive-ui.js'
 import { MessageQueue } from './message-queue.js'
 import { resolveTurnContext, resolveTurnSystemPrompt } from './turn-context.js'
+import { conversationJudgeInstruction, isConversationJudgeSkip } from './conversation-judge.js'
 import { releaseCurrentThreadIngress, waitForCurrentThreadIngress } from './thread-ingress.js'
 import type { RuntimeOptions } from './runtime-registry.js'
 import {
@@ -278,6 +280,12 @@ export class ThreadSessionRuntime {
   // `collapsed` verbosity: the open activity card for the current run of
   // tool/thinking parts (#488).
   private readonly activity: ActivityCardController
+  // Judged turns run in the local queue so a later message cannot steer them.
+  private judgedTurn?: { toolCalled: boolean; settled: boolean; skippedMessageIds?: Set<string>; wakeDeliveryId?: string }
+
+  private get holdingJudgedOutput(): boolean {
+    return Boolean(this.judgedTurn && !this.judgedTurn.toolCalled && !this.judgedTurn.settled)
+  }
 
   // Notification throttles for retry/context notices.
   private lastDisplayedContextPercentage = 0
@@ -1425,6 +1433,7 @@ export class ThreadSessionRuntime {
     skipPartId?: string
     repulseTyping?: boolean
   }): Promise<void> {
+    if (this.holdingJudgedOutput) return
     const parts = this.getCurrentTurnParts()
     const planned = planAssistantTurnFlush({
       parts,
@@ -1662,6 +1671,7 @@ export class ThreadSessionRuntime {
       }
     }
 
+    if (this.judgedTurn?.skippedMessageIds?.has(msg.id)) return
     if (msg.role !== 'assistant') {
       return
     }
@@ -1704,6 +1714,9 @@ export class ThreadSessionRuntime {
       })
     }
 
+    if (this.judgedTurn && msg.parts?.some((part) => part.kind === 'tool')) {
+      this.judgedTurn.toolCalled = true
+    }
     await this.flushCurrentTurnParts({
       mode: 'progress',
     })
@@ -1723,8 +1736,9 @@ export class ThreadSessionRuntime {
         })
         return
       }
-      await this.maybeNotifyPromptCacheClear({ sessionId, messageId: msg.id })
+      if (!this.holdingJudgedOutput) await this.maybeNotifyPromptCacheClear({ sessionId, messageId: msg.id })
     }
+    if (this.holdingJudgedOutput) return
 
     // Context usage notice. Only while a run is in progress: once the run has
     // ended, its footer already reports the final context percentage, and a
@@ -1776,6 +1790,7 @@ export class ThreadSessionRuntime {
   }
 
   private async handlePartUpdated(part: AgentPart): Promise<void> {
+    if (this.judgedTurn?.skippedMessageIds?.has(part.messageId)) return
     const sessionId = this.state?.sessionId
     const messageKind = getAssistantMessageKind({
       events: this.eventBuffer,
@@ -1793,7 +1808,7 @@ export class ThreadSessionRuntime {
       return
     }
 
-    if (part.kind === 'text' && part.ignored === true) {
+    if (part.kind === 'text' && part.ignored === true && !this.holdingJudgedOutput) {
       await this.sendPartMessage({ part, repulseTyping: false })
       return
     }
@@ -1832,6 +1847,7 @@ export class ThreadSessionRuntime {
     }
 
     if (part.kind === 'tool') {
+      if (this.judgedTurn) this.judgedTurn.toolCalled = true
       await this.unquoteLeadInTextForTool(part)
     }
 
@@ -2095,6 +2111,7 @@ export class ThreadSessionRuntime {
     // The event is also pushed into the event buffer by handleEvent(),
     // so waitForEvent() consumers (abort settlement) will see it too.
     if (idleSessionId === sessionId) {
+      this.judgedTurn = undefined
       const request = this.heldActionButtons
       this.heldActionButtons = undefined
       if (request) {
@@ -2224,6 +2241,25 @@ export class ThreadSessionRuntime {
       return
     }
 
+    const judged = this.judgedTurn
+    if (judged && !judged.settled) {
+      judged.settled = true
+      if (!judged.toolCalled && isConversationJudgeSkip(this.getCurrentTurnParts())) {
+        judged.skippedMessageIds = new Set(assistantMessageIds)
+        this.chat.setReplyAnchor?.(undefined)
+        this.typing.stopTyping()
+        this.resetPerRunState()
+        this.clearBufferedPartsForMessages(assistantMessageIds)
+        logger.info(`[CONVERSATION JUDGE] skipped threadId=${this.threadId} sessionId=${sessionId} messageId=${completedMessageId}`)
+        return
+      }
+      // Supersede only the wake that existed before dispatch. A tool may
+      // already have scheduled a new one during this turn.
+      if (judged.wakeDeliveryId) {
+        await cancelSessionSleepForThread({ threadId: this.threadId, deliveryId: judged.wakeDeliveryId })
+          .catch((error) => logger.error('[SLEEP] failed to cancel pending sleep:', error))
+      }
+    }
     await this.flushCurrentTurnParts({
       mode: 'final',
       repulseTyping: false,
@@ -2288,6 +2324,7 @@ export class ThreadSessionRuntime {
       return
     }
 
+    this.judgedTurn = undefined
     // Drop held buttons on abort/error: incomplete turns must not offer follow-up actions.
     this.heldActionButtons = undefined
     this.toolWatchdog.stop(event.error?.name === 'MessageAbortedError' ? 'aborted' : 'error')
@@ -2777,11 +2814,11 @@ export class ThreadSessionRuntime {
       }
 
       // Pi steering shares the running model turn, so it stays with that
-      // turn's speaker. Another speaker's message waits for the turn to
-      // settle, keeping each speaker's permissions (including person-MCP).
+      // turn's speaker. Judged turns also need to settle before accepting
+      // steering, so their skip decision cannot swallow a later message.
       if (
-        !input.noReply && this.isBusy() &&
-        (input.personId ?? input.userId) !== this.permissionOwner
+        !input.noReply && (this.judgedTurn || this.isBusy() &&
+        (input.personId ?? input.userId) !== this.permissionOwner)
       ) {
         deferPiTurn = true
         return
@@ -3147,7 +3184,7 @@ export class ThreadSessionRuntime {
    * let a stale wake land after the user took the conversation back.
    */
   private async supersedePendingSleep(input: IngressInput): Promise<void> {
-    if (input.isSleepWake || input.contextOnly) return
+    if (input.isSleepWake || input.contextOnly || input.judgeResponse) return
     await cancelSessionSleepForThread({ threadId: this.threadId }).catch(
       (error) => {
         logger.error('[SLEEP] failed to cancel pending sleep:', error)
@@ -3194,7 +3231,7 @@ export class ThreadSessionRuntime {
     // plain text. Covers Discord chat messages, /new-session, CLI
     // `roadie send --prompt`, and scheduled tasks — all funnel through here.
     if (!input.contextOnly) input = maybeConvertLeadingCommand(input)
-    if (input.mode === 'local-queue') {
+    if (input.mode === 'local-queue' || !input.noReply && input.judgeResponse) {
       return this.enqueueViaLocalQueue(input)
     }
     if (input.command) {
@@ -3306,7 +3343,7 @@ export class ThreadSessionRuntime {
               mode: 'direct',
               command: undefined,
             })
-          : (resolvedInput.mode === 'local-queue' || resolvedInput.command)
+          : (resolvedInput.mode === 'local-queue' || resolvedInput.command || resolvedInput.judgeResponse)
             ? await this.enqueueViaLocalQueue(resolvedInput)
             : await this.submitToSession(resolvedInput)
         resolveOuter(enqueueResult)
@@ -3554,6 +3591,18 @@ export class ThreadSessionRuntime {
   // session ensure + model/agent + SDK call + state.
 
   private async dispatchPrompt(input: QueuedMessage): Promise<boolean> {
+    const judged = input.judgeResponse && !input.command ? { toolCalled: false, settled: false } : undefined
+    this.judgedTurn = judged
+    let accepted = false
+    try {
+      accepted = await this.dispatchQueuedPrompt(input)
+      return accepted
+    } finally {
+      if (!accepted && this.judgedTurn === judged) this.judgedTurn = undefined
+    }
+  }
+
+  private async dispatchQueuedPrompt(input: QueuedMessage): Promise<boolean> {
     this.lastDisplayedContextPercentage = 0
     this.lastRateLimitDisplayTime = 0
     this.lastSentPartKind = undefined
@@ -3906,11 +3955,20 @@ export class ThreadSessionRuntime {
       logger.log(`[DISPATCH] Runtime disposed before prompt was sent sessionId=${session.id}`)
       return false
     }
+    if (createdNewSession) this.judgedTurn = undefined
+    if (this.judgedTurn) {
+      const wake = await getSessionSleep({ sessionId: session.id })
+        .catch((error) => logger.error('[SLEEP] failed to read pending sleep:', error))
+      if (wake && wake.status === 'planned') this.judgedTurn.wakeDeliveryId = wake.delivery_id
+    }
+    if (input.judgeResponse && input.sourceMessageId && input.sourceChannelId === this.threadId) {
+      this.chat.setReplyAnchor?.(input.sourceMessageId)
+    }
     const promptResponse = await getClient().sessions.prompt({
       sessionId: session.id,
       directory: this.sdkDirectory,
       parts,
-      system,
+      system: input.judgeResponse && !createdNewSession ? system + conversationJudgeInstruction() : system,
       model: { providerId: earlyModelParam.providerID, modelId: earlyModelParam.modelID },
       agent: earlyAgentPreference,
       ...(variantField.variant ? { variant: variantField.variant } : {}),

@@ -86,6 +86,15 @@ CREATE TABLE IF NOT EXISTS `conversation_admissions` (
 	CONSTRAINT `fk_conversation_admissions_thread_id_thread_sessions_thread_id_fk` FOREIGN KEY (`thread_id`) REFERENCES `thread_sessions`(`thread_id`) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS `conversation_human_speakers` (
+	`platform` text NOT NULL,
+	`space_id` text NOT NULL,
+	`thread_id` text NOT NULL,
+	`actor_id` text NOT NULL,
+	CONSTRAINT `conversation_human_speakers_pk` PRIMARY KEY(`platform`, `space_id`, `thread_id`, `actor_id`),
+	CONSTRAINT `fk_conversation_human_speakers_thread_id_thread_sessions_thread_id_fk` FOREIGN KEY (`thread_id`) REFERENCES `thread_sessions`(`thread_id`) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS `conversation_participants` (
 	`platform` text NOT NULL,
 	`space_id` text NOT NULL,

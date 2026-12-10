@@ -75,6 +75,7 @@ export type QueuedMessage = SessionTitleTurn & {
   // the "Queued message" ack. Falls back to sourceMessageId.
   queueAckMessageId?: string
   repliedMessage?: RepliedMessageContext
+  judgeResponse?: boolean
   // Tracking fields for scheduled tasks. Stored in the DB via
   // setSessionStartSource() after the session is created, so the session
   // list can show which sessions were started by scheduled tasks.

@@ -120,6 +120,23 @@ export function setupConversationIntakeSuite(platform: Platform) {
       dataDir: path.join(root, 'data'),
       matchers: [
         {
+          id: 'intake-judge-skip',
+          priority: 160,
+          when: {
+            latestUserTextIncludes: 'JUDGE_TEAM_CHAT',
+            rawPromptIncludes: 'Other people are in this conversation.',
+          },
+          then: {
+            parts: [
+              { type: 'stream-start', warnings: [] },
+              { type: 'text-start', id: 'reply' },
+              { type: 'text-delta', id: 'reply', delta: '<roadie:skip/>' },
+              { type: 'text-end', id: 'reply' },
+              { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+            ],
+          },
+        },
+        {
           id: 'intake-answer',
           priority: 150,
           when: {
@@ -549,5 +566,24 @@ export function setupConversationIntakeSuite(platform: Platform) {
       await new Promise((resolve) => setTimeout(resolve, 250))
       expect((await discord.channel(channelId).getThreads()).length).toBe(count)
     }
+
+    fs.writeFileSync(config, JSON.stringify({
+      channels: { [channelId]: { directory: project, verbosity: 'collapsed', intake: { continue: 'judge' } } },
+    }))
+    setChannelsConfigPath(config)
+    await wait(async () => !getRuntime(threadId)?.isBusy())
+    await upsertSessionSleep({ sessionId, wakeAt: new Date(Date.now() + 3_600_000), reason: 'judge skip preserves wake' })
+    const botMessagesBefore = (await threadMessages()).filter((message) => message.bot)
+    await sendThread(actors.bob, 'JUDGE_TEAM_CHAT INTAKE_ANSWER')
+    await wait(async () => (await history()).some((entry) => entry.parts.some(
+      (part) => part.kind === 'text' && part.text === '<roadie:skip/>',
+    )))
+    await wait(async () => !getRuntime(threadId)?.isBusy())
+    expect((await threadMessages()).filter((message) => message.bot)).toEqual(botMessagesBefore)
+    expect((await history()).some((entry) => entry.message.role === 'user' && entry.parts.some(
+      (part) => part.kind === 'text' && part.text.includes('JUDGE_TEAM_CHAT INTAKE_ANSWER'),
+    ))).toBe(true)
+    expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
+    await waitReply(await sendThread(actors.bob, `<@${botId}> JUDGE_TEAM_CHAT INTAKE_ANSWER`))
   }
 }

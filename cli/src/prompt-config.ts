@@ -69,6 +69,7 @@ export const BUILTIN_PROMPT_SECTION_IDS = [
   'diagrams',
   'questions',
   'channel-topic',
+  'conversation-judge',
 ] as const
 
 const appendSchema = z
