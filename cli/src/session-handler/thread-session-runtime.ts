@@ -57,6 +57,7 @@ import {
   asSubtext,
   formatPart,
   formatTaskToolTitle,
+  isSleepNoticePart,
   planAssistantTurnFlush,
   sessionPartContent,
   sessionPartKind,
@@ -1468,7 +1469,9 @@ export class ThreadSessionRuntime {
     quoteText?: boolean
   }): Promise<void> {
     const verbosity = await this.getVerbosity()
-    if (verbosity === 'text_only' && part.kind !== 'text') {
+    // Sleep confirmations are user-facing notices, not optional tool activity.
+    const sleepNotice = isSleepNoticePart(part)
+    if (verbosity === 'text_only' && part.kind !== 'text' && !sleepNotice) {
       return
     }
     if (verbosity === 'text_and_essential_tools') {
@@ -1476,7 +1479,7 @@ export class ThreadSessionRuntime {
         return
       }
     }
-    if (verbosity === 'collapsed' && part.kind !== 'text') {
+    if (verbosity === 'collapsed' && part.kind !== 'text' && !sleepNotice) {
       const line = formatPart(part)
       if (!line.trim()) return
       await this.addActivityEntry({
@@ -1509,7 +1512,7 @@ export class ThreadSessionRuntime {
       newIds.add(part.id)
       return { ...t, sentPartIds: newIds }
     })
-    // A text reply closes the open activity card; the next run opens a new one.
+    // User-facing output closes the open activity card; the next run opens a new one.
     await this.activity.settle()
 
     const kind = sessionPartKind(part)
@@ -1920,6 +1923,11 @@ export class ThreadSessionRuntime {
         return
       }
       this.heldActionButtons = request
+      return
+    }
+
+    if (isSleepNoticePart(part)) {
+      await this.flushCurrentTurnParts({ mode: 'progress', repulseTyping: false })
       return
     }
 

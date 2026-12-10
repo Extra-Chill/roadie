@@ -19,6 +19,7 @@ const TEXT_CHANNEL_ID = '200000000000001073'
 // Fixed wake instant so the wake message stays snapshot-stable across runs.
 const SLEEP_UNTIL = '2030-01-01T09:00:00Z'
 const AFTER_SLEEP_UNTIL = new Date('2030-01-01T09:00:01Z')
+const SLEEP_NOTICE = '-# 💤 Sleeping until <t:1893488400:f> · waiting for the deploy'
 const oversizedReasons = [
   { name: 'header-boundary', reason: 'boundary '.repeat(215) + 'END_BOUNDARY' },
   {
@@ -38,13 +39,6 @@ function createSleepMatchers(): FakeMatcher[] {
     then: {
       parts: [
         { type: 'stream-start', warnings: [] },
-        { type: 'text-start', id: 'sleep-call-text' },
-        {
-          type: 'text-delta',
-          id: 'sleep-call-text',
-          delta: 'waiting for the deploy',
-        },
-        { type: 'text-end', id: 'sleep-call-text' },
         {
           type: 'tool-call',
           toolCallId: 'sleep-call-1',
@@ -63,19 +57,17 @@ function createSleepMatchers(): FakeMatcher[] {
     },
   }
 
-  const sleepAcknowledgeMatcher: FakeMatcher = {
-    id: 'sleep-tool-ack',
-    priority: 129,
+  const sleepStopMatcher: FakeMatcher = {
+    id: 'sleep-tool-stop-without-text',
+    priority: 138,
     when: {
-      latestUserTextIncludes: 'SLEEP_TOOL_MARKER',
+      lastMessageRole: 'tool',
       rawPromptIncludes: 'Sleeping until',
+      promptTextIncludes: 'End the turn with no final text',
     },
     then: {
       parts: [
         { type: 'stream-start', warnings: [] },
-        { type: 'text-start', id: 'sleep-ack-text' },
-        { type: 'text-delta', id: 'sleep-ack-text', delta: 'sleep-started' },
-        { type: 'text-end', id: 'sleep-ack-text' },
         {
           type: 'finish',
           finishReason: 'stop',
@@ -131,32 +123,6 @@ function createSleepMatchers(): FakeMatcher[] {
     },
   }
 
-  const sleepCancelAckMatcher: FakeMatcher = {
-    id: 'sleep-cancel-ack',
-    priority: 133,
-    when: {
-      latestUserTextIncludes: 'SLEEP_CANCEL_MARKER',
-      rawPromptIncludes: 'Sleeping until',
-    },
-    then: {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        { type: 'text-start', id: 'sleep-cancel-ack-text' },
-        {
-          type: 'text-delta',
-          id: 'sleep-cancel-ack-text',
-          delta: 'cancel-sleep-started',
-        },
-        { type: 'text-end', id: 'sleep-cancel-ack-text' },
-        {
-          type: 'finish',
-          finishReason: 'stop',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        },
-      ],
-    },
-  }
-
   const sleepQueueCallMatcher: FakeMatcher = {
     id: 'sleep-queue-call',
     priority: 135,
@@ -176,32 +142,6 @@ function createSleepMatchers(): FakeMatcher[] {
         {
           type: 'finish',
           finishReason: 'tool-calls',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        },
-      ],
-    },
-  }
-
-  const sleepQueueAckMatcher: FakeMatcher = {
-    id: 'sleep-queue-ack',
-    priority: 136,
-    when: {
-      latestUserTextIncludes: 'SLEEP_QUEUE_MARKER',
-      rawPromptIncludes: 'Sleeping until',
-    },
-    then: {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        { type: 'text-start', id: 'sleep-queue-ack-text' },
-        {
-          type: 'text-delta',
-          id: 'sleep-queue-ack-text',
-          delta: 'queue-sleep-started',
-        },
-        { type: 'text-end', id: 'sleep-queue-ack-text' },
-        {
-          type: 'finish',
-          finishReason: 'stop',
           usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
         },
       ],
@@ -276,13 +216,11 @@ function createSleepMatchers(): FakeMatcher[] {
       }),
     ),
     sleepCallMatcher,
-    sleepAcknowledgeMatcher,
+    sleepStopMatcher,
     sleepWakeMatcher,
     sleepCancelCallMatcher,
-    sleepCancelAckMatcher,
     sleepCancelFollowupMatcher,
     sleepQueueCallMatcher,
-    sleepQueueAckMatcher,
     sleepQueuedMessageMatcher,
   ]
 }
@@ -296,7 +234,7 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
     extraMatchers: createSleepMatchers(),
   })
 
-  test('persists a wake row, then the runner wakes the same session', async () => {
+  test('arms and re-arms quietly, then the runner wakes the same session', async () => {
     await ctx.discord.channel(TEXT_CHANNEL_ID).user(TEST_USER_ID).sendMessage({
       content: 'SLEEP_TOOL_MARKER wait for the deploy',
     })
@@ -310,20 +248,12 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
 
     const th = ctx.discord.thread(thread.id)
 
-    await waitForBotMessageContaining({
-      discord: ctx.discord,
-      threadId: thread.id,
-      text: 'sleep-started',
-      timeout: 4_000,
-    })
-
-    // Let the first turn finish emitting its footer before waking, otherwise
-    // the footer can land after the wake message and reorder the snapshot.
+    // Pi must emit a footer even when the sleep tool is the turn's only output.
     await waitForFooterMessage({
       discord: ctx.discord,
       threadId: thread.id,
       timeout: 4_000,
-      afterMessageIncludes: 'sleep-started',
+      afterMessageIncludes: SLEEP_NOTICE,
       afterAuthorId: ctx.discord.botUserId,
     })
 
@@ -335,6 +265,18 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
     const plannedSleep = await getSessionSleep({ sessionId })
     expect(plannedSleep?.status).toBe('planned')
     expect(plannedSleep?.reason).toBe('waiting for the deploy')
+
+    await th.user(TEST_USER_ID).sendMessage({ content: 'SLEEP_TOOL_MARKER keep the original wake time' })
+    await waitForFooterMessage({
+      discord: ctx.discord,
+      threadId: thread.id,
+      timeout: 4_000,
+      afterMessageIncludes: 'SLEEP_TOOL_MARKER keep the original wake time',
+      afterAuthorId: TEST_USER_ID,
+    })
+    const rearmedSleep = await getSessionSleep({ sessionId })
+    expect(rearmedSleep?.status).toBe('planned')
+    expect(rearmedSleep?.wake_at).toEqual(plannedSleep?.wake_at)
 
     // The row is years out, so pass a future `now` instead of waiting on the tick.
     await wakeDueSessionSleeps({
@@ -362,11 +304,12 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
         SLEEP_TOOL_MARKER wait for the deploy
         --- from: assistant (TestBot)
         -# *using fake/fake-1*
-        waiting for the deploy
-
-        -# ┣ roadie_sleep until <t:1893488400:f> _waiting for the deploy_
-
-        sleep-started
+        -# 💤 Sleeping until <t:1893488400:f> · waiting for the deploy
+        -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*
+        --- from: user (sleep-tester)
+        SLEEP_TOOL_MARKER keep the original wake time
+        --- from: assistant (TestBot)
+        -# 💤 Sleeping until <t:1893488400:f> · waiting for the deploy
         -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*
         -# Woke after sleeping until <t:1893488400:f>
         Reason: waiting for the deploy
@@ -413,18 +356,11 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
 
     const th = ctx.discord.thread(thread.id)
 
-    await waitForBotMessageContaining({
-      discord: ctx.discord,
-      threadId: thread.id,
-      text: 'cancel-sleep-started',
-      timeout: 4_000,
-    })
-
     await waitForFooterMessage({
       discord: ctx.discord,
       threadId: thread.id,
       timeout: 4_000,
-      afterMessageIncludes: 'cancel-sleep-started',
+      afterMessageIncludes: '💤 Sleeping until',
       afterAuthorId: ctx.discord.botUserId,
     })
 
@@ -474,14 +410,12 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
       })
     }
 
-    expect(await th.text()).toMatchInlineSnapshot(`
+    expect((await th.text()).replace(/(💤 Sleeping until <t:)\d+/g, '$1WAKE')).toMatchInlineSnapshot(`
         "--- from: user (sleep-tester)
         SLEEP_CANCEL_MARKER wait for something
         --- from: assistant (TestBot)
         -# *using fake/fake-1*
-        -# ┣ roadie_sleep for 2h _cancel me_
-
-        cancel-sleep-started
+        -# 💤 Sleeping until <t:WAKE:f> · cancel me
         -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*
         --- from: user (sleep-tester)
         SLEEP_CANCEL_FOLLOWUP never mind, keep going
@@ -504,7 +438,7 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
         discord: ctx.discord,
         threadId: thread.id,
         timeout: 4_000,
-        afterMessageIncludes: 'sleep-started',
+        afterMessageIncludes: SLEEP_NOTICE,
         afterAuthorId: ctx.discord.botUserId,
       })
       const sessionId = await getThreadSession(thread.id)

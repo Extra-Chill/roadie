@@ -157,10 +157,6 @@ export function parseSleepWakeAt({
   return new Date(now.getTime() + amount * SLEEP_DURATION_MS[unit])
 }
 
-export function formatSessionSleepWakeAt(wakeAt: Date): string {
-  return `${wakeAt.toISOString().slice(0, 16).replace('T', ' ')} UTC`
-}
-
 export function formatSessionSleepWakePrompt({
   wakeAt,
   reason,
@@ -182,14 +178,14 @@ export function formatSessionSleepToolOutput({
   wakeAt: Date
   reason?: string
 }): string {
-  const until = formatSessionSleepWakeAt(wakeAt)
+  const until = wakeAt.toISOString()
   const reasonText = reason?.trim() ? ` Reason: ${reason.trim()}.` : ''
   return [
     `Sleeping until ${until}.${reasonText}`,
     'This tool result is not a wake. Do not continue the waited work. Do not call more tools.',
-    `Reply with one short line that you are waiting until ${formatChatTime(wakeAt)}, written exactly like that so chat shows the reader's local time, then stop.`,
+    'Roadie already posted the sleep notice. End the turn with no final text; do not repeat the wake time or reason.',
     'The real wake is a later Discord message that starts with "Woke after sleeping until". Only then continue the wait reason.',
-    'A new user message in this thread cancels the sleep. If you still need that later wake after answering, call roadie_sleep again with until set to the same UTC time.',
+    'A new user message in this thread cancels the sleep. If you still need that later wake after answering, call roadie_sleep again with until set to the same UTC timestamp above.',
   ].join(' ')
 }
 
