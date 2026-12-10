@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.102.0] - 2026-12-10
+
+### Added
+- add opt-in judge mode for group conversations
+
+### Fixed
+- show one compact sleep notice
+
 ## [0.101.3] - 2026-12-09
 
 ### Fixed
