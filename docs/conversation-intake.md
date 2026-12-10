@@ -152,6 +152,21 @@ load personal context, dismiss interactive prompts, or cancel a planned wake.
 The next response-producing turn can see that data in conversation history.
 Shared history remains shared; intake is not a private-context boundary.
 
+Discord message edits in a thread with a Roadie session appear as context-only
+notes with the current text and attachments. When Discord still has the previous
+state in Roadie's message cache, the note also names removed files. Edits that
+only change embeds, pins, or CDN signatures do not produce a note when the
+previous state is known.
+
+Use `roadie_thread_messages` to check the current state without a shell. It
+reads only the session's own Discord thread, defaults to 20 messages, caps a
+page at 50, and accepts the oldest returned message ID as `before` for pagination.
+It only lists attachments still on each message. Roadie caches original inbound
+files up to 25 MiB each in the background so the bytes can survive CDN expiry
+or message deletion. Completed downloads appear as local paths in the prompt
+if ready and on later tool reads. A new thread's first upload is stored under
+`<data dir>/attachments/thread-<thread id>/` if no session ID exists yet.
+
 ## Verification
 
 The same scenario runs through both native adapters, their digital twins and

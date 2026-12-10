@@ -38,7 +38,7 @@ import {
   isCurrentThreadSessionBinding,
   setThreadWorkingDirectory,
 } from './database.js'
-import { stopAgentBackend } from './agent-backend/registry.js'
+import { isRetiredSession, stopAgentBackend } from './agent-backend/registry.js'
 import { resolveSessionWorkingDirectory, git } from './git-utils.js'
 import {
   escapeBackticksInCodeBlocks,
@@ -52,6 +52,7 @@ import {
   hasRoadieShellPermission,
   hasNoRoadieRole,
   resolveGuildMessageMember,
+  resolveWorkingDirectory,
 } from './discord-utils.js'
 import {
   getSystemMessage,
@@ -61,6 +62,8 @@ import {
 import YAML from 'yaml'
 import { getFileAttachments, getStarterMessageText, getTextAttachments, isMissingReadableMessageContent, resolveContentMentions } from './message-formatting.js'
 import {
+  admitsDiscordContextAuthor,
+  preprocessWithInboundCache,
   preprocessExistingThreadMessage,
   preprocessNewThreadMessage,
   preprocessChannelMessage,
@@ -107,6 +110,7 @@ import {
 import { store } from './store.js'
 import { claimThreadMessage, runThreadBackfill } from './discord-thread-backfill.js'
 import { backfillNote } from './thread-backfill.js'
+import { formatMessageEditNote, type MessageEditSnapshot } from './session-handler/message-edit-note.js'
 
 export {
   initDatabase,
@@ -1101,20 +1105,24 @@ export async function startDiscordBot({
                 scheduledTaskRunId: sessionStartSource.scheduledTaskRunId,
               }
             : undefined,
-          preprocess: spoken ? async () => ({ prompt: content, mode: 'direct' as const }) : async () => {
-            if (promptCard) return resolveMessagePrompt({
-              message, thread, text: content, includeExtras: false,
-              excludeTextAttachment: promptCard.displayAttachmentName,
-            })
-            const resolved = await preprocessExistingThreadMessage({
-              message,
-              thread,
-              isCliInjected: isCliInjectedPrompt,
-            })
-            if (!backfill || resolved.skip) return resolved
-            const note = backfillNote({ timestamp: message.createdAt.toISOString(), overflow: backfill.overflow })
-            return { ...resolved, prompt: `${note}\n${resolved.prompt}` }
-          },
+          preprocess: () => preprocessWithInboundCache({
+            message, scope: { threadId: thread.id, sessionId: runtime.state?.sessionId || hasExistingSession },
+            preprocess: async () => {
+              if (spoken) return { prompt: content, mode: 'direct' }
+              if (promptCard) return resolveMessagePrompt({
+                message, thread, text: content, includeExtras: false,
+                excludeTextAttachment: promptCard.displayAttachmentName,
+              })
+              const resolved = await preprocessExistingThreadMessage({
+                message,
+                thread,
+                isCliInjected: isCliInjectedPrompt,
+              })
+              if (!backfill || resolved.skip) return resolved
+              const note = backfillNote({ timestamp: message.createdAt.toISOString(), overflow: backfill.overflow })
+              return { ...resolved, prompt: `${note}\n${resolved.prompt}` }
+            },
+          }),
         })
       }
 
@@ -1265,9 +1273,10 @@ export async function startDiscordBot({
             noReply: intake.outcome === 'context' || undefined,
             contextOnly: intake.outcome === 'context' || undefined,
             judgeResponse: intake.judge,
-            preprocess: async () => {
-              return preprocessChannelMessage({ message, isCliInjected: isCliInjectedPrompt, forwarded })
-            },
+            preprocess: () => preprocessWithInboundCache({
+              message, scope: { threadId: channel.id, sessionId: runtime.state?.sessionId || hasExistingSession },
+              preprocess: () => preprocessChannelMessage({ message, isCliInjected: isCliInjectedPrompt, forwarded }),
+            }),
           })
           return
         }
@@ -1330,9 +1339,10 @@ export async function startDiscordBot({
           sourceThreadId: thread.id,
           sourceChannelId: message.channelId,
           appId: currentAppId,
-          preprocess: async () => {
-            return preprocessNewThreadMessage({ message, thread, forwarded })
-          },
+          preprocess: () => preprocessWithInboundCache({
+            message, scope: { threadId: thread.id },
+            preprocess: () => preprocessNewThreadMessage({ message, thread, forwarded }),
+          }),
         })
       } else {
         // discordLogger.log(`Channel type ${channel.type} is not supported`)
@@ -1376,6 +1386,46 @@ export async function startDiscordBot({
     })
   activeDiscordIntake = handleDiscordIntake
   discordClient.on(Events.MessageCreate, handleNativeMessage)
+  discordClient.on(Events.MessageUpdate, async (previous, updated) => {
+    const thread = updated.channel
+    if (!thread.isThread() || updated.author?.bot || decideRespond(thread.id) === 'ignore') return
+
+    const snapshot = (message: Message): MessageEditSnapshot => ({
+      content: message.content,
+      attachments: [...message.attachments.values()].map(({ id, name, url }) => ({ id, filename: name, url })),
+    })
+    const before = previous.partial ? undefined : snapshot(previous)
+    // An old partial cannot be fetched retroactively. Capture the event's
+    // edit timestamp before fetching, since REST only knows the latest state.
+    const editedTimestamp = updated.editedTimestamp
+    const slot = reserveThreadIngress(thread.id)
+    await runInThreadIngressSlot(slot, async () => {
+      try {
+        const current = updated.partial ? await updated.fetch() : updated
+        if (current.author.bot || current.system || (!before && !editedTimestamp)) return
+        const author = { id: current.author.id, name: current.member?.displayName || current.author.displayName }
+        const prompt = formatMessageEditNote({ messageId: current.id, author, before, after: snapshot(current) })
+        if (!prompt) return
+        await slot.wait
+        const sessionId = await getThreadSession(thread.id)
+        if (!sessionId || isRetiredSession(sessionId) || !await isCurrentThreadSessionBinding(thread.id)) return
+        if (!await admitsDiscordContextAuthor(current)) return
+        let runtime = getRuntime(thread.id)
+        if (!runtime || !runtime.state?.sessionId) {
+          const resolved = await resolveWorkingDirectory({ channel: thread })
+          if (!resolved) return
+          runtime = getOrCreateRuntime({
+            threadId: thread.id, thread, sessionId, appId: currentAppId,
+            projectDirectory: resolved.projectDirectory, sdkDirectory: resolved.workingDirectory,
+            channelId: thread.parentId ?? undefined,
+          })
+        }
+        await runtime.enqueueIncoming({ prompt, userId: author.id, username: author.name, contextOnly: true, expectedSessionId: sessionId })
+      } catch (error) {
+        discordLogger.warn(`[INGRESS] Could not record Discord message edit ${updated.id}:`, error)
+      }
+    })
+  })
   stopVoiceBridge?.()
   stopVoiceBridge = installVoiceBridge(discordClient, handleDiscordIntake)
 

@@ -26,18 +26,38 @@ import { channelAllowsSpeaker } from './channel-policy.js'
 import { getCachedPerson, resolvePerson } from './identity.js'
 import { hasNoRoadieRole, hasRoadieBotPermission, resolveGuildMessageMember } from './discord-utils.js'
 import { createLogger, LogPrefix } from './logger.js'
+import { cacheInboundAttachments, findInboundAttachment, type AttachmentScope } from './inbound-attachments.js'
 
 const logger = createLogger(LogPrefix.SESSION)
 
 export type { PreprocessResult }
 
+/** Start the cache before ordinary preprocessing; never wait for its downloads. */
+export async function preprocessWithInboundCache({ message, scope, preprocess }: {
+  message: Message
+  scope: AttachmentScope
+  preprocess: () => Promise<PreprocessResult>
+}): Promise<PreprocessResult> {
+  if (message.author.bot || !message.attachments.size) return preprocess()
+  const files = [...message.attachments.values()].map(({ id, name, url, size }) => ({ id, filename: name, url, size }))
+  const { paths } = cacheInboundAttachments({ scope, messageId: message.id, files })
+  const result = await preprocess()
+  if (result.skip) return result
+  const cached = await Promise.all(files.map(async (file) => {
+    const localPath = paths.get(file.id) ?? await findInboundAttachment(scope, message.id, file).catch(() => undefined)
+    return localPath ? { filename: file.filename, localPath } : undefined
+  }))
+  const available = cached.filter(Boolean)
+  if (available.length === 0) return result
+  return { ...result, prompt: [result.prompt, `Cached Discord attachments: ${JSON.stringify(available)}`].filter(Boolean).join('\n\n') }
+}
+
 const REPLIED_MESSAGE_TEXT_LIMIT = 1_000
 const THREAD_HISTORY_LIMIT = 20
 const THREAD_HISTORY_TEXT_LIMIT = 8_000
 
-/** Apply the same audience and session permissions as live Discord ingress,
- * without sending denial replies for historical messages. */
-async function admitsHistoryAuthor(message: Message): Promise<boolean> {
+/** Apply live Discord ingress permissions without sending denial replies. */
+export async function admitsDiscordContextAuthor(message: Message): Promise<boolean> {
   if (message.author.bot || message.system || !message.guild) return false
   const member = await resolveGuildMessageMember(message)
   if (!member) return false
@@ -67,7 +87,7 @@ async function getEarlierThreadMessages(message: Message, thread: ThreadChannel,
     for (const earlier of recent) {
       if (remaining <= 0) break
       if (earlier.id === starterId || earlier.id === thread.id || BigInt(earlier.id) >= BigInt(message.id)) continue
-      if (!await admitsHistoryAuthor(earlier)) continue
+      if (!await admitsDiscordContextAuthor(earlier)) continue
       const text = [resolveMentions(earlier), await getTextAttachments(earlier)].filter(Boolean).join('\n\n')
       if (!text.trim()) continue
       const name = earlier.member?.displayName || earlier.author.displayName || earlier.author.username
