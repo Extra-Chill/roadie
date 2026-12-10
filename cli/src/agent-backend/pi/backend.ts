@@ -54,6 +54,7 @@ import {
   type AgentBackendEvent,
   type AgentBackendProvider,
   type AgentCommand,
+  type AgentMcpRefresh,
   type AgentPermissionRule,
   type AgentPromptPart,
   type AgentProviderCatalog,
@@ -65,7 +66,7 @@ import { readPiSessionMessages } from './session-file.js'
 import { roadieToolSchemas, runRoadieTool } from '../../roadie-tools.js'
 import { ROADIE_PI_BASE_PROMPT } from './prompt.js'
 import { agentFor, piAgents } from './agents.js'
-import { FORM_TITLE, ROADIE_APPEND_COMMAND } from './roadie-extension.js'
+import { FORM_TITLE, MCP_REFRESH_TITLE, ROADIE_APPEND_COMMAND } from './roadie-extension.js'
 import { McpFormRequests } from './form-requests.js'
 import { permissionToolName, projectMcpServers, writeMcpFile, type PiMcpServer } from './mcp.js'
 import { appendFileEditEvents, isFileEditTool } from '../../file-edit-log.js'
@@ -414,6 +415,8 @@ export class PiBackendProvider implements AgentBackendProvider {
   private catalogCache?: { promise: Promise<AgentProviderCatalog | Error>; at: number }
   /** Servers added through the backend (per-person MCP), and enabled-state overrides, by directory. */
   private addedMcp = new Map<string, Record<string, PiMcpServer>>()
+  // Store refresh callbacks in Roadie only; the Pi config contains access headers, not refresh credentials.
+  private mcpRefreshers = new Map<string, Map<string, AgentMcpRefresh>>()
   private mcpEnabled = new Map<string, Map<string, boolean>>()
   /** The person key behind each added per-person server, by directory: form consent knows its person. */
   private mcpOwners = new Map<string, Record<string, string>>()
@@ -463,11 +466,18 @@ export class PiBackendProvider implements AgentBackendProvider {
         commands: ({ directory }) => this.commands(directory),
       },
       mcp: {
-        addRemote: async ({ directory, name, url, headers, owner, unavailable }) => {
+        addRemote: async ({ directory, name, url, headers, owner, unavailable, refreshAuth }) => {
           this.addedMcp.set(directory, {
             ...this.addedMcp.get(directory),
             [name]: { url, headers, enabled: true, exposure: 'direct', ...(unavailable ? { unavailable } : {}) },
           })
+          const refreshers = this.mcpRefreshers.get(directory) ?? new Map<string, AgentMcpRefresh>()
+          if (refreshAuth) {
+            refreshers.set(name, refreshAuth)
+            this.mcpRefreshers.set(directory, refreshers)
+          } else {
+            refreshers.delete(name)
+          }
           if (owner) this.mcpOwners.set(directory, { ...this.mcpOwners.get(directory), [name]: owner })
           this.refreshMcp(directory)
         },
@@ -903,6 +913,10 @@ export class PiBackendProvider implements AgentBackendProvider {
       this.onForm(session, uiId, String(record.placeholder ?? ''))
       return
     }
+    if (record.method === 'input' && record.title === MCP_REFRESH_TITLE) {
+      void this.onMcpRefresh(session, uiId, String(record.placeholder ?? ''))
+      return
+    }
     if (record.method === 'input' && record.title === TOOL_TITLE) {
       void this.runTool(session, uiId, String(record.placeholder ?? ''))
       return
@@ -960,6 +974,43 @@ export class PiBackendProvider implements AgentBackendProvider {
         metadata: { tool: call.tool, input: call.input },
       },
     }], record)
+  }
+
+  /** Refresh in Roadie, then let Pi re-read its private MCP config. No tokens travel over UI RPC. */
+  private async onMcpRefresh(session: RunningSession, uiId: string, request: string) {
+    const { directory } = session
+    let ready = false
+    try {
+      const { server, rejectedAccessFingerprint } = JSON.parse(request) as { server?: unknown; rejectedAccessFingerprint?: unknown }
+      if (typeof server === 'string' && typeof rejectedAccessFingerprint === 'string' && /^[a-f0-9]{64}$/.test(rejectedAccessFingerprint)) {
+        const refreshers = this.mcpRefreshers.get(directory)
+        const refresh = refreshers?.get(server)
+        const before = this.addedMcp.get(directory)?.[server]
+        if (before?.unavailable) {
+          // A concurrent request may already have published the reconnect message.
+          ready = true
+        } else if (refresh && before && this.mcpEnabled.get(directory)?.get(server) !== false) {
+          const result = await refresh(rejectedAccessFingerprint)
+          const servers = this.addedMcp.get(directory)
+          const latest = servers?.[server]
+          if (servers && latest && this.mcpEnabled.get(directory)?.get(server) !== false) {
+            if (result && latest === before) {
+              servers[server] = 'headers' in result
+                ? { ...before, headers: result.headers }
+                : { ...before, headers: {}, unavailable: result.unavailable }
+              this.refreshMcp(directory)
+              ready = true
+            } else {
+              // A concurrent registration/refresh can have published newer headers already.
+              ready = latest !== before
+            }
+          }
+        }
+      }
+    } catch {
+      // Leave the original tool error in place if refresh or config publication failed.
+    }
+    session.process.send({ type: 'extension_ui_response', id: uiId, ...(ready ? { value: 'ready' } : { cancelled: true }) })
   }
 
   /** Surface an MCP form elicitation as Roadie's form event; replyForm answers it. */
