@@ -222,6 +222,8 @@ export async function sendDiscordMessageWithOptionalAttachment({
   rest,
   splitInsteadOfAttach,
   files,
+  allowedMentions = store.getState().allowedMentions,
+  attachmentContent,
 }: {
   channelId: string
   prompt: string
@@ -235,6 +237,9 @@ export async function sendDiscordMessageWithOptionalAttachment({
   splitInsteadOfAttach?: boolean
   /** Local file paths to attach to the message (images, text files, etc.). */
   files?: string[]
+  allowedMentions?: ReturnType<typeof store.getState>['allowedMentions']
+  /** Visible message content when a long prompt is sent as an attachment. */
+  attachmentContent?: string
 }): Promise<{ id: string }> {
   const discordMaxLength = 2000
 
@@ -260,7 +265,7 @@ export async function sendDiscordMessageWithOptionalAttachment({
     const longPrompt = prompt.length > discordMaxLength
       ? buildLongPromptMessage(prompt)
       : undefined
-    const content = longPrompt ? longPrompt.content : prompt
+    const content = longPrompt ? (attachmentContent ?? longPrompt.content) : prompt
 
     const allFiles: Array<{ data: Uint8Array; filename: string; mimeType: string }> =
       files.map((file) => ({
@@ -289,7 +294,7 @@ export async function sendDiscordMessageWithOptionalAttachment({
         content,
         attachments,
         embeds,
-        allowed_mentions: { parse: store.getState().allowedMentions },
+        allowed_mentions: { parse: allowedMentions },
       }),
     )
 
@@ -321,7 +326,7 @@ export async function sendDiscordMessageWithOptionalAttachment({
       body: {
         content: prompt,
         embeds,
-        allowed_mentions: { parse: store.getState().allowedMentions },
+        allowed_mentions: { parse: allowedMentions },
       },
     })) as { id: string }
   }
@@ -344,7 +349,7 @@ export async function sendDiscordMessageWithOptionalAttachment({
           content: chunk,
           // Only attach embeds to the first message
           ...(firstMessage ? {} : { embeds }),
-          allowed_mentions: { parse: store.getState().allowedMentions },
+          allowed_mentions: { parse: allowedMentions },
         },
       })) as { id: string }
       if (!firstMessage) firstMessage = message
@@ -354,7 +359,8 @@ export async function sendDiscordMessageWithOptionalAttachment({
 
   return (await rest.post(Routes.channelMessages(channelId), prepareDiscordPromptMessage({
     prompt,
-    metadata: { embeds, allowed_mentions: { parse: store.getState().allowedMentions.map((mention) => ({
+    attachmentContent,
+    metadata: { embeds, allowed_mentions: { parse: allowedMentions.map((mention) => ({
       roles: AllowedMentionsTypes.Role,
       users: AllowedMentionsTypes.User,
       everyone: AllowedMentionsTypes.Everyone,

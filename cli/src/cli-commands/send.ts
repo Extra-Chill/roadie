@@ -20,7 +20,8 @@ import { parseSessionSearchPattern, findFirstSessionSearchHit, buildSessionSearc
 import { sendPromptCard } from '../prompt-cards.js'
 import { buildStartMarker, type SessionRun } from '../system-message.js'
 import { createDiscordRest } from '../discord-urls.js'
-import { archiveThread, buildThreadStartEmbeds, ensureThreadMember, uploadFilesToDiscord, stripMentions } from '../discord-utils.js'
+import { archiveThread, ensureThreadMember, uploadFilesToDiscord } from '../discord-utils.js'
+import { sendDiscordChannelStarter } from '../discord-channel-starter.js'
 import { setDataDir, getDataDir, getLockPort } from '../config.js'
 import { getSendToken, remoteSendOptions, sendViaRunningBot, shouldSendRemotely } from '../remote-send.js'
 import { AGENT_SEND_NONCE_ENV } from '../session-handler/agent-send-person.js'
@@ -360,14 +361,6 @@ async function sendToChannel(ctx: SendContext): Promise<void> {
 
   cliLogger.log('Creating starter message...')
 
-  const cleanPrompt = stripMentions(prompt)
-  const baseThreadName =
-    name ||
-    (cleanPrompt.length > 80
-      ? cleanPrompt.slice(0, 77) + '...'
-      : cleanPrompt)
-  const threadName = baseThreadName
-
   if (parsedSchedule) {
     const payload: ScheduledTaskPayload = {
       kind: 'channel',
@@ -401,27 +394,22 @@ async function sendToChannel(ctx: SendContext): Promise<void> {
     process.exit(0)
   }
 
-  // Embed marker for auto-start sessions (unless --notify-only)
-  // Bot parses this YAML to know it should start a session and set the initial user
-  const embedMarker = notifyOnly ? undefined : buildStartMarker(sessionRun(options, resolvedUser), { cwd: resolvedCwd, agentSendNonce: process.env[AGENT_SEND_NONCE_ENV] || undefined })
-  const autoStartEmbed = embedMarker
-    ? await buildThreadStartEmbeds(embedMarker)
-    : undefined
-
-  const starterMessage = await sendDiscordMessageWithOptionalAttachment({
+  const { messageId, thread: threadData } = await sendDiscordChannelStarter({
     channelId,
     prompt,
     botToken,
-    embeds: autoStartEmbed,
     rest,
+    name,
+    // Notify-only sends to non-project channels don't need a thread.
+    createThread: !notifyOnly || Boolean(channelConfig),
+    run: notifyOnly ? undefined : sessionRun(options, resolvedUser),
+    markerOptions: { cwd: resolvedCwd, agentSendNonce: process.env[AGENT_SEND_NONCE_ENV] || undefined },
     splitInsteadOfAttach: notifyOnly,
     files: filePaths,
   })
 
-  // For notify-only on non-project channels, just post the message without
-  // creating a thread. There's no session to start, so a thread is unnecessary.
-  if (notifyOnly && !channelConfig) {
-    const messageUrl = `https://discord.com/channels/${channelData.guild_id}/${channelId}/${starterMessage.id}`
+  if (!threadData) {
+    const messageUrl = `https://discord.com/channels/${channelData.guild_id}/${channelId}/${messageId}`
     note(
       `Channel: #${channelData.name}\n\nMessage sent.\n\nURL: ${messageUrl}`,
       '✅ Message Sent',
@@ -429,18 +417,6 @@ async function sendToChannel(ctx: SendContext): Promise<void> {
     process.stdout.write(`${messageUrl}\n`)
     process.exit(0)
   }
-
-  cliLogger.log('Creating thread...')
-
-  const threadData = (await rest.post(
-    Routes.threads(channelId, starterMessage.id),
-    {
-      body: {
-        name: threadName.slice(0, 100),
-        auto_archive_duration: 1440, // 1 day
-      },
-    },
-  )) as { id: string; name: string }
 
   cliLogger.log('Thread created!')
 

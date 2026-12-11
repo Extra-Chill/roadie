@@ -49,6 +49,27 @@ The default continuation is `eligible`, join is `mention`, and other is
 channel audience/capability restrictions and identity/platform access checks
 remain bounds; intake cannot grant eligibility.
 
+## Shell-free issue reports (Discord)
+
+Set `ROADIE_REPORT_CHANNEL_ID` on the running bot to the ID of one Discord
+server text channel with an existing Roadie project directory. The channel
+must be a valid `roadie send --channel` destination, and the bot needs access
+to post messages and create public threads there. Leave the variable unset to
+disable reporting.
+
+From a Discord thread, a session can call `roadie_report_issue` with a `title`
+and `body`, even if its shell is denied. Roadie opens a thread and starts a
+triage session using the intake channel's project and model/agent defaults.
+The starter includes the current Discord speaker's name and ID when available,
+plus a link back to the source thread. Only include information appropriate for
+people who can read the intake channel. Reports cannot be opened from within
+the intake channel itself.
+
+`ROADIE_REPORT_HOURLY_LIMIT` sets the maximum attempts per Discord user per
+rolling hour (default: `5`; use a positive integer). When the user is unknown,
+Roadie limits by source session instead. The quota is tracked in the bot process
+and resets when it restarts.
+
 ## Mention-only channels with ambient context
 
 A channel can reply only to explicit mentions or commands while every other
