@@ -2306,7 +2306,7 @@ export class ThreadSessionRuntime {
       events: this.eventBuffer,
       sessionId,
     })
-    if (turnStartTime !== undefined) {
+    if (turnStartTime !== undefined && this.chat.capabilities.footers !== false) {
       await this.emitFooter({
         completedAt,
         runStartTime: turnStartTime,
@@ -2316,7 +2316,7 @@ export class ThreadSessionRuntime {
     this.resetPerRunState()
     this.clearBufferedPartsForMessages(assistantMessageIds)
     logger.log(
-      `[ASSISTANT COMPLETED] footer emitted for message ${completedMessageId} sessionId=${sessionId} ${this.formatRunStateForLog()}`,
+      `[ASSISTANT COMPLETED] turn finished for message ${completedMessageId} sessionId=${sessionId} ${this.formatRunStateForLog()}`,
     )
   }
 
@@ -4288,7 +4288,7 @@ export class ThreadSessionRuntime {
     model: { providerID: string; modelID: string }
     agent?: string
   }): Promise<void> {
-    if (!createdNewSession) {
+    if (!createdNewSession || this.chat.capabilities.footers === false) {
       return
     }
 
