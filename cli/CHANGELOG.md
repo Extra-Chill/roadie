@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.102.1] - 2026-12-11
+
+### Fixed
+- let platform threads suppress status footers
+
 ## [0.102.0] - 2026-12-10
 
 ### Added
