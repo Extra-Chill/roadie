@@ -23,7 +23,7 @@ test.each([
     sendPartMessage: vi.fn(),
     unquoteFinalTextPart: vi.fn(),
     activity: { settle: vi.fn() },
-    chat: { setReplyAnchor: vi.fn() },
+    chat: { capabilities: { rename: false, typing: false }, setReplyAnchor: vi.fn() },
     maybeNotifyPromptCacheClear: vi.fn(),
     typing: { stopTyping: vi.fn() },
     resetPerRunState: vi.fn(),

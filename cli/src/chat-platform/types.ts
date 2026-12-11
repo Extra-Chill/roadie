@@ -72,7 +72,12 @@ export type ChatThread = {
   readonly activityCards?: ChatActivityCards
   /** Name the activity card summary uses (`<name> is working`). Defaults to Roadie. */
   readonly agentName?: string
-  readonly capabilities: { rename: boolean; typing: boolean }
+  readonly capabilities: {
+    rename: boolean
+    typing: boolean
+    /** Set to false to suppress the model banner and completion footer. Defaults to true. */
+    footers?: boolean
+  }
   footerMentionUserId(sessionUserId?: string): Promise<string | undefined>
   /** Platform id of the thread (or of the channel, for inline conversations). */
   readonly id: string
