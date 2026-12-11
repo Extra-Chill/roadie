@@ -123,12 +123,13 @@ export class SlackChatThread implements ChatThread {
     this.botUserId = options.botUserId
     this.interactions = {
       permission: async ({ permission, directory, subtaskLabel }) => {
+        const text = `**Permission Required**\n${subtaskLabel ? `From: ${subtaskLabel}\n` : ''}${permission.permission}: ${permission.patterns.join(', ')}`
         const contextHash = await this.show({
           kind: 'permission',
           directory,
           sessionId: permission.sessionId,
           requestIds: [permission.id],
-          text: `**Permission Required**\n${subtaskLabel ? `From: ${subtaskLabel}\n` : ''}${permission.permission}: ${permission.patterns.join(', ')}`,
+          text,
           blocks: (hash) => [
             {
               type: 'actions',
@@ -142,7 +143,7 @@ export class SlackChatThread implements ChatThread {
         })
         const pending = this.pending.get(contextHash)!
         this.armPermissionTimeout(contextHash, pending)
-        return { contextHash, messageId: pending.messageId }
+        return { contextHash, messageId: pending.messageId, text }
       },
       addPermissionRequest: ({ contextHash, requestId }) => {
         const pending = this.pending.get(contextHash)
@@ -162,14 +163,15 @@ export class SlackChatThread implements ChatThread {
             (item) => item.kind === 'question' && item.requestIds.includes(input.requestId),
           )
         )
-          return
-        await this.show({
+          return []
+        const text = input.input.questions.map((q) => q.question).join('\n')
+        const hash = await this.show({
           kind: 'question',
           directory: input.directory,
           sessionId: input.sessionId,
           requestIds: [input.requestId],
           questions: input.input.questions,
-          text: input.input.questions.map((q) => q.question).join('\n'),
+          text,
           blocks: (hash) => [
             ...input.input.questions.flatMap((question, index) => [
               section(question.question),
@@ -200,6 +202,8 @@ export class SlackChatThread implements ChatThread {
             },
           ],
         })
+        const messageId = this.pending.get(hash)?.messageId
+        return messageId ? [{ id: messageId, text }] : []
       },
       actions: async (input) => {
         await this.show({

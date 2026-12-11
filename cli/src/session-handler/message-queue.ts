@@ -5,6 +5,7 @@
 // including while a question is pending, so speaker policies stay isolated.
 // The runtime owns prompt submission and the serial action queue.
 
+import { sendStatusNotice } from '../conversation-actions.js'
 import crypto from 'node:crypto'
 import type { ChatThread } from '../chat-platform/types.js'
 import {
@@ -351,7 +352,7 @@ export class MessageQueue {
         : item.prompt.replace(/\s+/g, ' ').trim().slice(0, 150)
       return asSubtext(`Executing queued prompt from ${item.username}: ${preview}`)
     })()
-    const sendResult = await this.opts.chat.sendNotice(content, replyTarget ? { replyTo: replyTarget } : undefined)
+    const sendResult = await sendStatusNotice(this.opts.chat, content, replyTarget ? { replyTo: replyTarget } : undefined)
     if (sendResult instanceof Error) {
       discordLogger.error('Failed to send queue drain indicator:', sendResult)
     }

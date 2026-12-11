@@ -237,6 +237,11 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 | `session_error` | `{ sessionId, threadId, message, parentSessionId? }` |
 | `child_session_started` | `{ parentSessionId, childSessionId, agent?, description?, status?, threadId }` |
 | `child_session_finished` | `{ parentSessionId, childSessionId, agent?, description?, status?, threadId }` |
+| `thread_created` | `{ platform, channelId, threadId, parentThreadId?, title?, createdBy?: { id, displayName? }, createdAt }` |
+| `message_received` | `{ platform, channelId, threadId, messageId, author: { id, displayName?, isBot }, text, attachments, createdAt }` |
+| `message_sent` | `{ platform, channelId, threadId, messageId, sessionId?, text, attachments, footer, createdAt }` |
+| `message_edited` | `{ platform, channelId, threadId, messageId, text, editedAt }` |
+| `message_deleted` | `{ platform, channelId, threadId, messageId, deletedAt }` |
 
 Plugins can also register a whole chat platform with `roadie.registerChatPlatform({ id, start })` — the same registry Discord and Slack go through — and run it with `--platform <id>`, alone or alongside the built-in platforms. See [docs/chat-platforms.md](docs/chat-platforms.md).
 
@@ -311,6 +316,17 @@ Names come only from your configuration; Roadie never adds variables on its own 
 | `{person_id}` | Host person id from the `person` filter, recorded with the actor |
 
 There is no `{thread_url}`: building one needs platform-specific context (a Discord guild id, a Slack workspace) that Roadie does not track per turn. An invalid variable name or an unknown field stops startup with an error rather than exporting a wrong value, and a field with no value for a turn (no channel yet, a turn without a human speaker) leaves that variable unset.
+
+### Conversation actions
+
+The `thread_created` and `message_*` actions describe each conversation the same way on Discord, Slack and plugin chat platforms, so a host can keep its own record without platform code. `attachments` is `[{ url, name?, contentType? }]`, times are ISO 8601, and `messageId` is the platform's stable id (a Discord snowflake, a Slack `ts`).
+
+- `thread_created` fires once for each thread Roadie starts or adopts, including threads started by `roadie send`. A fork carries `parentThreadId`, the thread it was forked from. A conversation held in a channel or DM uses the channel id as its `threadId`.
+- `message_received` fires only after intake admits a message (channel policy, mention rules and identity all passed). Chatter Roadie ignores is never reported.
+- `message_sent` fires once for each message Roadie posts: assistant text, and permission and question prompts. Tool-call internals are not reported. Footers and status lines carry `footer: true`. A long reply split across several platform messages is reported once per message.
+- `message_edited` and `message_deleted` report edits and deletions in threads Roadie holds: Roadie's own edits (such as final text it unquotes in place) and people's edits and deletions where the platform delivers them.
+
+Listeners run fire-and-forget. A listener that throws is logged and never delays or blocks delivery, and payloads are frozen, so one listener can't change what the next one sees.
 
 ### Subagents
 

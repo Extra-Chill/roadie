@@ -4,6 +4,7 @@
 // the prompt is sent with that agent and the session keeps that agent afterwards.
 // Optional last `variant` option sets the model thinking level for that agent.
 
+import { emitThreadCreated } from '../conversation-actions.js'
 import { backendChannelId, getAgentBackendProvider } from '../agent-backend/registry.js'
 import { AgentRequestError } from '../agent-backend/types.js'
 import {
@@ -757,6 +758,14 @@ async function handleQuickAgentWithPrompt({
       name: threadName.slice(0, 80),
       autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
       reason: `${resolvedAgentName} agent prompt`,
+    })
+    emitThreadCreated({
+      platform: 'discord',
+      channelId: channel.id,
+      threadId: thread.id,
+      title: thread.name,
+      createdBy: { id: command.user.id, displayName: command.user.displayName },
+      createdAt: thread.createdTimestamp,
     })
 
     await thread.members.add(command.user.id)

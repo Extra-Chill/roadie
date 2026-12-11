@@ -71,12 +71,21 @@ Inside `start()`, a platform wires its ingress to the shared runtime:
    `recordConversationAdmission` (`src/conversation-intake.ts`),
 2. get a runtime with `getOrCreateRuntime({ threadId, chat })`, where `chat`
    is its `ChatThread` (`src/chat-platform/types.ts`), and feed it with
-   `runtime.enqueueIncoming(...)`,
+   `runtime.enqueueIncoming(...)`; pass the admitted platform message as
+   `received` so the runtime reports it as `message_received`,
 3. register a parent resolver (`setChannelParentResolver(resolver, { key: id })`)
    so channel policy can walk its thread ids back to channel ids, and an IPC
    registration (`startIpcPolling({ resolveChatThread })`) if
    `roadie send` should reach its threads,
 4. call `markChatPlatformReady(id, true)` once ingress is live.
+
+Conversation actions (see the README's hook tables) are shared too. The
+runtime reports `message_received` from `received` and `message_sent` for
+whatever it posts through the `ChatThread`. Return the platform's message id
+from `sendMessage`/`sendPart`, and `parts` when one call posts several
+messages. The platform calls `emitThreadCreated` (`src/conversation-actions.ts`)
+when it starts or adopts a thread, and `emitMessageEdited` /
+`emitMessageDeleted` for edits and deletions it learns of from the platform.
 
 `src/chat-platform/test-chat-platform.ts` is a complete in-memory reference
 implementation; `src/chat-platform/platform-registry.e2e.test.ts` runs it

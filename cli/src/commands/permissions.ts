@@ -141,7 +141,7 @@ export async function showPermissionButtons({
   permission: AgentPermissionRequest
   directory: string
   subtaskLabel?: string
-}): Promise<{ messageId: string; contextHash: string }> {
+}): Promise<{ messageId: string; contextHash: string; text: string }> {
   const contextHash = crypto.randomBytes(8).toString('hex')
 
   const context: PendingPermissionContext = {
@@ -231,8 +231,9 @@ export async function showPermissionButtons({
     `**Type:** \`${permission.permission}\`\n` +
     externalDirLine +
     (patternStr ? `**Pattern:** \`${patternStr}\`` : '')
+  const text = fullContent.slice(0, 1900)
   const permissionMessage = await thread.send({
-    content: fullContent.slice(0, 1900),
+    content: text,
     components: [actionRow],
     flags: NOTIFY_MESSAGE_FLAGS | MessageFlags.SuppressEmbeds,
   })
@@ -241,7 +242,7 @@ export async function showPermissionButtons({
 
   logger.log(`Showed permission buttons for ${permission.id}`)
 
-  return { messageId: permissionMessage.id, contextHash }
+  return { messageId: permissionMessage.id, contextHash, text }
 }
 
 function updatePermissionMessage({

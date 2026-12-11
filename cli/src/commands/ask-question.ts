@@ -135,7 +135,7 @@ export async function showAskUserQuestionDropdowns({
   input: AskUserQuestionInput
   /** Suppress notification when queue has pending items */
   silent?: boolean
-}): Promise<void> {
+}): Promise<Array<{ id: string; text: string }>> {
   const existingPending = findPendingQuestionContextForRequest({
     threadId: thread.id,
     requestId,
@@ -144,7 +144,7 @@ export async function showAskUserQuestionDropdowns({
     logger.log(
       `Deduped question ${requestId} for thread ${thread.id} (existing context ${existingPending.contextHash})`,
     )
-    return
+    return []
   }
 
   const contextHash = crypto.randomBytes(8).toString('hex')
@@ -164,6 +164,7 @@ export async function showAskUserQuestionDropdowns({
   pendingQuestionContexts.set(contextHash, context)
 
   // Send one message per question with its dropdown directly underneath
+  const posted: Array<{ id: string; text: string }> = []
   for (let i = 0; i < input.questions.length; i++) {
     const q = input.questions[i]!
 
@@ -198,8 +199,9 @@ export async function showAskUserQuestionDropdowns({
     const actionRow =
       new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu)
 
+    const content = `**${(q.header || '').slice(0, 200)}**\n${q.question.slice(0, 1700)}`
     const sendResult = await thread.send({
-      content: `**${(q.header || '').slice(0, 200)}**\n${q.question.slice(0, 1700)}`,
+      content,
       components: [actionRow],
       flags: silent ? SILENT_MESSAGE_FLAGS : NOTIFY_MESSAGE_FLAGS,
     }).catch((e) => new DiscordOperationError({ operation: 'sendQuestionDropdown', cause: e }))
@@ -215,13 +217,15 @@ export async function showAskUserQuestionDropdowns({
           logger.error('Failed to abort session after question send failure:', abortResult)
         }
       }
-      return
+      return posted
     }
+    posted.push({ id: sendResult.id, text: content })
   }
 
   logger.log(
     `Showed ${input.questions.length} question dropdown(s) for session ${sessionId}`,
   )
+  return posted
 }
 
 /**

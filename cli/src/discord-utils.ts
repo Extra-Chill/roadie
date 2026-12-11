@@ -815,10 +815,30 @@ export function splitMarkdownForDiscord({
   return chunks
 }
 
+/** Visible text of Components V2 content (text displays), for conversation records. */
+function componentsText(components: unknown): string {
+  const lines: string[] = []
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) return node.forEach(walk)
+    if (!node || typeof node !== 'object') return
+    const record = node as Record<string, unknown>
+    if (typeof record.content === 'string') lines.push(record.content)
+    if (record.components) walk(record.components)
+    if (record.accessory) walk(record.accessory)
+  }
+  walk(components)
+  return lines.join('\n')
+}
+
 export async function sendThreadMessage(
   thread: ThreadChannel | TextChannel | DMChannel | PartialDMChannel,
   content: string,
-  options?: { flags?: number; replyTo?: string },
+  options?: {
+    flags?: number
+    replyTo?: string
+    /** Called once per Discord message the send posts, with the text it shows. */
+    onSent?: (message: Message, text: string) => void
+  },
 ): Promise<Message> {
   const MAX_LENGTH = 2000
 
@@ -844,6 +864,7 @@ export async function sendThreadMessage(
         flags: MessageFlags.IsComponentsV2 | baseFlags,
         ...replyFields(),
       })
+      options?.onSent?.(message, componentsText(segment.components))
       if (!firstMessage) {
         firstMessage = message
       }
@@ -881,6 +902,7 @@ export async function sendThreadMessage(
         chunk = chunk.slice(0, MAX_LENGTH - 4) + '...'
       }
       const message = await thread.send({ content: chunk, flags: sendFlags, ...replyFields() })
+      options?.onSent?.(message, chunk)
       if (!firstMessage) {
         firstMessage = message
       }
@@ -897,6 +919,7 @@ export async function sendSessionPartMessage(
     leadWithBlankLine?: boolean
     flags?: number
     replyTo?: string
+    onSent?: (message: Message, text: string) => void
   },
 ): Promise<Message> {
   return sendThreadMessage(
@@ -905,7 +928,7 @@ export async function sendSessionPartMessage(
       content,
       leadWithBlankLine: options?.leadWithBlankLine === true,
     }),
-    { flags: options?.flags, replyTo: options?.replyTo },
+    { flags: options?.flags, replyTo: options?.replyTo, onSent: options?.onSent },
   )
 }
 

@@ -4,6 +4,7 @@
 // thread's recent chat history, bounded, plus a note that the earlier
 // session's tool state did not carry over.
 
+import { sendStatusNotice } from '../conversation-actions.js'
 import type { ChatHistoryMessage, ChatThread } from '../chat-platform/types.js'
 import type { AgentBackend } from '../agent-backend/types.js'
 import { agentBackendLabel } from '../agent-backend/registry.js'
@@ -41,7 +42,7 @@ export async function seedFromRetiredSession(
     logger.warn(`[RETIRED SESSION] Cannot seed ${sessionId} from thread ${threadId}: ${seeded.message}`)
   }
   logger.log(`[RETIRED SESSION] Thread ${threadId} moved from retired session ${retiredSessionId} to ${backend} session ${sessionId}`)
-  await chat.sendNotice(asSubtext(
+  await sendStatusNotice(chat, asSubtext(
     `This thread's earlier session can't be resumed, so it moved to a new ${backend} session that starts from this thread's recent messages.`,
   ))
 }

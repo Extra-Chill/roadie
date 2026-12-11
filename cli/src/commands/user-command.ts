@@ -1,6 +1,7 @@
 // User-defined session command handler.
 // Handles slash commands that map to Pi prompt templates and skills.
 
+import { emitThreadCreated } from '../conversation-actions.js'
 import type { CommandHandler } from './types.js'
 import {
   ChannelType,
@@ -162,6 +163,14 @@ export const handleUserCommand: CommandHandler = async ({
         name: threadName.slice(0, DISCORD_THREAD_NAME_LIMIT),
         autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
         reason: `Session command: ${commandName}`,
+      })
+      emitThreadCreated({
+        platform: 'discord',
+        channelId: textChannel.id,
+        threadId: newThread.id,
+        title: newThread.name,
+        createdBy: { id: command.user.id, displayName: command.user.displayName },
+        createdAt: newThread.createdTimestamp,
       })
 
       // Add user to thread so it appears in their sidebar

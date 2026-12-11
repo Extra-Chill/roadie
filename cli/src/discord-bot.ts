@@ -167,7 +167,8 @@ import {
   setChannelParentResolver,
   applicationDirectory,
 } from './channel-policy.js'
-import { createDiscordChatChannel } from './chat-platform/discord.js'
+import { createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
+import { emitMessageDeleted, emitMessageEdited, emitThreadCreated } from './conversation-actions.js'
 import { discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
 import { claimParkedForward, isBareForward, parkForward } from './forward-pairing.js'
 import { postForwardedSnapshot } from './forward-thread-snapshot.js'
@@ -1015,6 +1016,19 @@ export async function startDiscordBot({
 
         const resolvedProjectDir = projectDirectory
 
+        // A thread Roadie had not held before (a user thread it was mentioned
+        // in, or one it created itself) is adopted now.
+        if (!hasExistingSession && !admission) {
+          emitThreadCreated({
+            platform: 'discord',
+            channelId: thread.parentId ?? thread.id,
+            threadId: thread.id,
+            title: thread.name,
+            ...(thread.ownerId && { createdBy: { id: thread.ownerId } }),
+            createdAt: thread.createdTimestamp,
+          })
+        }
+
         const sdkDir = threadDir?.workingDirectory ?? resolvedProjectDir
         const runtime = getOrCreateRuntime({
           threadId: thread.id,
@@ -1072,6 +1086,7 @@ export async function startDiscordBot({
         // preprocess chain, preserving Discord arrival order without
         // blocking SSE event handling in dispatchAction.
         await runtime.enqueueIncoming({
+          received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName }),
           prompt: '',
           personId: cliInjectedPersonId,
           userId: cliInjectedUserId || author.id,
@@ -1225,6 +1240,17 @@ export async function startDiscordBot({
           })
           if (intake.outcome === 'ignore') return
 
+          if (isNewConversation) {
+            emitThreadCreated({
+              platform: 'discord',
+              channelId: channel.id,
+              threadId: channel.id,
+              title: channel.type === ChannelType.DM ? 'DM' : channel.name,
+              createdBy: { id: author.id, displayName: speakerMember?.displayName || author.displayName },
+              createdAt: message.createdAt,
+            })
+          }
+
           const runtime = getOrCreateRuntime({
             threadId: channel.id,
             chat: createDiscordChatChannel(channel),
@@ -1248,6 +1274,7 @@ export async function startDiscordBot({
           }
 
           await runtime.enqueueIncoming({
+            received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName }),
             prompt: '',
             personId: cliInjectedPersonId,
             userId: cliInjectedUserId || author.id,
@@ -1307,6 +1334,14 @@ export async function startDiscordBot({
         await thread.members.add(author.id)
 
         discordLogger.log(`Created thread "${thread.name}" (${thread.id})`)
+        emitThreadCreated({
+          platform: 'discord',
+          channelId: channel.id,
+          threadId: thread.id,
+          title: thread.name,
+          createdBy: { id: author.id, displayName: speakerMember?.displayName || author.displayName },
+          createdAt: thread.createdTimestamp,
+        })
 
         // Create runtime immediately so follow-up messages queue naturally
         // via the preprocess chain instead of being rejected with "please wait".
@@ -1322,6 +1357,7 @@ export async function startDiscordBot({
         })
         await recordConversationAdmission({ scope: { platform: 'discord', spaceId: channel.guildId, threadId: thread.id }, actor: { platform: 'discord', id: author.id }, starter: true, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat', humanMessage: !author.bot })
         await channelRuntime.enqueueIncoming({
+          received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName, channelId: channel.id }),
           prompt: '',
           userId: author.id,
           username:
@@ -1519,6 +1555,16 @@ export async function startDiscordBot({
 
       const sessionDirectory = cwdDirectory ?? projectDirectory
 
+      emitThreadCreated({
+        platform: 'discord',
+        channelId: parent.id,
+        threadId: thread.id,
+        title: thread.name,
+        createdBy: marker.userId
+          ? { id: marker.userId, ...(marker.username && { displayName: marker.username }) }
+          : { id: starterMessage.author.id, displayName: starterMessage.author.username },
+        createdAt: thread.createdTimestamp,
+      })
       const runtime = getOrCreateRuntime({
         threadId: thread.id,
         thread,
@@ -1528,6 +1574,7 @@ export async function startDiscordBot({
         appId: currentAppId,
       })
       await runtime.enqueueIncoming({
+        received: discordReceivedMessage({ message: starterMessage, text: prompt, channelId: parent.id }),
         prompt: '',
         userId: marker.userId || '',
         actorVia: 'cli',
@@ -1570,6 +1617,34 @@ export async function startDiscordBot({
           sendError instanceof Error ? sendError.message : String(sendError),
         )
       }
+    }
+  })
+
+  // Edits and deletions of people's messages in threads Roadie holds, for
+  // conversation records. Roadie's own edits are reported where it makes them.
+  const heldThread = async (channel: Message['channel']) => {
+    if (!channel.isThread() || !(await getThreadSession(channel.id))) return undefined
+    return { platform: 'discord', channelId: channel.parentId ?? channel.id, threadId: channel.id }
+  }
+  discordClient.on(Events.MessageUpdate, async (before, after) => {
+    try {
+      if (after.author?.id === discordClient.user?.id || after.system) return
+      if (!before.partial && before.content === after.content) return
+      const target = await heldThread(after.channel)
+      if (!target) return
+      const updated = after.partial ? await after.fetch().catch(() => undefined) : after
+      if (!updated || updated.author.id === discordClient.user?.id) return
+      emitMessageEdited(target, { messageId: updated.id, text: updated.content, editedAt: updated.editedAt })
+    } catch (error) {
+      discordLogger.warn('Could not report a message edit:', error)
+    }
+  })
+  discordClient.on(Events.MessageDelete, async (message) => {
+    try {
+      const target = await heldThread(message.channel)
+      if (target) emitMessageDeleted(target, { messageId: message.id })
+    } catch (error) {
+      discordLogger.warn('Could not report a message deletion:', error)
     }
   })
 
