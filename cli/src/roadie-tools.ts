@@ -6,6 +6,7 @@
 // - roadie_thread_lookup: find channels and threads by name without a shell
 // - roadie_thread_messages: read the session's own Discord thread
 // - roadie_thread_attachment: open a file from that thread without a filesystem tool
+// - roadie_report_issue: start a report in the configured intake channel
 //
 // IPC tools talk to the bot via SQLite rows; sleep writes session_sleeps.
 // Pi forwards each call to the bot process (./agent-backend/pi/backend.ts).
@@ -516,7 +517,20 @@ export const roadieThreadAttachment = defineTool({
   },
 })
 
-export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages, roadieThreadAttachment] as unknown as RoadieTool[]
+export const roadieReportIssue = defineTool({
+  name: 'roadie_report_issue',
+  description: 'Report a bug or tooling gap to the configured intake channel without shell access. Only include information suitable for sharing in that channel.',
+  args: {
+    title: z.string().trim().min(1).max(100).describe('Short report title.'),
+    body: z.string().trim().min(1).max(16_000).describe('Report details, including the problem and relevant context.'),
+  },
+  async execute({ title, body }, { sessionId }) {
+    const { reportIssue, botReportIssueDeps } = await import('./roadie-report-issue.js')
+    return reportIssue({ title, body, sessionId, deps: botReportIssueDeps() })
+  },
+})
+
+export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages, roadieThreadAttachment, roadieReportIssue] as unknown as RoadieTool[]
 
 /** Name, description and JSON Schema of each tool, for backends that register tools by schema. */
 export function roadieToolSchemas(): Array<{ name: string; description: string; parameters: Record<string, unknown> }> {

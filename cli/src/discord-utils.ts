@@ -979,7 +979,7 @@ export function escapeDiscordFormatting(text: string): string {
 }
 
 export async function getRoadieMetadata(
-  textChannel: TextChannel | null,
+  textChannel: Pick<TextChannel, 'id'> | null,
 ): Promise<{
   projectDirectory?: string
 }> {
