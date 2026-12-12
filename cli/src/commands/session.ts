@@ -4,6 +4,7 @@
 // user stays in the same folder context.
 // Also owns the fresh-thread creation flow used by voice routing.
 
+import { emitThreadCreated } from '../conversation-actions.js'
 import { backendChannelId, getAgentBackendProvider } from '../agent-backend/registry.js'
 import { ChannelType, type TextChannel, type ThreadChannel } from 'discord.js'
 import fs from 'node:fs'
@@ -62,6 +63,14 @@ export async function createNewSessionThread({
     name: prompt.slice(0, 100),
     autoArchiveDuration: 1440,
     reason: 'agent session',
+  })
+  emitThreadCreated({
+    platform: 'discord',
+    channelId: textChannel.id,
+    threadId: thread.id,
+    title: thread.name,
+    createdBy: { id: userId },
+    createdAt: thread.createdTimestamp,
   })
   for (const chunk of remaining) {
     await sendThreadMessage(thread, chunk)

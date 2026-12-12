@@ -8,6 +8,7 @@ import { personKeyFrom } from '../credentials/person-pool.js'
 import type { DiscordFileAttachment } from '../message-formatting.js'
 import type { RepliedMessageContext } from '../system-message.js'
 import { extractLeadingCommand } from '../leading-command-detection.js'
+import type { ReceivedMessage } from '../conversation-actions.js'
 
 export type EnqueueResult = {
   /** True if the message is waiting in queue behind an active run. */
@@ -87,6 +88,11 @@ export function applyChannelPolicyToIngress({
 }
 
 export type IngressInput = {
+  /**
+   * The platform message this turn came from, after intake admitted it. The
+   * runtime reports it once as `message_received`. Omit for synthetic turns.
+   */
+  received?: ReceivedMessage
   /** Raw task text when a fork adds synthetic lineage instructions. */
   titlePrompt?: string
   actorPlatform?: string

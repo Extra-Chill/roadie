@@ -3,6 +3,7 @@
 // normal Roadie agent session) drives other threads with `roadie send` and
 // `roadie session *`; its replies, questions and other threads' finished
 // turns come back out as speech. Nothing here decides or routes work.
+import { emitThreadCreated } from './conversation-actions.js'
 import {
   ChannelType,
   Events,
@@ -144,6 +145,14 @@ export async function startVoiceBridge({
     name: `🎙️ Voice — ${new Date().toLocaleString()}`.slice(0, 100),
     autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
     reason: `Voice session for ${member.id}`,
+  })
+  emitThreadCreated({
+    platform: 'discord',
+    channelId: parent.id,
+    threadId: thread.id,
+    title: thread.name,
+    createdBy: { id: member.id, displayName: member.displayName },
+    createdAt: thread.createdTimestamp,
   })
   await thread.members.add(member.id).catch(() => {})
 

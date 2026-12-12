@@ -27,10 +27,12 @@ export type ChatActivityCards = {
 }
 
 export type ChatInteractions = {
-  permission(input: { permission: AgentPermissionRequest; directory: string; subtaskLabel?: string }): Promise<{ messageId: string; contextHash: string }>
+  /** `text` is the prompt as people see it, reported in `message_sent`. */
+  permission(input: { permission: AgentPermissionRequest; directory: string; subtaskLabel?: string }): Promise<{ messageId: string; contextHash: string; text?: string }>
   addPermissionRequest(input: { contextHash: string; requestId: string }): boolean
   clearPermission(contextHash: string): void
-  question(input: { sessionId: string; directory: string; requestId: string; input: AskUserQuestionInput; silent?: boolean }): Promise<void>
+  /** Returns the prompt messages it posted (none when deduped or failed), reported in `message_sent`. */
+  question(input: { sessionId: string; directory: string; requestId: string; input: AskUserQuestionInput; silent?: boolean }): Promise<ChatPostedMessage[] | void>
   /**
    * An MCP form elicitation (form.asked): the server's message with Accept /
    * Decline / Cancel. Optional: a platform without it gets the form answered
@@ -45,7 +47,17 @@ export type ChatInteractions = {
   dispose(): void
 }
 
-export type ChatMessage = { id: string }
+export type ChatMessage = {
+  id: string
+  /**
+   * Every platform message the send produced, in order, when the platform
+   * split the content (`id` is the first). Absent means the one message `id`.
+   */
+  parts?: ChatPostedMessage[]
+}
+
+/** One platform message and the text it shows. */
+export type ChatPostedMessage = { id: string; text: string }
 
 /** One message of a thread's history, as `ChatThread.readRecentMessages` reads it. */
 export type ChatHistoryMessage = {

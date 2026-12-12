@@ -1,7 +1,7 @@
 // Discord implementation of the chat platform seam. Each method performs the
 // exact Discord call the session runtime made before the seam existed.
 
-import { ChannelType, Routes, type DMChannel, type PartialDMChannel, type TextChannel, type ThreadChannel } from 'discord.js'
+import { ChannelType, Routes, type DMChannel, type Message, type PartialDMChannel, type TextChannel, type ThreadChannel } from 'discord.js'
 import {
   NOTIFY_MESSAGE_FLAGS,
   SILENT_MESSAGE_FLAGS,
@@ -16,7 +16,8 @@ import { showActionButtons } from '../commands/action-buttons.js'
 import { pendingFileUploadContexts, showFileUploadButton } from '../commands/file-upload.js'
 import { DiscordOperationError } from '../errors.js'
 import { rewriteDiscordMentions } from '../discord-mentions.js'
-import type { ChatThread } from './types.js'
+import type { ChatMessage, ChatPostedMessage, ChatThread } from './types.js'
+import type { ReceivedMessage } from '../conversation-actions.js'
 import { createDiscordActivityCards } from '../activity-cards.js'
 import { promptCardLayout } from '../prompt-card-layout.js'
 
@@ -29,6 +30,18 @@ function botDisplayName(channel: ThreadChannel | TextChannel | DMChannel | Parti
 
 function flagsFor(notify: boolean | undefined): number {
   return notify ? NOTIFY_MESSAGE_FLAGS : SILENT_MESSAGE_FLAGS
+}
+
+/**
+ * Run a send that may split into several Discord messages and report each
+ * one (`ChatMessage.parts`), so conversation records see every message id.
+ */
+async function collectParts(
+  send: (onSent: (message: { id: string }, text: string) => void) => Promise<{ id: string }>,
+): Promise<ChatMessage> {
+  const parts: ChatPostedMessage[] = []
+  const first = await send((message, text) => { parts.push({ id: message.id, text }) })
+  return { id: first.id, parts }
 }
 
 export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
@@ -88,16 +101,17 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
     },
 
     async sendMessage(content, options) {
-      return sendThreadMessage(thread, content, { flags: flagsFor(options?.notify) })
+      return collectParts((onSent) => sendThreadMessage(thread, content, { flags: flagsFor(options?.notify), onSent }))
     },
 
     async sendPart(content, options) {
       // Agent text: turn plain @name into a real <@id> ping when the name is
       // a known participant (in-memory lookup only).
-      return sendSessionPartMessage(thread, rewriteDiscordMentions(content, thread), {
+      return collectParts((onSent) => sendSessionPartMessage(thread, rewriteDiscordMentions(content, thread), {
         leadWithBlankLine: options?.leadWithBlankLine,
         flags: flagsFor(options?.notify),
-      })
+        onSent,
+      }))
     },
 
     async readMessageText(messageId) {
@@ -216,14 +230,15 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
       // Session titles are not shown on a channel; never rename it.
     },
     async sendMessage(content, options) {
-      return sendThreadMessage(channel, content, { flags: flagsFor(options?.notify), replyTo: takeAnchor() })
+      return collectParts((onSent) => sendThreadMessage(channel, content, { flags: flagsFor(options?.notify), replyTo: takeAnchor(), onSent }))
     },
     async sendPart(content, options) {
-      return sendSessionPartMessage(channel, rewriteDiscordMentions(content, channel), {
+      return collectParts((onSent) => sendSessionPartMessage(channel, rewriteDiscordMentions(content, channel), {
         leadWithBlankLine: options?.leadWithBlankLine,
         flags: flagsFor(options?.notify),
         replyTo: takeAnchor(),
-      })
+        onSent,
+      }))
     },
     async rename() {
       // Never rename a channel from a session title.
@@ -236,5 +251,37 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
     editMessageText: base.editMessageText,
     setPendingMarker: base.setPendingMarker,
     sendTyping: base.sendTyping,
+  }
+}
+
+/** A Discord message as `message_received` reports it (`IngressInput.received`). */
+export function discordReceivedMessage({
+  message,
+  text,
+  displayName,
+  channelId,
+}: {
+  message: Pick<Message, 'id' | 'author' | 'attachments' | 'createdAt'>
+  /** The words Roadie took from the message (a prompt card's prompt, a transcript). */
+  text: string
+  displayName?: string
+  /** Channel holding the conversation, when it differs from the runtime's. */
+  channelId?: string
+}): ReceivedMessage {
+  return {
+    messageId: message.id,
+    author: {
+      id: message.author.id,
+      displayName: displayName || message.author.displayName || message.author.username,
+      isBot: message.author.bot,
+    },
+    text,
+    attachments: [...message.attachments.values()].map((attachment) => ({
+      url: attachment.url,
+      ...(attachment.name && { name: attachment.name }),
+      ...(attachment.contentType && { contentType: attachment.contentType }),
+    })),
+    createdAt: message.createdAt,
+    ...(channelId && { channelId }),
   }
 }

@@ -5,6 +5,7 @@
 // the text that introduced it. The runtime owns this object and passes in the
 // callbacks it needs; queued messages wait until Pi is idle.
 
+import { chatTarget, emitMessageSent } from '../conversation-actions.js'
 import type { AgentPermissionRequest, AgentQuestionRequest, AgentPart } from '../agent-backend/events.js'
 import type { ChatThread } from '../chat-platform/types.js'
 import { arePatternsCoveredBy } from '../commands/permissions.js'
@@ -158,10 +159,16 @@ export class InteractiveUi {
 
     this.opts.stopTyping()
 
-    const { messageId, contextHash } = await chat.interactions.permission({
+    const { messageId, contextHash, text } = await chat.interactions.permission({
       permission,
       directory: sdkDirectory,
       subtaskLabel,
+    })
+    emitMessageSent(chatTarget(chat), {
+      message: { id: messageId },
+      text: text ?? `Permission required: ${permission.permission}`,
+      footer: false,
+      sessionId: permission.sessionId,
     })
 
     if (!pendingPermissions.has(threadId)) {
@@ -222,13 +229,16 @@ export class InteractiveUi {
     await this.showInteractiveUi({
       flushMessageId: messageId,
       show: async () => {
-        await this.opts.chat.interactions.question({
+        const posted = await this.opts.chat.interactions.question({
           sessionId,
           directory: this.opts.sdkDirectory,
           requestId: request.id,
           input: { questions: request.questions },
           silent: this.opts.getQueueLength() > 0,
         })
+        for (const message of posted ?? []) {
+          emitMessageSent(chatTarget(this.opts.chat), { message, text: message.text, footer: false, sessionId })
+        }
       },
     })
     this.deferredQuestionShow.clear()

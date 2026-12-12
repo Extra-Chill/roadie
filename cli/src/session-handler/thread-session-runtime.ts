@@ -15,7 +15,8 @@ import {
   RESTART_CONTINUATION_MAX_ATTEMPTS,
 } from '../service-lifecycle.js'
 import type { ThreadChannel } from 'discord.js'
-import type { ChatThread } from '../chat-platform/types.js'
+import type { ChatMessage, ChatThread } from '../chat-platform/types.js'
+import { chatTarget, emitMessageEdited, emitMessageReceived, emitMessageSent, sendStatusNotice } from '../conversation-actions.js'
 import { createDiscordChatThread } from '../chat-platform/discord.js'
 import {
   agentEventSessionId,
@@ -349,6 +350,23 @@ export class ThreadSessionRuntime {
   // Set while a Roadie-initiated abort is settling, so an abort Roadie did not
   // request can be logged as coming from the agent backend.
   private roadieAbortPending = false
+
+  /** Report a posted message to `message_sent` listeners (fire-and-forget). */
+  private reportSent({ message, text, footer }: { message: ChatMessage | Error | undefined; text: string; footer: boolean }): void {
+    emitMessageSent(chatTarget(this.chat), { message, text, footer, sessionId: this.state?.sessionId })
+  }
+
+  /** A status line (notice): posted and reported with `footer: true`. */
+  private sendStatusNotice(content: string): Promise<Error | ChatMessage> {
+    return sendStatusNotice(this.chat, content, { sessionId: this.state?.sessionId })
+  }
+
+  /** A footer, banner or error line: posted and reported with `footer: true`. */
+  private async sendStatusMessage(content: string, options?: { notify?: boolean }): Promise<ChatMessage> {
+    const result = await this.chat.sendMessage(content, options)
+    this.reportSent({ message: result, text: content, footer: true })
+    return result
+  }
 
   constructor(opts: RuntimeOptions) {
     this.threadId = opts.threadId
@@ -1137,8 +1155,8 @@ export class ThreadSessionRuntime {
     await this.dispatchAction(async () => {
       if (this.getDerivedPhase() !== 'running') return
       const outcome = this.abortActiveRunInternal({ reason: 'tool-call-timeout' })
-      const sendResult = await this.chat
-        .sendMessage(
+      const sendResult = await this
+        .sendStatusMessage(
           `Tool call \`${call.summary}\` timed out after ${formatElapsed(call.elapsedMs)}; the run was aborted.`,
           { notify: true },
         )
@@ -1310,13 +1328,13 @@ export class ThreadSessionRuntime {
       unmark()
       return
     }
-    const edited = await this.chat.editMessageText(
-      messageId,
-      sessionPartContent({ content: formatPart(part), leadWithBlankLine: false }),
-    )
+    const replacement = sessionPartContent({ content: formatPart(part), leadWithBlankLine: false })
+    const edited = await this.chat.editMessageText(messageId, replacement)
     if (edited instanceof Error) {
       discordLogger.error(`ERROR: Failed to replace reasoning with text ${part.id}:`, edited)
       unmark()
+    } else {
+      emitMessageEdited(chatTarget(this.chat), { messageId, text: replacement })
     }
   }
 
@@ -1420,6 +1438,8 @@ export class ThreadSessionRuntime {
     const edited = await this.chat.editMessageText(messageId, plain)
     if (edited instanceof Error) {
       discordLogger.error(`ERROR: Failed to unquote final text ${last.id}:`, edited)
+    } else {
+      emitMessageEdited(chatTarget(this.chat), { messageId, text: plain })
     }
   }
 
@@ -1545,6 +1565,7 @@ export class ThreadSessionRuntime {
       return
     }
     this.lastSentPartKind = kind
+    if (kind === 'text') this.reportSent({ message: sendResult, text: content, footer: false })
     await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.thread.id })
     if (repulseTyping) {
       this.typing.requestTypingRepulse()
@@ -1786,7 +1807,7 @@ export class ThreadSessionRuntime {
     }
     this.lastDisplayedContextPercentage = thresholdCrossed
     const chunk = asSubtext(`context usage ${currentPercentage}%`)
-    const sendResult = await this.chat.sendNotice(chunk)
+    const sendResult = await this.sendStatusNotice(chunk)
     if (sendResult instanceof Error) {
       discordLogger.error('Failed to send context usage notice:', sendResult)
     }
@@ -2094,6 +2115,7 @@ export class ThreadSessionRuntime {
       return
     }
     this.lastSentPartKind = kind
+    if (kind === 'text') this.reportSent({ message: sendResult, text: content, footer: false })
     threadState.updateThread(this.threadId, (t) => {
       const newIds = new Set(t.sentPartIds)
       newIds.add(part.id)
@@ -2135,7 +2157,7 @@ export class ThreadSessionRuntime {
             }).catch((e) => new DiscordOperationError({ operation: 'showActionButtons', cause: e }))
             if (showResult instanceof Error) {
               logger.error('[ACTION] Failed to show action buttons:', showResult)
-              await this.chat.sendMessage(`Failed to show action buttons: ${showResult.message}`, { notify: true })
+              await this.sendStatusMessage(`Failed to show action buttons: ${showResult.message}`, { notify: true })
             }
           },
         })
@@ -2219,7 +2241,7 @@ export class ThreadSessionRuntime {
           `[RESTART CONTINUATION] re-send failed threadId=${this.threadId}: ${error instanceof Error ? error.message : String(error)}`,
         )
         this.restartContinuation = undefined
-        void this.chat.sendNotice(asSubtext(RESTART_CONTINUATION_FAILED_NOTICE))
+        void this.sendStatusNotice(asSubtext(RESTART_CONTINUATION_FAILED_NOTICE))
       })
       return
     }
@@ -2227,7 +2249,7 @@ export class ThreadSessionRuntime {
     logger.warn(
       `[RESTART CONTINUATION] turn ended aborted with no output after ${watch.attempt} attempts, giving up sessionId=${sessionId} threadId=${this.threadId}`,
     )
-    await this.chat.sendNotice(asSubtext(RESTART_CONTINUATION_FAILED_NOTICE))
+    await this.sendStatusNotice(asSubtext(RESTART_CONTINUATION_FAILED_NOTICE))
   }
 
   private async handleNaturalAssistantCompletion({
@@ -2357,7 +2379,7 @@ export class ThreadSessionRuntime {
     )
     logger.error(`Sending error to thread: ${errorMessage}`)
     await this.activity.settle()
-    await this.chat.sendMessage(`✗ session error: ${errorMessage}`, { notify: true })
+    await this.sendStatusMessage(`✗ session error: ${errorMessage}`, { notify: true })
     await this.persistEventBufferDebounced.flush()
 
     // Inject synthetic idle so isSessionBusy() returns false and queued
@@ -2507,7 +2529,7 @@ export class ThreadSessionRuntime {
       const notice = event.status.state === 'compacting'
         ? `compacting context (${event.status.reason})…`
         : `compaction failed: ${event.status.message}`
-      const result = await this.chat.sendNotice(asSubtext(notice))
+      const result = await this.sendStatusNotice(asSubtext(notice))
       if (result instanceof Error) discordLogger.error('Failed to send compaction notice:', result)
       return
     }
@@ -2536,7 +2558,7 @@ export class ThreadSessionRuntime {
     })()
 
     const chunk = asSubtext(`${message} - retrying in ${duration} (attempt #${attempt})`)
-    const retryResult = await this.chat.sendNotice(chunk)
+    const retryResult = await this.sendStatusNotice(chunk)
     if (retryResult instanceof Error) {
       discordLogger.error('Failed to send retry notice:', retryResult)
     }
@@ -2643,7 +2665,7 @@ export class ThreadSessionRuntime {
       ? `${properties.title.trim()}: `
       : ''
     const chunk = asSubtext(`${properties.level}: ${titlePrefix}${toastMessage}`)
-    const toastResult = await this.chat.sendNotice(chunk)
+    const toastResult = await this.sendStatusNotice(chunk)
     if (toastResult instanceof Error) {
       discordLogger.error('Failed to send toast notice:', toastResult)
     }
@@ -2786,7 +2808,7 @@ export class ThreadSessionRuntime {
       const notice = asSubtext(
         `Speaker billing: this thread now bills through ${username}'s credential pool (${poolId}). Earlier messages in this thread are sent to that pool's provider account.`,
       )
-      const sent = await this.chat.sendNotice(notice)
+      const sent = await this.sendStatusNotice(notice)
       if (sent instanceof Error) {
         discordLogger.error('Failed to send the speaker-billing payer-change notice:', sent)
       }
@@ -2885,7 +2907,7 @@ export class ThreadSessionRuntime {
       // Helper: stop typing and drain queued local messages on error.
       const cleanupOnError = async (errorMessage: string) => {
         this.typing.stopTyping()
-        await this.chat.sendMessage(errorMessage, { notify: true })
+        await this.sendStatusMessage(errorMessage, { notify: true })
         await this.messageQueue.tryDrainQueue({ showIndicator: true })
       }
 
@@ -3216,6 +3238,16 @@ export class ThreadSessionRuntime {
    */
   async enqueueIncoming(input: IngressInput): Promise<EnqueueResult> {
     await waitForCurrentThreadIngress()
+    if (input.received) {
+      // Reported once, here: retries and restart continuations re-enter
+      // without it.
+      const { received, ...rest } = input
+      input = rest
+      emitMessageReceived(chatTarget(this.chat), {
+        ...received,
+        channelId: received.channelId ?? (this.channelId || undefined),
+      })
+    }
     if (input.contextOnly) input = { ...input, noReply: true }
     input = applyPersonToIngress({ ...input, actorPlatform: this.chat.platform })
     input = applyChannelPolicyToIngress({ input: { ...input, actorPlatform: this.chat.platform }, channelId: this.channelId || this.chat.parentId || this.threadId })
@@ -3627,7 +3659,7 @@ export class ThreadSessionRuntime {
     })
     if (sessionResult instanceof Error) {
       this.typing.stopTyping()
-      await this.chat.sendMessage(`✗ ${sessionResult.message}`, { notify: true })
+      await this.sendStatusMessage(`✗ ${sessionResult.message}`, { notify: true })
       // Show indicator: this dispatch failed, so the next queued message
       // has been waiting — the user needs to see which one is starting.
       return false
@@ -3644,7 +3676,7 @@ export class ThreadSessionRuntime {
     })
     if (updatePermissionsResult instanceof Error) {
       this.typing.stopTyping()
-      await this.chat.sendMessage(`Failed to update session permissions: ${updatePermissionsResult.message}`, { notify: true })
+      await this.sendStatusMessage(`Failed to update session permissions: ${updatePermissionsResult.message}`, { notify: true })
       return false
     }
 
@@ -3668,7 +3700,7 @@ export class ThreadSessionRuntime {
       })
       if (validatedModel instanceof Error) {
         this.typing.stopTyping()
-        await this.chat.sendMessage(`Failed to resolve model: ${validatedModel.message}`, { notify: true })
+        await this.sendStatusMessage(`Failed to resolve model: ${validatedModel.message}`, { notify: true })
         return false
       }
     }
@@ -3693,7 +3725,7 @@ export class ThreadSessionRuntime {
     }).catch((e) => new AgentBackendError({ operation: 'resolveAgent', cause: e }))
     if (earlyAgentResult instanceof Error) {
       this.typing.stopTyping()
-      await this.chat.sendMessage(`Failed to resolve agent: ${earlyAgentResult.message}`, { notify: true })
+      await this.sendStatusMessage(`Failed to resolve agent: ${earlyAgentResult.message}`, { notify: true })
       return false
     }
     const earlyAgentPreference = earlyAgentResult.agentPreference
@@ -3738,13 +3770,13 @@ export class ThreadSessionRuntime {
     ])
     if (earlyModelResult instanceof Error) {
       this.typing.stopTyping()
-      await this.chat.sendMessage(`Failed to resolve model: ${earlyModelResult.message}`, { notify: true })
+      await this.sendStatusMessage(`Failed to resolve model: ${earlyModelResult.message}`, { notify: true })
       return false
     }
     const earlyModelParam = earlyModelResult
     if (!earlyModelParam) {
       this.typing.stopTyping()
-      await this.chat.sendMessage('No model account available. Add an account to the credential pool with `/credentials add`.')
+      await this.sendStatusMessage('No model account available. Add an account to the credential pool with `/credentials add`.')
       return false
     }
 
@@ -3815,7 +3847,7 @@ export class ThreadSessionRuntime {
       )
       void notifyError(system, 'Failed to pin session system prompt')
       this.typing.stopTyping()
-      await this.chat.sendMessage(`✗ Failed to prepare system prompt: ${system.message}`, { notify: true })
+      await this.sendStatusMessage(`✗ Failed to prepare system prompt: ${system.message}`, { notify: true })
       return false
     }
     const systemPromptFromSourceSession = systemPromptNamesOtherSession({ system, sessionId: session.id })
@@ -3916,7 +3948,7 @@ export class ThreadSessionRuntime {
         logger.error(`[DISPATCH] ${apiError.message}`)
         void notifyError(apiError, 'Agent error during command')
         this.typing.stopTyping()
-        await this.chat.sendMessage(`✗ ${apiError.message}`, { notify: true })
+        await this.sendStatusMessage(`✗ ${apiError.message}`, { notify: true })
         return false
       }
 
@@ -3931,7 +3963,7 @@ export class ThreadSessionRuntime {
             `[DISPATCH] Command timed out after 30s sessionId=${session.id}`,
           )
           this.typing.stopTyping()
-          await this.chat.sendMessage('✗ Command timed out after 30 seconds. Try a shorter command or run it with /run-shell-command.', { notify: true })
+          await this.sendStatusMessage('✗ Command timed out after 30 seconds. Try a shorter command or run it with /run-shell-command.', { notify: true })
           return false
         }
 
@@ -3949,7 +3981,7 @@ export class ThreadSessionRuntime {
         )
         void notifyError(commandResponse, 'Failed to send command to the agent')
         this.typing.stopTyping()
-        await this.chat.sendMessage(`✗ Unexpected bot Error: ${commandResponse.message}`, { notify: true })
+        await this.sendStatusMessage(`✗ Unexpected bot Error: ${commandResponse.message}`, { notify: true })
         return false
       }
 
@@ -3988,7 +4020,7 @@ export class ThreadSessionRuntime {
       logger.error(`[DISPATCH] Prompt API call failed: ${errorMessage}`)
       void notifyError(errorObject, 'Agent error during local queue prompt')
       this.typing.stopTyping()
-      await this.chat.sendMessage(`✗ Agent error: ${errorMessage}`, { notify: true })
+      await this.sendStatusMessage(`✗ Agent error: ${errorMessage}`, { notify: true })
       return false
     }
 
@@ -4296,7 +4328,7 @@ export class ThreadSessionRuntime {
     const agentLabel = agent && agent.toLowerCase() !== 'build'
       ? ` ⋅ ${agent}`
       : ''
-    const result = await this.chat.sendMessage(asSubtext(`*using ${modelLabel}${agentLabel}*`)).catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+    const result = await this.sendStatusMessage(asSubtext(`*using ${modelLabel}${agentLabel}*`)).catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
     if (result instanceof Error) {
       logger.warn(`[SESSION INFO] Failed to send model info: ${result.message}`)
     }
@@ -4448,7 +4480,7 @@ export class ThreadSessionRuntime {
     )
     this.typing.stopTyping()
 
-    await this.chat.sendMessage(footerText, { notify: shouldNotifyUser })
+    await this.sendStatusMessage(footerText, { notify: shouldNotifyUser })
     logger.log(
       `DURATION: Session completed in ${sessionDuration}, model ${runInfo.model}, tokens ${runInfo.tokensUsed}`,
     )
@@ -4490,7 +4522,7 @@ export class ThreadSessionRuntime {
       currentMessageId: cacheClear.currentMessageId,
     })
     const chunk = asSubtext(formatPromptCacheClearMessage(cacheClear, systemDiff))
-    const sendResult = await this.chat.sendNotice(chunk)
+    const sendResult = await this.sendStatusNotice(chunk)
     if (sendResult instanceof Error) {
       discordLogger.error('Failed to send prompt cache notice:', sendResult)
     }

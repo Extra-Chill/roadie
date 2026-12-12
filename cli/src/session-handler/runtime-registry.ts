@@ -1,6 +1,7 @@
 // Registry of live ThreadSessionRuntime instances, plus the registry-wide
 // operations: restart continuation, restored local queues and disposal.
 
+import { sendStatusNotice } from '../conversation-actions.js'
 import {
   consumeInterruptedSessions,
   restartContinuationPrompt,
@@ -193,7 +194,7 @@ export async function resumeInterruptedSessions({
     if (resolveRuntime) {
       const runtime = await resolveRuntime(entry.threadId)
       if (!runtime) continue
-      await runtime.chat.sendNotice('Roadie restarted while this session was running. Send a message to continue.')
+      await sendStatusNotice(runtime.chat, 'Roadie restarted while this session was running. Send a message to continue.')
       notified.push(entry.threadId)
       continue
     }
@@ -219,7 +220,7 @@ export async function resumeInterruptedSessions({
       logger.log(`[RUNTIME] Thread ${entry.threadId} moved to another session since the restart; not resuming`)
       continue
     }
-    await runtime.chat.sendNotice(asSubtext('Roadie restarted while this session was running. Resuming.'))
+    await sendStatusNotice(runtime.chat, asSubtext('Roadie restarted while this session was running. Resuming.'))
     const result = await runtime.resumeAfterRestart({
       prompt: restartContinuationPrompt(entry),
       userId: entry.userId || discordClient?.user?.id || '',

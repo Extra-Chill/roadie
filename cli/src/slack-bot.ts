@@ -76,6 +76,7 @@ import { REMOTE_SEND_OPTIONS, setRemoteSendRunner } from './remote-send.js'
 import { prepareChatAttachments } from './chat-platform/attachments.js'
 import { markChatPlatformReady } from './hrana-server.js'
 import { doAction } from './hooks.js'
+import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, sendStatusNotice } from './conversation-actions.js'
 import { readConversationAdmission, resolveConversationIntake, recordConversationAdmission } from './conversation-intake.js'
 import { startRuntimeIdleSweeper } from './runtime-idle-sweeper.js'
 import {
@@ -108,6 +109,23 @@ const messageSchema = z.object({
       }),
     )
     .optional(),
+})
+const changedMessageSchema = z.object({
+  ts: z.string(),
+  thread_ts: z.string().optional(),
+  user: z.string().optional(),
+  bot_id: z.string().optional(),
+  text: z.string().optional(),
+  edited: z.object({ ts: z.string() }).optional(),
+})
+const messageChangeSchema = z.object({
+  type: z.literal('message'),
+  subtype: z.enum(['message_changed', 'message_deleted']),
+  channel: z.string(),
+  ts: z.string(),
+  deleted_ts: z.string().optional(),
+  message: changedMessageSchema.optional(),
+  previous_message: changedMessageSchema.optional(),
 })
 const commandSchema = z.object({
   team_id: z.string(),
@@ -573,9 +591,22 @@ export class NativeSlackBot {
     if (options.notifyOnly) return { threadId: id }
     const runtime = await this.runtimeFor(channelId, root.id)
     if (runtime instanceof Error) return runtime
+    // The posted prompt (the echo in an existing thread, the root of a new
+    // one) is what the session receives, as Discord's prompt card is.
+    let promptMessageId = root.id
     if (target) {
       const notice = await runtime.chat.sendNotice(`» Roadie: ${options.prompt}`)
       if (notice instanceof Error) return notice
+      promptMessageId = notice.id
+    } else {
+      emitThreadCreated({
+        platform: 'slack',
+        channelId,
+        threadId: id,
+        title: options.name || getPromptPreview(options.prompt) || 'Roadie files',
+        ...(options.user && { createdBy: { id: options.user } }),
+        createdAt: Number(root.id) * 1000,
+      })
     }
     const waitStartedAtMs = Date.now()
     const attached: Array<{ name: string; mimetype: string; bytes: Buffer }> = []
@@ -587,6 +618,13 @@ export class NativeSlackBot {
     const attachments = await prepareChatAttachments(attached)
     if (attachments instanceof Error) return attachments
     await runtime.enqueueIncoming({
+      received: {
+        messageId: promptMessageId,
+        author: { id: this.botUserId, displayName: 'Roadie', isBot: true },
+        text: options.prompt,
+        createdAt: Number(promptMessageId) * 1000,
+        channelId,
+      },
       prompt: [options.prompt, attachments.context].filter(Boolean).join('\n\n'),
       userId: options.user ?? '',
       username: 'Roadie',
@@ -791,6 +829,10 @@ export class NativeSlackBot {
         response.writeHead(403).end()
         return
       }
+      if (await this.reportMessageChange(envelope.data.event)) {
+        response.writeHead(200).end()
+        return
+      }
       const message = messageSchema.safeParse(envelope.data.event)
       if (
         !message.success ||
@@ -837,6 +879,30 @@ export class NativeSlackBot {
     }
     response.writeHead(200).end()
     this.kick()
+  }
+
+  /**
+   * People's edits and deletions in threads Roadie holds, for conversation
+   * records. Roadie's own edits are reported where it makes them. Returns
+   * true when the event was a change event (handled or not).
+   */
+  private async reportMessageChange(event: unknown): Promise<boolean> {
+    const change = messageChangeSchema.safeParse(event)
+    if (!change.success) return false
+    const data = change.data
+    const changed = data.subtype === 'message_changed' ? data.message : data.previous_message
+    if (!changed) return true
+    if (changed.user === this.botUserId || (changed.bot_id && changed.bot_id === this.botId)) return true
+    const threadTs = changed.thread_ts ?? changed.ts
+    const threadId = slackThreadId({ workspaceId: this.workspaceId, channelId: data.channel, threadTs })
+    if (!(await getThreadSession(threadId))) return true
+    const target = { platform: 'slack', channelId: data.channel, threadId }
+    if (data.subtype === 'message_changed') {
+      emitMessageEdited(target, { messageId: changed.ts, text: changed.text ?? '', editedAt: Number(changed.edited?.ts ?? data.ts) * 1000 })
+    } else {
+      emitMessageDeleted(target, { messageId: data.deleted_ts ?? changed.ts, deletedAt: Number(data.ts) * 1000 })
+    }
+    return true
   }
 
   /** Persist a verified host/platform delivery before acknowledging it. */
@@ -1069,6 +1135,17 @@ export class NativeSlackBot {
     await recordConversationAdmission({ scope, actor: identity.actor, starter: !hasSession && !admission, decision: intake, humanMessage: Boolean(message.user && !message.bot_id && message.subtype !== 'bot_message') })
     const runtime = await this.runtimeFor(message.channel, threadTs)
     if (runtime instanceof Error) return runtime
+    // A new root message starts a thread; a reply in a thread Roadie did not
+    // hold yet adopts it.
+    if (!hasSession && !admission) {
+      emitThreadCreated({
+        platform: 'slack',
+        channelId: message.channel,
+        threadId,
+        createdBy: reply ? undefined : { id: identity.actor.id, displayName: identity.actor.name },
+        createdAt: Number(threadTs) * 1000,
+      })
+    }
     const prompt = message.text.replaceAll(`<@${this.botUserId}>`, '').trim()
     const attached: Array<{ name: string; mimetype: string; bytes: Buffer }> = []
     for (const file of message.files ?? []) {
@@ -1079,6 +1156,22 @@ export class NativeSlackBot {
     const attachments = await prepareChatAttachments(attached)
     if (attachments instanceof Error) return attachments
     await runtime.enqueueIncoming({
+      received: {
+        messageId: message.ts,
+        author: {
+          id: identity.actor.id,
+          displayName: identity.actor.name,
+          isBot: Boolean(message.bot_id || message.subtype === 'bot_message'),
+        },
+        text: message.text,
+        attachments: (message.files ?? []).map((file) => ({
+          url: file.url_private ?? `slack-file:${file.id}`,
+          ...(file.name && { name: file.name }),
+          ...(file.mimetype && { contentType: file.mimetype }),
+        })),
+        createdAt: Number(message.ts) * 1000,
+        channelId: message.channel,
+      },
       prompt: [prompt, attachments.context].filter(Boolean).join('\n\n'),
       userId: identity.actor.id,
       username: identity.actor.name,
@@ -1129,6 +1222,14 @@ export class NativeSlackBot {
       const runtime = await this.runtimeFor(event.channel_id, root.id)
       if (runtime instanceof Error) return runtime
       await recordConversationAdmission({ scope: { platform: 'slack', spaceId: this.workspaceId, threadId: runtime.threadId }, actor: identity.actor, starter: true, decision: intake })
+      emitThreadCreated({
+        platform: 'slack',
+        channelId: event.channel_id,
+        threadId: runtime.threadId,
+        title: [target, ...words].filter(Boolean).join(' ') || 'New Roadie session',
+        createdBy: { id: identity.actor.id, displayName: identity.actor.name },
+        createdAt: Number(root.id) * 1000,
+      })
       await runtime.enqueueIncoming({
         prompt: [target, ...words].filter(Boolean).join(' '),
         userId: event.user_id,
@@ -1304,7 +1405,16 @@ export class NativeSlackBot {
         })
       const fork = await this.runtimeFor(event.channel_id, root.id)
       if (fork instanceof Error) return fork
-      if (workspace.notice) await fork.chat.sendNotice(workspace.notice)
+      emitThreadCreated({
+        platform: 'slack',
+        channelId: event.channel_id,
+        threadId: id,
+        parentThreadId: runtime.threadId,
+        title: `Fork: ${forkedSession.title}`,
+        createdBy: { id: identity.actor.id, displayName: identity.actor.name },
+        createdAt: Number(root.id) * 1000,
+      })
+      if (workspace.notice) await sendStatusNotice(fork.chat, workspace.notice, { sessionId: forkedSession.id })
       if (words.length) {
         await fork.enqueueIncoming({
           prompt: words.join(' '),

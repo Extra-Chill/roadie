@@ -47,6 +47,7 @@ import { getOrCreateRuntime } from '../session-handler/runtime-registry.js'
 import { AgentBackendError, DiscordOperationError } from '../errors.js'
 import { resolveForkWorkspace } from '../fork-workspace.js'
 import { doAction } from '../hooks.js'
+import { emitMessageSent, emitThreadCreated } from '../conversation-actions.js'
 import { markPendingSessionTitle } from '../session-title.js'
 import { replyOrEditInteraction } from '../interaction-reply.js'
 
@@ -275,6 +276,11 @@ export async function forkSessionToThread({
 
   const copyMs = Date.now() - copyStartedAt
   const trimmedPrompt = prompt?.trim()
+  const forkNotice = crossChannel
+    ? `Forked from ${sourceThreadLink} in <#${sourceThread.parentId}>. Now working in the target project: ${forkProjectDirectory}.\n${trimmedPrompt || 'Continue the conversation here.'}`
+    : trimmedPrompt
+      ? `Forked from ${sourceThreadLink}.\n${trimmedPrompt}`
+      : `Forked from ${sourceThreadLink}. Continue the conversation here.`
   const [bindingResult, , noticeResult] = await Promise.all([
     // DB mapping must complete before dispatch so the thread is routable
     (async () => {
@@ -311,14 +317,8 @@ export async function forkSessionToThread({
     thread.members.add(userId).catch((error) => {
       forkLogger.warn('Could not add fork member:', error)
     }),
-    sendThreadMessage(
-      thread,
-      crossChannel
-        ? `Forked from ${sourceThreadLink} in <#${sourceThread.parentId}>. Now working in the target project: ${forkProjectDirectory}.\n${trimmedPrompt || 'Continue the conversation here.'}`
-        : trimmedPrompt
-          ? `Forked from ${sourceThreadLink}.\n${trimmedPrompt}`
-          : `Forked from ${sourceThreadLink}. Continue the conversation here.`,
-    ).catch((cause) => new DiscordOperationError({ operation: 'send fork notice', cause })),
+    sendThreadMessage(thread, forkNotice)
+      .catch((cause) => new DiscordOperationError({ operation: 'send fork notice', cause })),
   ])
   if (bindingResult instanceof Error) {
     await cleanup()
@@ -328,7 +328,19 @@ export async function forkSessionToThread({
     await cleanup()
     return noticeResult
   }
-  if (workspace.notice) await sendThreadMessage(thread, workspace.notice)
+  const forkTarget = { platform: 'discord', channelId: thread.parentId ?? channelId, threadId: thread.id }
+  emitThreadCreated({
+    ...forkTarget,
+    parentThreadId: sourceThread.id,
+    title: thread.name,
+    createdBy: { id: userId, displayName: username },
+    createdAt: thread.createdTimestamp,
+  })
+  emitMessageSent(forkTarget, { message: noticeResult, text: forkNotice, footer: true, sessionId: forkedSession.id })
+  if (workspace.notice) {
+    const workspaceNotice = await sendThreadMessage(thread, workspace.notice)
+    emitMessageSent(forkTarget, { message: workspaceNotice, text: workspace.notice, footer: true, sessionId: forkedSession.id })
+  }
 
   forkLogger.log(
     `Created fork session ${forkedSession.id} in thread ${thread.id} from ${sourceThread.id} (session ${sessionId}${fromMessageId ? `, before message ${fromMessageId}` : ''}), system prompt ${copiedSystem ? 'reused' : 'regenerated'}`,

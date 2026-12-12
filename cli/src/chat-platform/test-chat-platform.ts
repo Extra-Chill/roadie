@@ -28,6 +28,7 @@ import {
   resolveConversationIntake,
 } from '../conversation-intake.js'
 import { markChatPlatformReady } from '../hrana-server.js'
+import { emitThreadCreated } from '../conversation-actions.js'
 import type { ChatInteractions, ChatMessage, ChatThread } from './types.js'
 import type { ChatPlatformDefinition } from './registry.js'
 
@@ -156,6 +157,8 @@ export type TestChatPlatform = {
     text: string
     userId: string
     username?: string
+    /** The platform's id for the message; generated when omitted. */
+    messageId?: string
   }): Promise<Error | { threadId: string; thread: TestChatThread; runtime: ThreadSessionRuntime }>
 }
 
@@ -165,6 +168,7 @@ export function createTestChatPlatform({
 }: { id?: string; spaceId?: string } = {}): TestChatPlatform {
   const threads = new Map<string, TestChatThread>()
   let running = false
+  let deliveredMessages = 0
 
   const prefix = `${id}:${spaceId}:`
   const parseThreadId = (threadId: string) =>
@@ -193,7 +197,7 @@ export function createTestChatPlatform({
     definition,
     threads,
     isRunning: () => running,
-    deliverMessage: async ({ channelId, threadKey, text, userId, username }) => {
+    deliverMessage: async ({ channelId, threadKey, text, userId, username, messageId }) => {
       if (!running) return new Error(`Chat platform ${id} is not running`)
       const threadId = `${id}:${spaceId}:${channelId}:${threadKey}`
       const policy = resolveChannelPolicy(channelId)
@@ -230,6 +234,16 @@ export function createTestChatPlatform({
         humanMessage: true,
       })
 
+      // Platforms report the threads they start or adopt themselves; the
+      // runtime reports admitted messages (`received`) and its own output.
+      if (!hasSession && !admission) {
+        emitThreadCreated({
+          platform: id,
+          channelId,
+          threadId,
+          createdBy: { id: userId, ...(username && { displayName: username }) },
+        })
+      }
       let thread = threads.get(threadId)
       if (!thread) {
         thread = new TestChatThread({ platform: id, threadId, channelId, spaceId })
@@ -244,6 +258,11 @@ export function createTestChatPlatform({
         sessionId: (await getThreadSession(threadId)) || undefined,
       })
       await runtime.enqueueIncoming({
+        received: {
+          messageId: messageId ?? `${threadKey}:${++deliveredMessages}`,
+          author: { id: userId, ...(username && { displayName: username }), isBot: false },
+          text,
+        },
         prompt: text,
         userId,
         username: username ?? userId,

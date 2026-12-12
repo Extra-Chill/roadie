@@ -104,7 +104,54 @@ export interface RoadieActions {
   }
   /** Startup finished: plugins are loaded and the backend is resolved. */
   ready: Record<string, never>
+  /**
+   * Roadie started or adopted a conversation thread (including forks, where
+   * `parentThreadId` is the source thread, and threads `roadie send` starts).
+   */
+  thread_created: {
+    platform: string
+    channelId: string
+    threadId: string
+    parentThreadId?: string
+    title?: string
+    createdBy?: { id: string; displayName?: string }
+    createdAt: string
+  }
+  /** Intake admitted a message (after policy and mention rules); ignored chatter never emits. */
+  message_received: {
+    platform: string
+    channelId: string
+    threadId: string
+    messageId: string
+    author: { id: string; displayName?: string; isBot: boolean }
+    text: string
+    attachments: ConversationAttachment[]
+    createdAt: string
+  }
+  /**
+   * Roadie posted a message people see: assistant text, permission and
+   * question prompts, status lines. `footer` marks footer and status lines.
+   * Tool-call output never emits. `messageId` is the platform's own id.
+   */
+  message_sent: {
+    platform: string
+    channelId: string
+    threadId: string
+    messageId: string
+    sessionId?: string
+    text: string
+    attachments: ConversationAttachment[]
+    footer: boolean
+    createdAt: string
+  }
+  /** A message in a conversation Roadie holds was edited (by Roadie or a person). */
+  message_edited: { platform: string; channelId: string; threadId: string; messageId: string; text: string; editedAt: string }
+  /** A message in a conversation Roadie holds was deleted. */
+  message_deleted: { platform: string; channelId: string; threadId: string; messageId: string; deletedAt: string }
 }
+
+/** A file attached to a conversation message. */
+export type ConversationAttachment = { url: string; name?: string; contentType?: string }
 
 type FilterName = keyof RoadieFilters | (string & {})
 type ActionName = keyof RoadieActions | (string & {})
