@@ -764,8 +764,8 @@ export async function startDiscordBot({
       // Channel policy (if configured) decides whether this channel is
       // answered at all and whether a mention is required. Without a policy
       // file the built-in per-channel mention mode applies.
+      const respond = isCliInjectedPrompt ? undefined : decideRespond(channel.id)
       if (!isCliInjectedPrompt) {
-        const respond = decideRespond(channel.id)
         if (respond === 'ignore') {
           return
         }
@@ -902,12 +902,10 @@ export async function startDiscordBot({
         const thread = channel as ThreadChannel
         discordLogger.log(`Message in thread ${thread.name} (${thread.id})`)
 
-        // Only respond in threads roadie knows about (has a session row in DB),
-        // where the bot is explicitly @mentioned, or where the bot created the
-        // thread itself (e.g. /fork, roadie send). This prevents
-        // the bot from hijacking user-created threads in project channels while
-        // still responding to bot-created threads that may not yet have a session
-        // row with a non-empty session_id (createPendingWorkspace sets ''). (GitHub #84)
+        // Protect user-created threads without a session from unsolicited replies (#84).
+        // Mentions, CLI prompts, and bot-created threads can still start sessions.
+        // An effective respond: always policy also lets eligible humans reach
+        // conversation intake, which still decides whether to reply.
         const hasExistingSession = await getThreadSession(thread.id)
         const scope = { platform: 'discord', spaceId: thread.guildId, threadId: thread.id }
         const admission = await readConversationAdmission(scope)
@@ -915,11 +913,13 @@ export async function startDiscordBot({
           discordClient.user && (spoken || message.mentions.has(discordClient.user.id))
         const botCreatedThread =
           discordClient.user && thread.ownerId === discordClient.user.id
+        const policyAdmitsThread = respond === 'answer' && !author.bot
         if (
           !hasExistingSession &&
           !botMentioned &&
           !isCliInjectedPrompt &&
-          !botCreatedThread
+          !botCreatedThread &&
+          !policyAdmitsThread
         ) {
           discordLogger.log(
             `Ignoring thread ${thread.id}: no existing session and bot not mentioned`,

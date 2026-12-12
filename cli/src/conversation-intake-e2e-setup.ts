@@ -290,7 +290,7 @@ export function setupConversationIntakeSuite(platform: Platform) {
     return messages
   }
 
-  return async function scenario() {
+  async function scenario() {
     await sendRoot(actors.alice, 'INTAKE_ANSWER unmentioned root')
     await new Promise((resolve) => setTimeout(resolve, 250))
     expect((await channelMessages()).filter((message) => message.bot)).toHaveLength(0)
@@ -585,5 +585,10 @@ export function setupConversationIntakeSuite(platform: Platform) {
     ))).toBe(true)
     expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
     await waitReply(await sendThread(actors.bob, `<@${botId}> JUDGE_TEAM_CHAT INTAKE_ANSWER`))
+  }
+
+  return {
+    scenario,
+    discordFixture: () => ({ root, project, discord, client, botId, spaceId, channelId, actors, intakeRequests }),
   }
 }
