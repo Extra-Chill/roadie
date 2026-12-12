@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.103.0] - 2026-12-12
+
+### Added
+- add platform-neutral conversation actions
+
 ## [0.102.1] - 2026-12-11
 
 ### Fixed
