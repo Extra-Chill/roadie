@@ -161,10 +161,19 @@ previous state is known.
 Use `roadie_thread_messages` to check the current state without a shell. It
 reads only the session's own Discord thread, defaults to 20 messages, caps a
 page at 50, and accepts the oldest returned message ID as `before` for pagination.
-It only lists attachments still on each message. Roadie caches original inbound
-files up to 25 MiB each in the background so the bytes can survive CDN expiry
-or message deletion. Completed downloads appear as local paths in the prompt
-if ready and on later tool reads. A new thread's first upload is stored under
+It only lists attachments still on each message and includes their IDs. Use
+`roadie_thread_attachment` with the `messageId` and `attachmentId` (or exact
+`filename`) to open a file from the same thread. It returns PNG, JPEG, GIF,
+and WebP images up to 5 MiB, previews of text-like files up to 100 KiB, and
+metadata for other files. Image and text content come back in the tool result,
+so seats without shell or filesystem access can still open them.
+
+Roadie caches original inbound files up to 25 MiB each in the background so the
+bytes can survive CDN expiry or message deletion. The attachment tool uses the
+cache before trying the current CDN URL, and can recover a cached file from a
+deleted message when given both IDs and the cache entry can be tied to the
+current thread. Older session-keyed entries without thread metadata require a
+live message lookup. A new thread's first upload is stored under
 `<data dir>/attachments/thread-<thread id>/` if no session ID exists yet.
 
 ## Verification

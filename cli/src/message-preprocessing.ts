@@ -39,7 +39,7 @@ export async function preprocessWithInboundCache({ message, scope, preprocess }:
   preprocess: () => Promise<PreprocessResult>
 }): Promise<PreprocessResult> {
   if (message.author.bot || !message.attachments.size) return preprocess()
-  const files = [...message.attachments.values()].map(({ id, name, url, size }) => ({ id, filename: name, url, size }))
+  const files = [...message.attachments.values()].map(({ id, name, url, size, contentType }) => ({ id, filename: name, url, size, contentType }))
   const { paths } = cacheInboundAttachments({ scope, messageId: message.id, files })
   const result = await preprocess()
   if (result.skip) return result

@@ -7,7 +7,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, test, vi } from 'vitest'
 import type { ExtensionContext, SessionBeforeCompactEvent, SessionBeforeCompactResult } from '@earendil-works/pi-coding-agent'
-import roadieExtension from './roadie-extension.js'
+import roadieExtension, { ROADIE_TOOL_TITLE } from './roadie-extension.js'
+import { roadieToolSchemas } from '../../roadie-tools.js'
 import { decidePermission } from './backend.js'
 import {
   BUILTIN_RECONNECT_TIMING,
@@ -27,6 +28,38 @@ import {
   type NativeToolAsk,
 } from './roadie-extension.js'
 import type { NativeCallContinuation, NativeCallResult } from './mcp-native.js'
+
+test('forwarded Roadie tools turn image results into Pi image content', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-pi-tools-'))
+  const file = path.join(directory, 'tools.json')
+  fs.writeFileSync(file, JSON.stringify(roadieToolSchemas()))
+  vi.stubEnv('ROADIE_PI_TOOLS_FILE', file)
+  try {
+    type Tool = Parameters<Parameters<typeof roadieExtension>[0]['registerTool']>[0]
+    const tools = new Map<string, Tool>()
+    roadieExtension({
+      on: () => {},
+      registerTool: (tool: Tool) => tools.set(tool.name, tool),
+      getAllTools: () => [],
+    } as unknown as Parameters<typeof roadieExtension>[0])
+    const tool = tools.get('roadie_thread_attachment')!
+    const image = { data: 'iVBORw==', mimeType: 'image/png' }
+    const args = { messageId: '1234', attachmentId: '5678' }
+    const input = vi.fn().mockResolvedValueOnce(JSON.stringify({ output: 'photo.png', images: [image] }))
+      .mockResolvedValueOnce(JSON.stringify({ output: 'ordinary text' }))
+    const ctx = { cwd: directory, ui: { input, confirm: async () => true } }
+    expect(await tool.execute('call-1', args, undefined, undefined, ctx)).toEqual({
+      content: [{ type: 'text', text: 'photo.png' }, { type: 'image', ...image }], details: {},
+    })
+    expect(input).toHaveBeenCalledWith(ROADIE_TOOL_TITLE, JSON.stringify({ tool: tool.name, callId: 'call-1', args }))
+    expect(await tool.execute('call-2', args, undefined, undefined, ctx)).toEqual({
+      content: [{ type: 'text', text: 'ordinary text' }], details: {},
+    })
+  } finally {
+    vi.unstubAllEnvs()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
 
 describe('shared Pi spill hints', () => {
   type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>

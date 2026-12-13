@@ -55,7 +55,6 @@ describe('roadie_thread_messages', () => {
     await cache.done
     expect(cache.paths.get(file.id)).toBeDefined()
     expect(cache.paths.get(file.id)).not.toBe(cache.paths.get(original.id))
-    const { id: _id, ...attachment } = file
     getThreadIdBySessionId.mockResolvedValue(scope.threadId)
     get.mockReset().mockResolvedValueOnce({ type: ChannelType.PrivateThread }).mockResolvedValueOnce([{
       id: '345', author: { id: '9', username: 'gardner' }, timestamp, content: 'edited',
@@ -64,8 +63,8 @@ describe('roadie_thread_messages', () => {
     expect(JSON.parse(String(await call({ limit: 900, before: '456' })))).toEqual([{
       id: '345', author: 'gardner', timestamp, content: 'edited',
       attachments: [
-        { ...attachment, contentType: 'image/png', localPath: cache.paths.get(file.id) },
-        { ...attachment, filename: 'uncached.png', contentType: null },
+        { ...file, contentType: 'image/png', localPath: cache.paths.get(file.id) },
+        { ...file, id: '23', filename: 'uncached.png', contentType: null },
       ],
     }])
     expect(get).toHaveBeenLastCalledWith('/channels/123/messages', { query: new URLSearchParams({ limit: '50', before: '456' }) })

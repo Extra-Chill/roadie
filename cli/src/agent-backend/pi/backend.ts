@@ -1061,6 +1061,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       return
     }
     const result = await runRoadieTool({ name: call.tool, args: call.args, context: { sessionId: session.id, directory: session.directory } })
+    // Forward structured results intact, including image content for the Pi extension.
     const answer = result instanceof Error
       ? { error: result.message }
       : typeof result === 'string' ? { output: result } : result

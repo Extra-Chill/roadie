@@ -5,6 +5,7 @@
 // - roadie_user_lookup: find guild members' mention IDs without a shell
 // - roadie_thread_lookup: find channels and threads by name without a shell
 // - roadie_thread_messages: read the session's own Discord thread
+// - roadie_thread_attachment: open a file from that thread without a filesystem tool
 //
 // IPC tools talk to the bot via SQLite rows; sleep writes session_sleeps.
 // Pi forwards each call to the bot process (./agent-backend/pi/backend.ts).
@@ -17,8 +18,8 @@ const FILE_UPLOAD_TIMEOUT_MS = 6 * 60 * 1000
 const DEFAULT_FILE_UPLOAD_MAX_FILES = 5
 const ACTION_BUTTON_TIMEOUT_MS = 30 * 1000
 
-/** What a tool returns: plain output, or output with a short title for the chat tool line. */
-export type RoadieToolResult = string | { title: string; output: string }
+/** Plain output, or a titled result with optional base64 image content. */
+export type RoadieToolResult = string | { title: string; output: string; images?: Array<{ data: string; mimeType: string }> }
 
 export type RoadieToolContext = { sessionId: string; directory: string }
 
@@ -397,23 +398,38 @@ export type ThreadMessagesDeps = {
   readMessages(args: { channelId: string; limit: number; before?: string }): Promise<DiscordReadMessage[] | Error>
 }
 
-async function defaultThreadMessagesDeps(): Promise<ThreadMessagesDeps> {
+const DISCORD_SNOWFLAKE = /^\d{1,20}$/
+const DISCORD_THREAD_ONLY = 'This tool is only available in a Discord thread session'
+
+async function threadReadClient() {
   const { ChannelType } = await import('discord.js')
-  const { readChannelMessages } = await import('./discord-channel-reads.js')
   const { Routes, getRest, getThreadId } = await guildLookupClient()
   return {
+    Routes,
     getThreadId,
-    async readMessages(args) {
+    async getThreadRest(threadId: string) {
       const rest = await getRest()
       if (rest instanceof Error) return rest
-      const channel = await rest.get(Routes.channel(args.channelId))
+      const channel = await rest.get(Routes.channel(threadId))
         .catch((cause: unknown) => new Error('Could not fetch thread', { cause }))
       if (channel instanceof Error) return channel
       const type = typeof channel === 'object' && channel !== null ? Reflect.get(channel, 'type') : undefined
       if (type !== ChannelType.PublicThread && type !== ChannelType.PrivateThread && type !== ChannelType.AnnouncementThread) {
         return new Error('This session is not in a Discord thread')
       }
-      return readChannelMessages({ rest, ...args })
+      return rest
+    },
+  }
+}
+
+async function defaultThreadMessagesDeps(): Promise<ThreadMessagesDeps> {
+  const { readChannelMessages } = await import('./discord-channel-reads.js')
+  const { getThreadId, getThreadRest } = await threadReadClient()
+  return {
+    getThreadId,
+    async readMessages(args) {
+      const rest = await getThreadRest(args.channelId)
+      return rest instanceof Error ? rest : readChannelMessages({ rest, ...args })
     },
   }
 }
@@ -424,13 +440,13 @@ export async function readOwnThreadMessages({ sessionId, limit, before, deps }: 
   const { clampReadLimit } = await import('./discord-channel-reads.js')
   const { findInboundAttachment } = await import('./inbound-attachments.js')
   const threadId = await deps.getThreadId(sessionId)
-  if (!threadId || !/^\d+$/.test(threadId)) return 'This tool is only available in a Discord thread session'
+  if (!threadId || !DISCORD_SNOWFLAKE.test(threadId)) return DISCORD_THREAD_ONLY
   const messages = await deps.readMessages({ channelId: threadId, before, limit: Math.min(THREAD_MESSAGES_MAX_LIMIT, clampReadLimit(limit)) })
   if (messages instanceof Error) return `Thread read failed: ${messages.message}`
   return JSON.stringify(await Promise.all(messages.map(async ({ id, author, timestamp, content, files }) => ({
     id, author, timestamp, content,
     attachments: await Promise.all(files.map(async (file) => ({
-      filename: file.filename, url: file.url, contentType: file.contentType, size: file.size,
+      id: file.id, filename: file.filename, url: file.url, contentType: file.contentType, size: file.size,
       localPath: await findInboundAttachment({ sessionId, threadId }, id, file),
     }))),
   }))))
@@ -442,7 +458,8 @@ export const roadieThreadMessages = defineTool({
     Read recent messages and their current attachments in this session's own
     Discord thread. Use this to check what remains after an edit or recover
     missed context. Results are oldest first within each page; pass the oldest
-    message ID as before to read an earlier page. Cached files have a localPath.
+    message ID as before to read an earlier page. Open files with
+    roadie_thread_attachment using the message ID and attachment ID.
   `,
   args: {
     limit: z.number().int().min(1).optional().describe('Number of messages (default 20, capped at 50).'),
@@ -453,7 +470,53 @@ export const roadieThreadMessages = defineTool({
   },
 })
 
-export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages] as unknown as RoadieTool[]
+export const roadieThreadAttachment = defineTool({
+  name: 'roadie_thread_attachment',
+  description: dedent`
+    Open an attachment from this session's own Discord thread without using
+    the shell or file tools. Pass the message ID and either the attachment ID
+    (preferred) or exact filename from roadie_thread_messages. Returns small
+    images and a bounded text preview in-band; other files return metadata only.
+    For deleted messages, use the attachment ID to check the ingress cache.
+  `,
+  args: {
+    messageId: z.string().regex(DISCORD_SNOWFLAKE).describe('Discord message ID.'),
+    attachmentId: z.string().regex(DISCORD_SNOWFLAKE).optional().describe('Discord attachment ID; takes precedence over filename.'),
+    filename: z.string().min(1).optional().describe('Exact filename, when the attachment ID is unknown.'),
+  },
+  async execute({ messageId, attachmentId, filename }, { sessionId }) {
+    if (!attachmentId && !filename) return 'Pass either attachmentId or filename.'
+    const { Routes, getThreadId, getThreadRest } = await threadReadClient()
+    const threadId = await getThreadId(sessionId)
+    if (!threadId || !DISCORD_SNOWFLAKE.test(threadId)) return DISCORD_THREAD_ONLY
+    const rest = await getThreadRest(threadId)
+    if (rest instanceof Error) return `Thread read failed: ${rest.message}`
+    const { RESTJSONErrorCodes } = await import('discord.js')
+    const { openThreadAttachment, openDeletedThreadAttachment } = await import('./thread-attachment.js')
+    const scope = { sessionId, threadId }
+    let payload: unknown
+    try {
+      payload = await rest.get(Routes.channelMessage(threadId, messageId))
+    } catch (cause) {
+      if (typeof cause === 'object' && cause !== null && Reflect.get(cause, 'code') === RESTJSONErrorCodes.UnknownMessage) {
+        return attachmentId
+          ? openDeletedThreadAttachment(scope, messageId, attachmentId)
+          : 'Message is unavailable. Pass its attachmentId to check the cache.'
+      }
+      return 'Thread read failed: Could not fetch message.'
+    }
+    const { parseChannelMessages } = await import('./discord-channel-reads.js')
+    const [message] = parseChannelMessages([payload])
+    if (message?.id !== messageId) return 'Thread read failed: Could not fetch message.'
+    const matches = message.files.filter((file) => attachmentId ? file.id === attachmentId : file.filename === filename)
+    if (matches.length > 1) return 'More than one attachment has that filename. Pass its attachmentId instead.'
+    const [file] = matches
+    if (!file) return 'No matching attachment on that message in this thread.'
+    return openThreadAttachment(scope, messageId, file)
+  },
+})
+
+export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages, roadieThreadAttachment] as unknown as RoadieTool[]
 
 /** Name, description and JSON Schema of each tool, for backends that register tools by schema. */
 export function roadieToolSchemas(): Array<{ name: string; description: string; parameters: Record<string, unknown> }> {
