@@ -228,6 +228,30 @@ describe('bounded compaction through the extension hook', () => {
     expect(summary).toContain('<read-files>\nc.ts\n</read-files>\n\n<modified-files>\na.ts\nb.ts\nz.ts\n</modified-files>')
   })
 
+  test('caps both file lists by recency and refreshes paths touched again', async () => {
+    const { handler, ctx, event, completeSimple } = setup()
+    const read = Array.from({ length: 201 }, (_, index) => `read-${index}.ts`)
+    const modified = Array.from({ length: 201 }, (_, index) => `modified-${index}.ts`)
+    const block = (tag: string, files: string[]) => `<${tag}>\n${files.join('\n')}\n</${tag}>`
+    event.preparation.previousSummary = `old summary\n\n${block('read-files', read)}\n\n${block('modified-files', modified)}`
+    event.preparation.fileOps = {
+      read: new Set([read[0]!, 'a-new-read.ts', 'a-new-write.ts']),
+      edited: new Set([modified[0]!]),
+      written: new Set(['a-new-write.ts']),
+    }
+    completeSimple.mockResolvedValue(reply('summary'))
+
+    const summary = (await handler(event, ctx))?.compaction?.summary
+    expect(summary).toContain(block('read-files', [...read.slice(-198), read[0]!, 'a-new-read.ts']))
+    expect(summary).toContain(block('modified-files', [...modified.slice(-198), modified[0]!, 'a-new-write.ts']))
+
+    event.preparation.previousSummary = summary
+    event.preparation.fileOps = { read: new Set(['next-read.ts']), edited: new Set(['next-edit.ts']), written: new Set() }
+    const nextSummary = (await handler(event, ctx))?.compaction?.summary
+    expect(nextSummary).toContain(block('read-files', [...read.slice(-197), read[0]!, 'a-new-read.ts', 'next-read.ts']))
+    expect(nextSummary).toContain(block('modified-files', [...modified.slice(-197), modified[0]!, 'a-new-write.ts', 'next-edit.ts']))
+  })
+
   test.each(['length', 'empty'])('%s retries exactly once with a tighter target, then falls back', async (failure) => {
     const { handler, ctx, event, completeSimple } = setup()
     completeSimple.mockResolvedValue(reply(failure === 'empty' ? '  ' : 'incomplete', failure === 'length' ? 'length' : 'stop'))
