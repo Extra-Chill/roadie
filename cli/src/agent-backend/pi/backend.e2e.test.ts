@@ -117,16 +117,21 @@ describe.skipIf(!bin)('Pi backend over real pi processes', () => {
       await provider.getBackend().sessions.prompt({ sessionId: session.id, directory: project, parts: [{ kind: 'text', text }] })
       await until(() => idleCount(session.id) > before ? true : undefined)
     }
-    await run('history for compaction')
+    const originalPrompt = 'history for compaction'
+    await run(originalPrompt)
     for (let round = 0; round < 2; round++) {
       expect(await provider.getBackend().sessions.summarize!({ sessionId: session.id, directory: project, model: { providerId: 'fake', modelId: 'fake-1' } })).toBeUndefined()
       await run(`continue after compaction ${round}`)
     }
     const files = fs.readdirSync(path.join(root, 'sessions'), { recursive: true })
     const entries = files.filter((file) => String(file).endsWith('.jsonl')).flatMap((file) => fs.readFileSync(path.join(root, 'sessions', String(file)), 'utf8').trim().split('\n').map((line) => JSON.parse(line)))
-    const summaries = entries.filter((entry) => entry.type === 'compaction' && entry.summary === 'ROADIE_BOUNDED_SUMMARY')
+    const summaries = entries.filter((entry) => entry.type === 'compaction' && entry.summary.startsWith('ROADIE_BOUNDED_SUMMARY'))
     expect(summaries).toHaveLength(2)
-    expect(summaries.every((entry) => entry.fromHook === true)).toBe(true)
+    for (const { summary, fromHook } of summaries) {
+      expect(fromHook).toBe(true)
+      const userMessages = /<user-messages>\n([\s\S]*?)\n<\/user-messages>$/.exec(summary)?.[1]
+      expect(userMessages?.split(originalPrompt)).toHaveLength(2)
+    }
   }, 30_000)
 
   test('text-only tool_use is hidden and corrected into a real tool call', async () => {
