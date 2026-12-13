@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import YAML from 'yaml'
-import { createReportRateLimiter, reportIssue, type ReportIssueDeps } from './roadie-report-issue.js'
+import { botReportIssueDeps, createReportRateLimiter, reportIssue, type ReportIssueDeps } from './roadie-report-issue.js'
 import { roadieToolSchemas, runRoadieTool } from './roadie-tools.js'
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), getTurn: vi.fn() }))
@@ -32,7 +32,8 @@ function run(args: unknown = report) {
 }
 
 describe('roadie_report_issue', () => {
-  test('posts an attributed auto-start thread only in the configured channel', async () => {
+  test('posts an attributed auto-start thread with default deny only in the configured channel', async () => {
+    vi.stubEnv('ROADIE_REPORT_PERMISSIONS', undefined)
     vi.stubEnv('ROADIE_REPORT_CHANNEL_ID', '100')
     vi.stubEnv('ROADIE_BOT_TOKEN', 'test-token')
     mocks.get.mockResolvedValueOnce({ type: 11, parent_id: '150' }).mockResolvedValueOnce({ type: 0, guild_id: '300' })
@@ -57,7 +58,43 @@ describe('roadie_report_issue', () => {
     })
   })
 
+  test.each([
+    { configured: '   ', permissions: ['*:deny'] },
+    { configured: '  InHeRiT  ', permissions: null },
+    { configured: ' *:deny , read:docs/*:allow , grep:ask ', permissions: ['*:deny', 'read:docs/*:allow', 'grep:ask'] },
+  ])('passes through permissions for $configured', async ({ configured, permissions }) => {
+    vi.stubEnv('ROADIE_REPORT_CHANNEL_ID', '100')
+    vi.stubEnv('ROADIE_REPORT_PERMISSIONS', configured)
+    vi.stubEnv('ROADIE_BOT_TOKEN', 'test-token')
+    mocks.get.mockResolvedValueOnce({ type: 11, parent_id: '150' }).mockResolvedValueOnce({ type: 0, guild_id: '300' })
+    mocks.getTurn.mockResolvedValue({ actor: { platform: 'discord', id: '402', name: 'Sam', via: 'chat' } })
+    mocks.post.mockResolvedValue({ id: '500', name: report.title })
+    const deps = botReportIssueDeps()
+    deps.reserveReport = vi.fn(() => true)
+    const startReport = vi.spyOn(deps, 'startReport')
+
+    expect(await reportIssue({ ...report, sessionId: context.sessionId, deps })).toContain('created')
+    expect(startReport).toHaveBeenCalledWith(expect.objectContaining({ permissions }))
+    const [, payload] = mocks.post.mock.calls[0]!
+    expect(YAML.parse(payload.body.embeds[0].footer.text)).toEqual(permissions === null ? { start: true } : { start: true, permissions })
+  })
+
+  test.each(['*:deny,read:invalid', '*:deny,'])('rejects invalid permissions %j before reserving or posting', async (configured) => {
+    vi.stubEnv('ROADIE_REPORT_CHANNEL_ID', '100')
+    vi.stubEnv('ROADIE_REPORT_PERMISSIONS', configured)
+    const deps = botReportIssueDeps()
+    deps.reserveReport = vi.fn(() => true)
+    const startReport = vi.spyOn(deps, 'startReport')
+
+    expect(await reportIssue({ ...report, sessionId: context.sessionId, deps })).toContain('ROADIE_REPORT_PERMISSIONS must be')
+    expect(deps.reserveReport).not.toHaveBeenCalled()
+    expect(startReport).not.toHaveBeenCalled()
+    expect(mocks.get).not.toHaveBeenCalled()
+    expect(mocks.post).not.toHaveBeenCalled()
+  })
+
   test('keeps the backlink visible for attached reports and honors the configured quota', async () => {
+    vi.stubEnv('ROADIE_REPORT_PERMISSIONS', undefined)
     vi.stubEnv('ROADIE_REPORT_CHANNEL_ID', '100')
     vi.stubEnv('ROADIE_REPORT_HOURLY_LIMIT', '1')
     vi.stubEnv('ROADIE_BOT_TOKEN', 'test-token')
@@ -87,7 +124,7 @@ describe('roadie_report_issue', () => {
     let now = 0
     const startReport = vi.fn(async () => ({ url: 'https://example.test/report' }))
     const deps: ReportIssueDeps = {
-      channelId: '100', hourlyLimit: 1,
+      channelId: '100', permissions: ['*:deny'], hourlyLimit: 1,
       reserveReport: createReportRateLimiter(() => now),
       getSource: async () => ({ threadId: '200', parentId: '150', reporter: { id: '400' } }),
       startReport,
@@ -105,7 +142,7 @@ describe('roadie_report_issue', () => {
 
   test('uses the session quota when the reporter is unknown and prevents intake recursion', async () => {
     const deps: ReportIssueDeps = {
-      channelId: '100', hourlyLimit: 1,
+      channelId: '100', permissions: ['*:deny'], hourlyLimit: 1,
       reserveReport: createReportRateLimiter(),
       getSource: async (sessionId) => ({ threadId: '200', parentId: sessionId === 'intake' ? '100' : '150' }),
       startReport: vi.fn(async () => ({ url: 'https://example.test/report' })),

@@ -6,6 +6,7 @@ import { getRoadieEnv, readRoadieSecret } from './config.js'
 import { sendDiscordChannelStarter } from './discord-channel-starter.js'
 import { createDiscordRest } from './discord-urls.js'
 import { getRoadieMetadata, isThreadChannelType } from './discord-utils.js'
+import { parsePermissionRules } from './permission-policy.js'
 
 const HOUR_MS = 60 * 60 * 1000
 const DEFAULT_HOURLY_LIMIT = 5
@@ -14,10 +15,29 @@ type ReportSource = { threadId: string; parentId: string; reporter?: { id: strin
 
 export type ReportIssueDeps = {
   channelId?: string
+  permissions: string[] | null | Error
   hourlyLimit: number
   getSource(sessionId: string): Promise<ReportSource | Error>
   reserveReport(key: string, limit: number): boolean
-  startReport(input: { channelId: string; title: string; prompt: string; attachmentContent: string }): Promise<{ url: string } | Error>
+  startReport(input: {
+    channelId: string
+    title: string
+    prompt: string
+    attachmentContent: string
+    permissions: string[] | null
+  }): Promise<{ url: string } | Error>
+}
+
+function parseReportPermissions(value: string | undefined): ReportIssueDeps['permissions'] {
+  const configured = value?.trim()
+  if (!configured) return ['*:deny']
+  if (configured.toLowerCase() === 'inherit') return null
+
+  const rules = configured.split(',').map((rule) => rule.trim())
+  if (rules.some((rule) => parsePermissionRules([rule]).length !== 1)) {
+    return new Error('ROADIE_REPORT_PERMISSIONS must be "inherit" or a comma-separated list of tool:action or tool:pattern:action rules (allow, deny, or ask).')
+  }
+  return rules
 }
 
 /** Synchronous reservation in the bot process, before any Discord writes. */
@@ -42,9 +62,10 @@ const reserveReport = createReportRateLimiter()
 export async function reportIssue({
   title, body, sessionId, deps,
 }: { title: string; body: string; sessionId: string; deps: ReportIssueDeps }): Promise<string> {
-  const { channelId, hourlyLimit } = deps
+  const { channelId, hourlyLimit, permissions } = deps
   if (!channelId) return 'Issue reporting is not configured. Set ROADIE_REPORT_CHANNEL_ID on the bot.'
   if (!/^\d+$/.test(channelId)) return 'ROADIE_REPORT_CHANNEL_ID must be a Discord channel ID.'
+  if (permissions instanceof Error) return `Could not report issue: ${permissions.message}`
   const source = await deps.getSource(sessionId)
   if (source instanceof Error) return `Could not report issue: ${source.message}`
   if (source.parentId === channelId) return 'Issue reports cannot be created from inside the intake channel.'
@@ -66,7 +87,7 @@ export async function reportIssue({
     '',
     body,
   ].join('\n')
-  const result = await deps.startReport({ channelId, title, prompt, attachmentContent: `${header}\n\nTitle: ${title}\n\nFull report attached.` })
+  const result = await deps.startReport({ channelId, title, prompt, permissions, attachmentContent: `${header}\n\nTitle: ${title}\n\nFull report attached.` })
   return result instanceof Error ? `Could not report issue: ${result.message}` : `Issue report created: ${result.url}`
 }
 
@@ -82,6 +103,7 @@ export function botReportIssueDeps(): ReportIssueDeps {
   const getDiscord = () => discord ??= loadDiscord()
   return {
     channelId: getRoadieEnv('ROADIE_REPORT_CHANNEL_ID')?.trim(),
+    permissions: parseReportPermissions(getRoadieEnv('ROADIE_REPORT_PERMISSIONS')),
     hourlyLimit,
     reserveReport,
     async getSource(sessionId) {
@@ -100,7 +122,7 @@ export function botReportIssueDeps(): ReportIssueDeps {
       }
       return { threadId, parentId: thread.parent_id, reporter: turn?.actor }
     },
-    async startReport({ channelId, title, prompt, attachmentContent }) {
+    async startReport({ channelId, title, prompt, attachmentContent, permissions }) {
       const destination = resolveSendChannel(channelId)
       if (destination instanceof Error) return destination
       const client = await getDiscord()
@@ -121,9 +143,9 @@ export function botReportIssueDeps(): ReportIssueDeps {
         rest: client.rest,
         allowedMentions: [],
         attachmentContent,
-        // Do not impersonate the reporter. Default to tool-free triage of the
-        // untrusted report on the first turn; operator channel rules still apply.
-        run: { agent: null, model: null, username: null, userId: null, permissions: ['*:deny'], injectionGuardPatterns: null, parentSessionId: null },
+        // Do not impersonate the reporter. Use the bot's configured report
+        // permissions (deny all by default, null to inherit intake policy).
+        run: { agent: null, model: null, username: null, userId: null, permissions, injectionGuardPatterns: null, parentSessionId: null },
       })
       return thread ? { url: `https://discord.com/channels/${channel.guild_id}/${thread.id}` } : new Error('No intake thread was created')
     },
