@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.104.0] - 2026-12-13
+
+### Added
+- expose current Discord thread messages to agents
+
+### Fixed
+- carry user messages verbatim through compaction
+
 ## [0.103.0] - 2026-12-12
 
 ### Added
