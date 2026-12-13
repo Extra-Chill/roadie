@@ -1,23 +1,26 @@
 // Bot-side issue intake. Only the operator config can select the destination.
-import { ChannelType, Routes } from 'discord.js'
+import { ChannelType, Routes, type APIGuild, type APIGuildMember } from 'discord.js'
 import { existsSync } from 'node:fs'
-import { resolveSendChannel } from './channel-policy.js'
+import { channelAllowsSpeaker, resolveSendChannel } from './channel-policy.js'
 import { getRoadieEnv, readRoadieSecret } from './config.js'
 import { sendDiscordChannelStarter } from './discord-channel-starter.js'
 import { createDiscordRest } from './discord-urls.js'
 import { getRoadieMetadata, isThreadChannelType } from './discord-utils.js'
+import { resolvePerson } from './identity.js'
 import { parsePermissionRules } from './permission-policy.js'
 
 const HOUR_MS = 60 * 60 * 1000
 const DEFAULT_HOURLY_LIMIT = 5
 
-type ReportSource = { threadId: string; parentId: string; reporter?: { id: string; name?: string } }
+type Reporter = { id: string; name?: string }
+type ReportSource = { threadId: string; parentId: string; reporter?: Reporter }
 
 export type ReportIssueDeps = {
   channelId?: string
   permissions: string[] | null | Error
   hourlyLimit: number
   getSource(sessionId: string): Promise<ReportSource | Error>
+  reporterAdmittedToIntake(channelId: string, reporter: Reporter): Promise<boolean>
   reserveReport(key: string, limit: number): boolean
   startReport(input: {
     channelId: string
@@ -62,10 +65,10 @@ const reserveReport = createReportRateLimiter()
 export async function reportIssue({
   title, body, sessionId, deps,
 }: { title: string; body: string; sessionId: string; deps: ReportIssueDeps }): Promise<string> {
-  const { channelId, hourlyLimit, permissions } = deps
+  const { channelId, hourlyLimit, permissions: configuredPermissions } = deps
   if (!channelId) return 'Issue reporting is not configured. Set ROADIE_REPORT_CHANNEL_ID on the bot.'
   if (!/^\d+$/.test(channelId)) return 'ROADIE_REPORT_CHANNEL_ID must be a Discord channel ID.'
-  if (permissions instanceof Error) return `Could not report issue: ${permissions.message}`
+  if (configuredPermissions instanceof Error) return `Could not report issue: ${configuredPermissions.message}`
   const source = await deps.getSource(sessionId)
   if (source instanceof Error) return `Could not report issue: ${source.message}`
   if (source.parentId === channelId) return 'Issue reports cannot be created from inside the intake channel.'
@@ -74,6 +77,18 @@ export async function reportIssue({
   const key = reporter ? `discord:${reporter.id}` : `session:${sessionId}`
   if (!deps.reserveReport(key, hourlyLimit)) {
     return `Issue report rate limit exceeded (${hourlyLimit} per rolling hour). Try again later.`
+  }
+
+  let permissions = configuredPermissions
+  if (configuredPermissions === null) {
+    permissions = ['*:deny']
+    if (reporter) {
+      try {
+        if (await deps.reporterAdmittedToIntake(channelId, reporter) === true) permissions = null
+      } catch {
+        // If admission cannot be verified, still post the report without tools.
+      }
+    }
   }
 
   const attribution = reporter ? `${reporter.name || 'Unknown name'} (Discord user ID: ${reporter.id})` : 'Unknown Discord user'
@@ -122,6 +137,37 @@ export function botReportIssueDeps(): ReportIssueDeps {
       }
       return { threadId, parentId: thread.parent_id, reporter: turn?.actor }
     },
+    async reporterAdmittedToIntake(channelId, reporter) {
+      const client = await getDiscord()
+      if (client instanceof Error) return false
+      const channel = await client.rest.get(Routes.channel(channelId)) as { type: number; guild_id?: string }
+      const guildId = channel.guild_id
+      if (channel.type !== ChannelType.GuildText || !guildId) return false
+
+      const [member, guild] = await Promise.all([
+        client.rest.get(Routes.guildMember(guildId, reporter.id)) as Promise<APIGuildMember>,
+        client.rest.get(Routes.guild(guildId)) as Promise<APIGuild>,
+      ])
+      if (member.user?.id !== reporter.id || !guild.owner_id) return false
+      const roleIds = new Set([guildId, ...member.roles]) // Discord's @everyone role uses the guild ID.
+      const roles = guild.roles.filter((role) => roleIds.has(role.id))
+      const person = await resolvePerson({
+        actor: {
+          platform: 'discord',
+          id: reporter.id,
+          name: member.nick || member.user.global_name || member.user.username || reporter.name,
+        },
+        context: { guildId, channelId },
+      })
+      if (person?.lookupFailed) return false
+      return channelAllowsSpeaker(channelId, {
+        userId: reporter.id,
+        isGuildOwner: guild.owner_id === reporter.id,
+        roleNames: roles.map((role) => role.name),
+        roleIds: roles.map((role) => role.id),
+        personId: person?.personId,
+      })
+    },
     async startReport({ channelId, title, prompt, attachmentContent, permissions }) {
       const destination = resolveSendChannel(channelId)
       if (destination instanceof Error) return destination
@@ -144,7 +190,7 @@ export function botReportIssueDeps(): ReportIssueDeps {
         allowedMentions: [],
         attachmentContent,
         // Do not impersonate the reporter. Use the bot's configured report
-        // permissions (deny all by default, null to inherit intake policy).
+        // permissions (deny all by default; inherit only after admission).
         run: { agent: null, model: null, username: null, userId: null, permissions, injectionGuardPatterns: null, parentSessionId: null },
       })
       return thread ? { url: `https://discord.com/channels/${channel.guild_id}/${thread.id}` } : new Error('No intake thread was created')

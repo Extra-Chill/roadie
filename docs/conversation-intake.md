@@ -69,15 +69,19 @@ the intake channel itself.
 `ROADIE_REPORT_PERMISSIONS` controls which tools the spawned triage session can use:
 
 - Unset or blank: deny all tools (`*:deny`).
-- `inherit` (case-insensitive): use the intake channel/project's normal permission policy.
+- `inherit` (case-insensitive): use the intake channel/project's normal permission policy
+  only if the reporter is a member of the intake server and the intake channel's
+  `who` policy admits them. Everyone else, including unknown reporters and those
+  whose admission cannot be verified, gets `*:deny`.
 - A comma-separated list of rules, in the same format as `roadie send --permission`:
   `tool:action` or `tool:pattern:action`, with `allow`, `deny`, or `ask` as the action.
   For example: `*:deny,read:docs/*:allow`. If any entry is invalid, Roadie returns
   a configuration error and posts nothing to Discord.
 
-With `inherit` or broader rules, anyone who can call the tool can use the report
-text to steer a session that has access to the intake channel's tools. Enable
-those settings only where reporters are trusted.
+Report text can steer a triage session that has tool access. With `inherit`,
+only admitted reporters get that access. Explicit rules apply to everyone who
+can call the report tool, so grant tools explicitly only where reporters are
+trusted.
 
 `ROADIE_REPORT_HOURLY_LIMIT` sets the maximum attempts per Discord user per
 rolling hour (default: `5`; use a positive integer). When the user is unknown,
