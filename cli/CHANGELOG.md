@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.105.0] - 2026-12-13
+
+### Added
+- add roadie_report_issue tool for shell-free intake tickets
+
+### Fixed
+- prune attachment cache and cap carried compaction file lists
+
 ## [0.104.0] - 2026-12-13
 
 ### Added
