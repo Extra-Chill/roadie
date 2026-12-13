@@ -7,7 +7,9 @@
 //   title is ROADIE_PERMISSION_TITLE. Roadie evaluates its own permission policy
 //   and answers, or forwards the question to the person. A refusal blocks the call.
 // - Registers Roadie's own tools (roadie_file_upload, roadie_action_buttons,
-//   roadie_sleep, roadie_user_lookup, roadie_thread_lookup) from the schemas in ROADIE_PI_TOOLS_FILE. Each call is sent to
+//   roadie_sleep, roadie_user_lookup, roadie_thread_lookup, roadie_thread_messages,
+//   roadie_thread_attachment)
+//   from the schemas in ROADIE_PI_TOOLS_FILE. Each call is sent to
 //   Roadie as an `input` UI request titled ROADIE_TOOL_TITLE; Roadie runs the
 //   tool in the bot process and answers with the JSON result.
 // - Serves person-scoped remote MCP servers that speak the stateless
@@ -1221,9 +1223,15 @@ export default function roadieExtension(pi: ExtensionApi) {
       async execute(callId, params, _signal, _onUpdate, ctx) {
         const answer = await ctx.ui.input(ROADIE_TOOL_TITLE, JSON.stringify({ tool: schema.name, callId, args: params }))
         if (answer === undefined) throw new Error(`${schema.name} was cancelled`)
-        const result = JSON.parse(answer) as { output?: string; title?: string; error?: string }
+        const result = JSON.parse(answer) as { output?: string; title?: string; error?: string; images?: Array<{ data: string; mimeType: string }> }
         if (result.error) throw new Error(result.error)
-        return { content: [{ type: 'text', text: result.output ?? '' }], details: { ...(result.title && { title: result.title }) } }
+        return {
+          content: [
+            { type: 'text', text: result.output ?? '' },
+            ...(result.images ?? []).map(({ data, mimeType }) => ({ type: 'image' as const, data, mimeType })),
+          ],
+          details: { ...(result.title && { title: result.title }) },
+        }
       },
     })
   }

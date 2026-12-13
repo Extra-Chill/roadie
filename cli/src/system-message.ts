@@ -619,6 +619,7 @@ export function getSystemMessage({
 
 Agent shells supply the current session and platform through the environment. Replace angle-bracket placeholders with actual arguments; keep shell variables as written.
 - \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Local Markdown image paths do not render; upload images instead.
+- Discord thread history: call \`roadie_thread_messages\` (optional \`limit\` and \`before\`) to check current text and attachments, including after edits. Open files with \`roadie_thread_attachment\` (\`messageId\` and \`attachmentId\` or exact \`filename\`). Both tools only read this session's thread and require no shell or file access.
 - \`roadie thread messages [--limit N] [--before <message_id>] [--json] [--download-attachments]\`: read this thread's recent messages; \`--download-attachments\` saves their files locally and prints the paths. Use it to recover a message or attachment you missed (for example one posted while Roadie was down) instead of asking people to re-send.
 - \`roadie session archive\`: archive the current thread only when the user asks, after your final message.
 - \`roadie session title 'Short title'\`: rename the current session when its scope changes.
