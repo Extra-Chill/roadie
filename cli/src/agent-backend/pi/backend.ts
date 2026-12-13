@@ -1051,7 +1051,7 @@ export class PiBackendProvider implements AgentBackendProvider {
     }
   }
 
-  /** Run a Roadie tool the extension forwarded, and answer with its result. */
+  /** Run a forwarded Roadie tool in the bot process, with the backend's session identity. */
   private async runTool(session: RunningSession, uiId: string, request: string) {
     let call: { tool: string; args: unknown }
     try {
