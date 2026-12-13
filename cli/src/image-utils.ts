@@ -59,9 +59,11 @@ function isHeicMime(mime: string): boolean {
   return HEIC_MIME_TYPES.includes(mime.toLowerCase())
 }
 
+/** Use strict mode when callers cannot safely return the original image. */
 export async function processImage(
   buffer: Buffer,
   mime: string,
+  { strict = false }: { strict?: boolean } = {},
 ): Promise<{ buffer: Buffer; mime: string }> {
   // Skip non-images (PDFs, etc.)
   if (!mime.startsWith('image/')) {
@@ -91,10 +93,12 @@ export async function processImage(
           `Converted HEIC to JPEG (${buffer.length} → ${workingBuffer.length} bytes)`,
         )
       } catch (error) {
+        if (strict) throw error
         logger.error('Failed to convert HEIC, sending original:', error)
         return { buffer, mime }
       }
     } else {
+      if (strict) throw new Error('HEIC conversion is unavailable')
       // No heic-convert available, return original (LLM might not support it)
       logger.log(
         'HEIC image detected but heic-convert not available, sending as-is',
@@ -106,6 +110,7 @@ export async function processImage(
   // Now process with sharp (resize + ensure JPEG output)
   const sharp = await tryLoadSharp()
   if (!sharp) {
+    if (strict) throw new Error('Image resizing is unavailable')
     return { buffer: workingBuffer, mime: workingMime }
   }
 
@@ -141,6 +146,7 @@ export async function processImage(
 
     return { buffer: outputBuffer, mime: 'image/jpeg' }
   } catch (error) {
+    if (strict) throw error
     logger.error(
       'Failed to process image with sharp, using working buffer:',
       error,

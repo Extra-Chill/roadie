@@ -163,10 +163,13 @@ reads only the session's own Discord thread, defaults to 20 messages, caps a
 page at 50, and accepts the oldest returned message ID as `before` for pagination.
 It only lists attachments still on each message and includes their IDs. Use
 `roadie_thread_attachment` with the `messageId` and `attachmentId` (or exact
-`filename`) to open a file from the same thread. It returns PNG, JPEG, GIF,
-and WebP images up to 5 MiB, previews of text-like files up to 100 KiB, and
-metadata for other files. Image and text content come back in the tool result,
-so seats without shell or filesystem access can still open them.
+`filename`) to open a file from the same thread. It resizes and converts PNG,
+JPEG, GIF, WebP, HEIC, and HEIF images to JPEG, with a 20 MiB source limit and
+a 4.5 MB base64 limit. If an image is too large or cannot be processed, the tool
+returns metadata and an explanation instead. It also returns previews of
+text-like files up to 100 KiB and metadata for other files. Image and text
+content come back in the tool result, so seats without shell or filesystem
+access can still open them.
 
 Roadie caches original inbound files up to 25 MiB each in the background so the
 bytes can survive CDN expiry or message deletion. The attachment tool uses the

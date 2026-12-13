@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import { ChannelType, RESTJSONErrorCodes } from 'discord.js'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { processImage } from './image-utils.js'
 import { cacheInboundAttachments } from './inbound-attachments.js'
 import { roadieToolSchemas, runRoadieTool } from './roadie-tools.js'
 import { threadAttachmentDirectory } from './thread-messages.js'
@@ -8,6 +9,7 @@ import { threadAttachmentDirectory } from './thread-messages.js'
 const { getThreadIdBySessionId, get } = vi.hoisted(() => ({ getThreadIdBySessionId: vi.fn(), get: vi.fn() }))
 vi.mock('./database.js', () => ({ getThreadIdBySessionId, getBotToken: async () => ({ token: 'test-token' }) }))
 vi.mock('./discord-urls.js', () => ({ createDiscordRest: () => ({ get }) }))
+vi.mock('./image-utils.js', () => ({ processImage: vi.fn() }))
 
 const scope = { sessionId: 'thread-attachment-test', threadId: '987654321' }
 const threadScope = { threadId: scope.threadId }
@@ -24,6 +26,7 @@ beforeEach(() => {
   get.mockReset()
   getThreadIdBySessionId.mockReset().mockResolvedValue(scope.threadId)
   fetchImpl.mockReset()
+  vi.mocked(processImage).mockReset().mockImplementation(async (buffer, mime) => ({ buffer, mime }))
   vi.stubGlobal('fetch', fetchImpl)
 })
 afterEach(async () => {
@@ -89,15 +92,59 @@ describe('roadie_thread_attachment', () => {
     expect(await call()).toBe('{"filename":"notes","contentType":"text/plain","size":5}\n\nhello')
   })
 
-  test('reports an over-cap image from metadata and also enforces the cap on actual bytes', async () => {
-    const size = 5 * 1024 * 1024 + 1
+  test('processes a large source image before encoding and returns the processed MIME type', async () => {
+    const size = 6 * 1024 * 1024
+    const processed = Buffer.from('processed image')
+    vi.mocked(processImage).mockResolvedValueOnce({ buffer: processed, mime: 'image/jpeg' })
     message({ ...file, size })
-    expect(await call()).toBe(`{"filename":"photo.png","contentType":"image/png","size":${size}}\nImage is too large to open (5 MiB limit).`)
+    fetchImpl.mockResolvedValueOnce(new Response(new Uint8Array(size)))
+    expect(await call()).toEqual({
+      title: 'Discord attachment',
+      output: JSON.stringify({ filename: file.filename, contentType: 'image/png', size }),
+      images: [{ data: processed.toString('base64'), mimeType: 'image/jpeg' }],
+    })
+    expect(processImage).toHaveBeenCalledWith(expect.objectContaining({ length: size }), 'image/png', { strict: true })
+  })
+
+  test('rejects an image whose processed bytes fit but whose base64 exceeds the encoded cap', async () => {
+    vi.mocked(processImage).mockResolvedValueOnce({ buffer: Buffer.alloc(3_375_001), mime: 'image/jpeg' })
+    message(file)
+    fetchImpl.mockResolvedValueOnce(new Response('data'))
+    expect(await call()).toBe('{"filename":"photo.png","contentType":"image/png","size":4}\nImage is too large to open (4.5 MB encoded limit).')
+  })
+
+  test.each([
+    { filename: 'photo', contentType: 'image/heic', mime: 'image/heic' },
+    { filename: 'photo', contentType: 'image/heif', mime: 'image/heif' },
+    { filename: 'photo.HEIC', contentType: undefined, mime: 'image/heic' },
+    { filename: 'photo.heif', contentType: 'application/octet-stream', mime: 'image/heif' },
+  ])('processes $filename with type $contentType as $mime', async ({ filename, contentType, mime }) => {
+    vi.mocked(processImage).mockResolvedValueOnce({ buffer: Buffer.from('converted'), mime: 'image/jpeg' })
+    message({ ...file, filename, content_type: contentType })
+    fetchImpl.mockResolvedValueOnce(new Response('data'))
+    expect(await call()).toMatchObject({ images: [{ data: 'Y29udmVydGVk', mimeType: 'image/jpeg' }] })
+    expect(processImage).toHaveBeenCalledWith(Buffer.from('data'), mime, { strict: true })
+  })
+
+  test('returns metadata instead of raw bytes when processing fails', async () => {
+    const actual = await vi.importActual<typeof import('./image-utils.js')>('./image-utils.js')
+    vi.mocked(processImage).mockImplementationOnce(actual.processImage)
+    message(file)
+    fetchImpl.mockResolvedValueOnce(new Response('data'))
+    expect(await call()).toBe('{"filename":"photo.png","contentType":"image/png","size":4}\nImage could not be processed.')
+  })
+
+  test('enforces the source cap on both metadata and actual file size', async () => {
+    const size = 20 * 1024 * 1024 + 1
+    const tooLarge = `{"filename":"photo.png","contentType":"image/png","size":${size}}\nImage is too large to open (20 MiB source limit).`
+    message({ ...file, size })
+    expect(await call()).toBe(tooLarge)
     expect(fetchImpl).not.toHaveBeenCalled()
     fetchImpl.mockResolvedValueOnce(new Response(new Uint8Array(size)))
     message(file)
-    expect(await call()).toContain('Image is too large')
+    expect(await call()).toBe(tooLarge)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(processImage).not.toHaveBeenCalled()
   })
 
   test('recovers legacy first-upload cache entries from the thread-keyed directory', async () => {
