@@ -966,6 +966,7 @@ const COMPACTION_SUMMARY_TOKENS = 8192
 const COMPACTION_OUTPUT_TOKENS = COMPACTION_SUMMARY_TOKENS * 2
 const COMPACTION_USER_MESSAGE_CHARS = 6000
 const COMPACTION_USER_BLOCK_CHARS = 16000
+const COMPACTION_FILE_LIST_LIMIT = 200
 const USER_MESSAGES_OPEN = '<user-messages>\n'
 const USER_MESSAGES_CLOSE = '\n</user-messages>'
 // Pi stores Roadie's per-turn envelope in the same text as the human copy.
@@ -1049,8 +1050,8 @@ function splitCompactionUserBlock(summary: string): { prose: string; entries: st
 }
 
 function splitCompactionFileLists(summary: string) {
-  const read: string[] = []
-  const modified: string[] = []
+  let read: string[] = []
+  let modified: string[] = []
   let prose = summary
   // Pi carries files from its own details, but not from extension compactions.
   // Recover our previous lists from the suffix instead of feeding them to the model.
@@ -1061,11 +1062,22 @@ function splitCompactionFileLists(summary: string) {
     const start = prose.lastIndexOf(opening, match.index)
     if (start < 0 || (start > 0 && prose[start - 1] !== '\n')) break
     const files = prose.slice(start + opening.length, match.index).split('\n').filter(Boolean)
-    if (match[1] === 'read-files') read.push(...files)
-    else modified.push(...files)
+    if (match[1] === 'read-files') read = files.concat(read)
+    else modified = files.concat(modified)
     prose = prose.slice(0, start).trimEnd()
   }
   return { prose, read, modified }
+}
+
+function mergeCompactionFiles(...lists: Iterable<string>[]): Set<string> {
+  const files = new Set<string>()
+  for (const list of lists) {
+    for (const file of list) {
+      files.delete(file)
+      files.add(file)
+    }
+  }
+  return files
 }
 
 async function boundedCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<SessionBeforeCompactResult | undefined> {
@@ -1081,11 +1093,12 @@ async function boundedCompaction(event: SessionBeforeCompactEvent, ctx: Extensio
   const previous = splitCompactionUserBlock(previousSummary ?? '')
   const previousFiles = splitCompactionFileLists(previous.prose)
   const userBlock = formatCompactionUserBlock([...previous.entries, ...compactionUserEntries(messages)], previous.dropped)
-  // Pi 1.4 does not export computeFileLists/formatFileOperations publicly.
-  // Match their sorted, read-only vs modified lists and XML suffix.
-  const modified = new Set([...previousFiles.modified, ...fileOps.edited, ...fileOps.written])
-  const readFiles = [...new Set([...previousFiles.read, ...fileOps.read])].filter((file) => !modified.has(file)).sort()
-  const modifiedFiles = [...modified].sort()
+  // Keep Pi's read-only vs modified lists and XML suffix, but store files
+  // oldest-first so the tail remains the newest carry on the next compaction.
+  const modified = mergeCompactionFiles(previousFiles.modified, fileOps.edited, fileOps.written)
+  const readFiles = [...mergeCompactionFiles(previousFiles.read, fileOps.read)]
+    .filter((file) => !modified.has(file)).slice(-COMPACTION_FILE_LIST_LIMIT)
+  const modifiedFiles = [...modified].slice(-COMPACTION_FILE_LIST_LIMIT)
   const fileLists = [
     ...(readFiles.length ? [`<read-files>\n${readFiles.join('\n')}\n</read-files>`] : []),
     ...(modifiedFiles.length ? [`<modified-files>\n${modifiedFiles.join('\n')}\n</modified-files>`] : []),

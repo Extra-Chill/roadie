@@ -8,6 +8,7 @@
 // `roadie send` are shared across all of them.
 
 import path from 'node:path'
+import { startAttachmentRetention } from '../attachment-retention.js'
 import { getDataDir } from '../config.js'
 import { startHranaServer, stopHranaServer } from '../hrana-server.js'
 import { closeDatabase, initDatabase } from '../database.js'
@@ -50,6 +51,12 @@ export async function runChatPlatforms(
     return started
   }
 
+  // An isolated dev bot can be launched from an agent shell on another lock
+  // port, but it may still share the parent bot's data directory.
+  const stopAttachmentRetention = process.env.ROADIE_AGENT_SHELL
+    ? undefined
+    : startAttachmentRetention(path.join(getDataDir(), 'attachments'))
+
   if (!context.platformIds.includes('discord')) {
     const [{ recordInterruptedSessions }, { snapshotBusyRuntimes }, { stopAgentBackend }] =
       await Promise.all([
@@ -61,6 +68,7 @@ export async function runChatPlatforms(
     const stop = () => {
       if (stopping) return
       stopping = true
+      stopAttachmentRetention?.()
       recordInterruptedSessions(snapshotBusyRuntimes())
       const deadline = setTimeout(() => process.exit(1), 15_000)
       void (async () => {
@@ -75,5 +83,11 @@ export async function runChatPlatforms(
     process.once('SIGINT', stop)
   }
 
-  return { url: hrana, stop: started.stop }
+  return {
+    url: hrana,
+    async stop() {
+      stopAttachmentRetention?.()
+      await started.stop()
+    },
+  }
 }
