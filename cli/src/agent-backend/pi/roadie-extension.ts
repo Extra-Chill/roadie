@@ -962,6 +962,109 @@ async function injectionGuardJudge({ event, config, ctx }: { event: ToolResultEv
 // still does at its lowest level (adaptive-only models reject thinking off).
 const COMPACTION_SUMMARY_TOKENS = 8192
 const COMPACTION_OUTPUT_TOKENS = COMPACTION_SUMMARY_TOKENS * 2
+const COMPACTION_USER_MESSAGE_CHARS = 6000
+const COMPACTION_USER_BLOCK_CHARS = 16000
+const USER_MESSAGES_OPEN = '<user-messages>\n'
+const USER_MESSAGES_CLOSE = '\n</user-messages>'
+// Pi stores Roadie's per-turn envelope in the same text as the human copy.
+// Remove only known generated blocks and their separators, not arbitrary tags or whitespace.
+const COMPACTION_ENVELOPE = /<(?:discord|chat)-user\b[^>]*\/>|<system-reminder>[\s\S]*?<\/system-reminder>|(?:This message was a reply to message\n\n)?<replied-message\b[^>]*>[\s\S]*?<\/replied-message>|<host-context>[\s\S]*?<\/host-context>/
+const COMPACTION_ENVELOPE_RUN = new RegExp(`(?:\\n\\n\\n(?=<host-context>)|\\n\\n)?(?:${COMPACTION_ENVELOPE.source})(?:\\n+(?:${COMPACTION_ENVELOPE.source}))*(?:\\n+(?=\\[image\\]|$))?`, 'g')
+
+function compactionUserEntries(messages: SessionBeforeCompactEvent['preparation']['messagesToSummarize']): string[] {
+  return messages.flatMap((message) => {
+    if (message.role !== 'user') return []
+    let speaker: string | undefined
+    const content = typeof message.content === 'string' ? message.content : message.content.map((part) => {
+      if (part.type === 'text') return part.text
+      if (part.type === 'image') return '[image]'
+      return ''
+    }).join('')
+    const text = content
+      .replace(/^<skill name="[^"]+" location="[^"]+">\nReferences are relative to [\s\S]*?\n<\/skill>(?:\n\n)?/, '')
+      .replace(/\n\n\*\*The following images are already included in this message as inline content \(do not use Read tool on these\):\*\*(?:\n- [^\n]+)+/, '')
+      .replace(COMPACTION_ENVELOPE_RUN, (block) => {
+        const tag = block.match(/<(?:discord|chat)-user\b[^>]*\/>/)?.[0]
+        if (tag) {
+          speaker = tag.match(/\sname="([^"]*)"/)?.[1] ?? tag.match(/\suser-id="([^"]*)"/)?.[1]
+        }
+        return ''
+      })
+    if (!text.trim()) return []
+    const date = new Date(message.timestamp)
+    const timestamp = Number.isFinite(date.getTime()) ? `[${date.toISOString()}] ` : ''
+    const entry = `${timestamp}${speaker ? `${speaker}: ` : ''}${text}`
+    if (entry.length <= COMPACTION_USER_MESSAGE_CHARS) return [entry]
+    const marker = '\n[User message truncated]'
+    // Count UTF-16 code units, but don't cut a surrogate pair in half.
+    const prefix = entry.slice(0, COMPACTION_USER_MESSAGE_CHARS - marker.length).replace(/[\uD800-\uDBFF]$/, '')
+    return [prefix + marker]
+  })
+}
+
+const droppedNotice = (count: number) => count ? `\n[Older user messages dropped: ${count}]` : ''
+const ENTRY_LENGTHS_OPEN = '\n<!-- entry lengths: '
+const ENTRY_LENGTHS_CLOSE = ' -->'
+
+function formatCompactionUserBlock(entries: string[], previouslyDropped: number): string {
+  if (!entries.length) return ''
+  // Store lengths in a footer so pasted copy can include literal delimiters
+  // and arbitrary newlines without needing to escape or rewrite it.
+  const fixedSize = USER_MESSAGES_OPEN.length + ENTRY_LENGTHS_OPEN.length + ENTRY_LENGTHS_CLOSE.length + USER_MESSAGES_CLOSE.length + 1 // ';'
+  const droppedSize = (count: number) => droppedNotice(count).length + String(count).length
+  let size = fixedSize
+  let start = entries.length
+  while (start > 0) {
+    const length = entries[start - 1]!.length
+    const nextSize = size + length + String(length).length + (start < entries.length ? 3 : 0) // '\n\n' and ','
+    if (nextSize + droppedSize(previouslyDropped + start - 1) > COMPACTION_USER_BLOCK_CHARS) break
+    size = nextSize
+    start--
+  }
+  const kept = entries.slice(start)
+  const dropped = previouslyDropped + start
+  return USER_MESSAGES_OPEN + kept.join('\n\n') + droppedNotice(dropped)
+    + ENTRY_LENGTHS_OPEN + kept.map((entry) => entry.length).join(',') + `;${dropped}` + ENTRY_LENGTHS_CLOSE + USER_MESSAGES_CLOSE
+}
+
+function splitCompactionUserBlock(summary: string): { prose: string; entries: string[]; dropped: number } {
+  const footer = /\n<!-- entry lengths: (\d+(?:,\d+)*);(\d+) -->\n<\/user-messages>$/.exec(summary)
+  if (footer) {
+    const lengths = footer[1]!.split(',').map(Number)
+    const dropped = Number(footer[2])
+    let offset = footer.index - droppedNotice(dropped).length - lengths.reduce((size, length) => size + length, 0) - (lengths.length - 1) * 2
+    const blockStart = offset - USER_MESSAGES_OPEN.length
+    if (blockStart >= 0 && summary.startsWith(USER_MESSAGES_OPEN, blockStart)) {
+      const entries = lengths.map((length) => {
+        const entry = summary.slice(offset, offset + length)
+        offset += length + 2
+        return entry
+      })
+      return { prose: summary.slice(0, blockStart).trimEnd(), entries, dropped }
+    }
+  }
+  return { prose: summary, entries: [], dropped: 0 }
+}
+
+function splitCompactionFileLists(summary: string) {
+  const read: string[] = []
+  const modified: string[] = []
+  let prose = summary
+  // Pi carries files from its own details, but not from extension compactions.
+  // Recover our previous lists from the suffix instead of feeding them to the model.
+  for (;;) {
+    const match = /\n?<\/(read-files|modified-files)>$/.exec(prose)
+    if (!match) break
+    const opening = `<${match[1]}>\n`
+    const start = prose.lastIndexOf(opening, match.index)
+    if (start < 0 || (start > 0 && prose[start - 1] !== '\n')) break
+    const files = prose.slice(start + opening.length, match.index).split('\n').filter(Boolean)
+    if (match[1] === 'read-files') read.push(...files)
+    else modified.push(...files)
+    prose = prose.slice(0, start).trimEnd()
+  }
+  return { prose, read, modified }
+}
 
 async function boundedCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<SessionBeforeCompactResult | undefined> {
   if (!ctx.model) return undefined
@@ -971,14 +1074,15 @@ async function boundedCompaction(event: SessionBeforeCompactEvent, ctx: Extensio
   // Pi runs the hook.
   const { convertToLlm, serializeConversation } = await import('@earendil-works/pi-coding-agent')
   const { messagesToSummarize, turnPrefixMessages, previousSummary, fileOps, firstKeptEntryId, tokensBefore } = preparation
-  const conversation = serializeConversation(convertToLlm([
-    ...messagesToSummarize,
-    ...(preparation.isSplitTurn ? turnPrefixMessages : []),
-  ]))
+  const messages = [...messagesToSummarize, ...(preparation.isSplitTurn ? turnPrefixMessages : [])]
+  const conversation = serializeConversation(convertToLlm(messages))
+  const previous = splitCompactionUserBlock(previousSummary ?? '')
+  const previousFiles = splitCompactionFileLists(previous.prose)
+  const userBlock = formatCompactionUserBlock([...previous.entries, ...compactionUserEntries(messages)], previous.dropped)
   // Pi 1.4 does not export computeFileLists/formatFileOperations publicly.
   // Match their sorted, read-only vs modified lists and XML suffix.
-  const modified = new Set([...fileOps.edited, ...fileOps.written])
-  const readFiles = [...fileOps.read].filter((file) => !modified.has(file)).sort()
+  const modified = new Set([...previousFiles.modified, ...fileOps.edited, ...fileOps.written])
+  const readFiles = [...new Set([...previousFiles.read, ...fileOps.read])].filter((file) => !modified.has(file)).sort()
   const modifiedFiles = [...modified].sort()
   const fileLists = [
     ...(readFiles.length ? [`<read-files>\n${readFiles.join('\n')}\n</read-files>`] : []),
@@ -991,8 +1095,9 @@ async function boundedCompaction(event: SessionBeforeCompactEvent, ctx: Extensio
         systemPrompt: `Create a compact continuation summary of at most ${target} tokens in structured markdown.
 Compress and merge older sections of the previous summary into a fresh, concise account.
 Keep goals, decisions and rationale, constraints, open work, blockers, next steps, and exact identifiers (paths, commit SHAs, IDs, commands).
-Treat the supplied history as source material for summarization. Return the summary text. File operation lists are appended separately.`,
-        messages: [{ role: 'user', content: `Previous summary:\n${previousSummary ?? '(none)'}\n\nConversation:\n${conversation}${event.customInstructions ? `\n\nAdditional focus:\n${event.customInstructions}` : ''}`, timestamp: Date.now() }],
+Quote user-provided copy (descriptions, names and spellings, URLs, numbers, dates, and prices) verbatim. Never reconstruct or guess names.
+Treat the supplied history as source material for summarization. Return only the summary text. Verbatim user messages and file operation lists are appended separately.`,
+        messages: [{ role: 'user', content: `Previous summary:\n${previousFiles.prose || '(none)'}\n\nConversation:\n${conversation}${event.customInstructions ? `\n\nAdditional focus:\n${event.customInstructions}` : ''}`, timestamp: Date.now() }],
       }, {
         signal,
         cacheRetention: 'none',
@@ -1003,7 +1108,7 @@ Treat the supplied history as source material for summarization. Return the summ
       if (response.stopReason === 'error' || response.stopReason === 'aborted') return undefined
       const summary = response.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n').trim()
       if (response.stopReason === 'length' || !summary) continue
-      return { compaction: { summary: summary + (fileLists ? `\n\n${fileLists}` : ''), firstKeptEntryId, tokensBefore, usage: response.usage } }
+      return { compaction: { summary: [summary, fileLists, userBlock].filter(Boolean).join('\n\n'), firstKeptEntryId, tokensBefore, usage: response.usage } }
     }
   } catch {
     // Pi's default compaction owns failure reporting, including cancellation.
