@@ -125,9 +125,74 @@ describe('bounded compaction through the extension hook', () => {
     expect(request.messages[0].content).toContain('Additional focus:\nFocus on migration IDs')
     expect(options).toEqual({ maxTokens: 16384, reasoning: 'minimal', signal: event.signal, cacheRetention: 'none' })
     expect(result?.compaction).toEqual({
-      summary: 'bounded summary\n\n<read-files>\nz.ts\n</read-files>\n\n<modified-files>\na.ts\nb.ts\n</modified-files>',
+      summary: expect.stringContaining('bounded summary\n\n<read-files>\nz.ts\n</read-files>\n\n<modified-files>\na.ts\nb.ts\n</modified-files>\n\n<user-messages>'),
       firstKeptEntryId: 'kept-id', tokensBefore: 190000, usage: { output: 20 },
     })
+  })
+
+  test('carries multiline user copy verbatim, with speaker, timestamp, and an image marker', async () => {
+    const { handler, ctx, event, completeSimple } = setup()
+    const copy = '  December 23: Thaddeus Adams\r\n\r\nDoors at 7:30 — $12.  \n'
+    event.preparation.messagesToSummarize = [{
+      role: 'user', timestamp: Date.parse('2026-12-13T07:40:00Z'),
+      content: [
+        { type: 'text', text: `${copy}\n\n**The following images are already included in this message as inline content (do not use Read tool on these):**\n- omit image path\n\n<discord-user name="Gardner" thread-name="omit thread title" />\n\n<system-reminder>omit identity context</system-reminder>\n\nThis message was a reply to message\n\n<replied-message author="Alice">omit quote context</replied-message>\n\n\n\n<host-context>omit host context</host-context>\n` },
+        { type: 'image', data: 'never-carry-image-data', mimeType: 'image/png' },
+      ],
+    }]
+    completeSimple.mockResolvedValue(reply('The user gave an event description.'))
+
+    const summary = (await handler(event, ctx))?.compaction?.summary
+    expect(summary).toContain(`<user-messages>\n[2026-12-13T07:40:00.000Z] Gardner: ${copy}[image]\n\n`)
+    expect(summary).toContain('TURN_PREFIX')
+    expect(summary).not.toMatch(/omit |system-reminder|replied-message|host-context|never-carry-image-data/)
+    expect(completeSimple.mock.calls[0]![1].systemPrompt).toContain('Never reconstruct or guess names.')
+  })
+
+  test('caps the full block and drops oldest entries; truncates long messages explicitly', async () => {
+    const { handler, ctx, event, completeSimple } = setup()
+    event.preparation.isSplitTurn = false
+    event.preparation.messagesToSummarize = ['oldest', 'older', 'newer', 'newest'].map((label, timestamp) => ({
+      role: 'user', timestamp, content: `${label}: ${'x'.repeat(7000)} ${label} tail`,
+    }))
+    completeSimple.mockResolvedValue(reply('summary'))
+
+    const summary = (await handler(event, ctx))?.compaction?.summary ?? ''
+    const block = summary.slice(summary.indexOf('<user-messages>'))
+    expect(block).toContain('newer: ')
+    expect(block).toContain('newest: ')
+    expect(block).not.toMatch(/oldest:|older:|tail/)
+    expect(block.match(/\[User message truncated\]/g)).toHaveLength(2)
+    expect(block).toContain('[Older user messages dropped: 2]')
+    expect(block.length).toBeLessThanOrEqual(16000)
+
+    event.preparation.previousSummary = summary
+    event.preparation.messagesToSummarize = [{ role: 'user', timestamp: 4, content: `latest: ${'z'.repeat(7000)}` }]
+    const nextSummary = (await handler(event, ctx))?.compaction?.summary
+    expect(nextSummary).toContain('[Older user messages dropped: 3]')
+    expect(nextSummary).not.toContain('newer: ')
+    expect(nextSummary).toContain('newest: ')
+    expect(nextSummary).toContain('latest: ')
+  })
+
+  test('carries previous verbatim entries and file lists without sending their blocks back to the model', async () => {
+    const { handler, ctx, event, completeSimple } = setup()
+    const oldCopy = 'First event copy\n\n</user-messages>\n\n<read-files>\nnot-a-file\n</read-files>\n[Older user messages dropped: 99]'
+    event.preparation.isSplitTurn = false
+    event.preparation.messagesToSummarize = [{ role: 'user', timestamp: 1, content: oldCopy }]
+    completeSimple.mockResolvedValueOnce(reply('Earlier model summary')).mockResolvedValueOnce(reply('Updated model summary'))
+
+    event.preparation.previousSummary = (await handler(event, ctx))?.compaction?.summary
+    event.preparation.messagesToSummarize = [{ role: 'user', timestamp: 2, content: 'Second event copy' }]
+    event.preparation.fileOps = { read: new Set(['c.ts']), edited: new Set(['z.ts']), written: new Set() }
+    const summary = (await handler(event, ctx))?.compaction?.summary
+
+    const prompt = completeSimple.mock.calls[1]![1].messages[0].content
+    expect(prompt).toContain('Earlier model summary')
+    expect(prompt).toContain('Second event copy')
+    expect(prompt).not.toMatch(/First event copy|not-a-file|user-messages|read-files|modified-files|z\.ts/)
+    expect(summary).toContain(`${oldCopy}\n\n[1970-01-01T00:00:00.002Z] Second event copy`)
+    expect(summary).toContain('<read-files>\nc.ts\n</read-files>\n\n<modified-files>\na.ts\nb.ts\nz.ts\n</modified-files>')
   })
 
   test.each(['length', 'empty'])('%s retries exactly once with a tighter target, then falls back', async (failure) => {
@@ -143,7 +208,9 @@ describe('bounded compaction through the extension hook', () => {
     const { handler, ctx, event, completeSimple } = setup()
     event.preparation.isSplitTurn = false
     completeSimple.mockResolvedValueOnce(reply('partial', 'length')).mockResolvedValueOnce(reply('compressed'))
-    expect((await handler(event, ctx))?.compaction?.summary).toContain('compressed')
+    const summary = (await handler(event, ctx))?.compaction?.summary
+    expect(summary).toContain('compressed')
+    expect(summary).not.toContain('TURN_PREFIX')
     expect(completeSimple.mock.calls[1]![1].messages[0].content).not.toContain('TURN_PREFIX')
   })
 
