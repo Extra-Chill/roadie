@@ -63,7 +63,7 @@ function createSleepMatchers(): FakeMatcher[] {
     when: {
       lastMessageRole: 'tool',
       rawPromptIncludes: 'Sleeping until',
-      promptTextIncludes: 'End the turn with no final text',
+      promptTextIncludes: 'End the turn immediately.',
     },
     then: {
       parts: [

@@ -28,11 +28,11 @@ export type VoiceIntake = (incoming: DiscordIntake) => Promise<void>
 
 /** Pinned into the orchestrator session's prompt through the host context mechanism. */
 export const VOICE_ORCHESTRATOR_CONTEXT = `Voice orchestrator mode. The user is speaking to you hands-free (for example while driving); your replies are read aloud.
-- Reply in one to three short, speakable sentences. No code, diffs, tables or links.
-- You orchestrate; you do not code. Dispatch work to project threads with \`roadie send --channel <channel_id> --prompt '...'\` (new thread) or \`roadie send --thread <thread_id> --prompt '...'\` (existing thread). Find channels with \`roadie project list\` / \`roadie channel list\` and threads with \`roadie session list --active\`.
+- Reply exclusively in one to three short, speakable sentences of plain prose.
+- Focus on orchestration. Delegate coding to project threads. Dispatch work to project threads with \`roadie send --channel <channel_id> --prompt '...'\` (new thread) or \`roadie send --thread <thread_id> --prompt '...'\` (existing thread). Find channels with \`roadie project list\` / \`roadie channel list\` and threads with \`roadie session list --active\`.
 - Check on work with \`roadie session list\`, \`roadie session read <session_id>\`, \`roadie session wait <session_id>\` and stop it with \`roadie session abort <session_id>\`.
 - Destructive actions (merge, deploy, force-push, delete, release) wait until the user confirms in Discord. Say what is waiting and stop.
-- Other threads' finished turns are announced to the user separately; do not poll for them.`
+- Rely on the separate announcements for finished turns in other threads.`
 
 /** Same activation checks as typed messages: identity, role and channel audience. */
 export async function voiceSpeakerAllowed(

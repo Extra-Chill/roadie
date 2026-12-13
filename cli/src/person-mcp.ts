@@ -168,7 +168,7 @@ export function alignPersonMcpPermissions({
  * connection expired and the person has to run /connect again.
  */
 export function personMcpReconnectMessage(serverName: string): string {
-  return `The ${serverName} connection for this person has expired, so its tools cannot run. Tell them to run /connect and reconnect ${serverName}, then try again. Do not retry this tool until they have reconnected.`
+  return `The ${serverName} connection for this person has expired. Tell them to run /connect and reconnect ${serverName}. Retry the tool only after they reconnect.`
 }
 
 import {

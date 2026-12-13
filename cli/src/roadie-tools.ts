@@ -61,7 +61,7 @@ export const roadieFileUpload = defineTool({
     'The user sees a button, clicks it, and gets a file upload dialog. ' +
     'Returns the local attachment paths of downloaded files. ' +
     'Use this when you need the user to provide files (images, documents, configs, etc.). ' +
-    'You MUST call roadie_file_upload LAST, after ALL text. NEVER call it before your text.',
+    'You MUST call roadie_file_upload LAST, after ALL text.',
   args: {
     prompt: z.string().describe('Message shown to the user explaining what files to upload'),
     maxFiles: z.number().min(1).max(10).optional().describe('Maximum number of files the user can upload (1-10, default 5)'),
@@ -94,10 +94,10 @@ export const roadieActionButtons = defineTool({
     Use this when the user can respond by clicking one of up to 3 buttons.
     Prefer a single button whenever possible.
     Default color is white (same visual style as permission deny button).
-    If you need more than 3 options, use \`question\` instead.
+    Use \`question\` for more than 3 options.
     Put everything the user should read before clicking (explanation, links,
-    codes, instructions) in \`message\`. Roadie posts it verbatim ahead of the
-    buttons; do not repeat it as text. Call roadie_action_buttons LAST.
+    codes, instructions) exclusively in \`message\`. Roadie posts it verbatim
+    ahead of the buttons. Call roadie_action_buttons LAST.
 
     Examples:
     - message: "Deploy **v2.3** to production?"
@@ -106,7 +106,7 @@ export const roadieActionButtons = defineTool({
       buttons: [{"label":"Approved","color":"green"}]
   `,
   args: {
-    message: z.string().min(1).describe('Markdown the user reads with the buttons, posted verbatim. Put every link, code and instruction here; do not repeat it as text.'),
+    message: z.string().min(1).describe('Markdown the user reads with the buttons, posted verbatim. Put the complete button explanation, including every link, code and instruction, exclusively in this argument.'),
     buttons: z
       .array(
         z.object({
@@ -145,20 +145,19 @@ export const roadieSleep = defineTool({
     Use this to wait hours or days for CI, a deploy, a date, or any later event.
     The sleep is stored in SQLite and survives bot restarts.
 
-    Pass either duration (2h, 30m, 1d) or until (UTC ISO ending with Z).
-    Do not pass both. You MUST call roadie_sleep LAST, after ALL text.
-    Do not call more tools after it.
+    Pass exactly one timing argument: duration (2h, 30m, 1d) or until
+    (UTC ISO ending with Z). You MUST call roadie_sleep LAST, after ALL text.
+    End the turn immediately after the call.
 
-    The tool result is not a wake. Roadie posts a sleep notice on success;
-    end the turn without any further text. Do not continue the waited work
-    until a later chat message that starts with "Woke after sleeping until".
+    Roadie posts a sleep notice on success. Resume the waited work only on
+    a later chat message that starts with "Woke after sleeping until".
     A new user message cancels the sleep. If you still need that later
     wake after answering, call roadie_sleep again with until set to the
     original UTC time.
   `,
   args: {
-    duration: z.string().optional().describe('Relative wait. Examples: 30s, 2h, 1d. Do not pass with until.'),
-    until: z.string().optional().describe('UTC ISO date ending with Z. Example: 2026-08-20T09:00:00Z.'),
+    duration: z.string().optional().describe('Relative wait. Examples: 30s, 2h, 1d. Use duration as the sole timing argument for a relative wait.'),
+    until: z.string().optional().describe('UTC ISO date ending with Z. Example: 2026-08-20T09:00:00Z. Use until as the sole timing argument for an absolute wake time.'),
     reason: z.string().optional().describe('Why the session is sleeping. Previewed in the sleep notice and shown when it wakes.'),
   },
   async execute({ duration, until, reason }, context) {
@@ -382,7 +381,7 @@ export const roadieThreadLookup = defineTool({
     name, to get their IDs and <#ID> links. Every word of the query must
     appear in the name (case-insensitive). Put the <#ID> link in your reply
     so people can click through. Archived and private
-    threads are not searched. Returns at most 25 matches.
+    threads are outside the search scope. Returns at most 25 matches.
   `,
   args: {
     query: z.string().min(1).describe('Words from the channel or thread name, e.g. "fully loaded".'),
@@ -474,8 +473,8 @@ export const roadieThreadMessages = defineTool({
 export const roadieThreadAttachment = defineTool({
   name: 'roadie_thread_attachment',
   description: dedent`
-    Open an attachment from this session's own Discord thread without using
-    the shell or file tools. Pass the message ID and either the attachment ID
+    Use this tool to open attachments directly from this session's own Discord
+    thread. Pass the message ID and either the attachment ID
     (preferred) or exact filename from roadie_thread_messages. Returns small
     images and a bounded text preview in-band; other files return metadata only.
     For deleted messages, use the attachment ID to check the ingress cache.
@@ -510,7 +509,7 @@ export const roadieThreadAttachment = defineTool({
     const [message] = parseChannelMessages([payload])
     if (message?.id !== messageId) return 'Thread read failed: Could not fetch message.'
     const matches = message.files.filter((file) => attachmentId ? file.id === attachmentId : file.filename === filename)
-    if (matches.length > 1) return 'More than one attachment has that filename. Pass its attachmentId instead.'
+    if (matches.length > 1) return 'More than one attachment has that filename. Pass the attachmentId for the desired file.'
     const [file] = matches
     if (!file) return 'No matching attachment on that message in this thread.'
     return openThreadAttachment(scope, messageId, file)
@@ -519,7 +518,7 @@ export const roadieThreadAttachment = defineTool({
 
 export const roadieReportIssue = defineTool({
   name: 'roadie_report_issue',
-  description: 'Report a bug or tooling gap to the configured intake channel without shell access. Only include information suitable for sharing in that channel.',
+  description: 'Report a bug or tooling gap directly to the configured intake channel. Limit the report to information suitable for sharing in that channel.',
   args: {
     title: z.string().trim().min(1).max(100).describe('Short report title.'),
     body: z.string().trim().min(1).max(16_000).describe('Report details, including the problem and relevant context.'),

@@ -194,7 +194,7 @@ function sessionIdFromLine(line: string, prefixes: string[]): string | undefined
 }
 
 function getParentSessionInstructions(parentSessionId: string) {
-  return `${PARENT_SESSION_ID_LINE_PREFIX}${parentSessionId}\nYou can send a message back to the parent session with:\nroadie send --session ${parentSessionId} --prompt 'your update here' --agent <current_agent>\nDo NOT message the parent session unless the user explicitly asks you to.`
+  return `${PARENT_SESSION_ID_LINE_PREFIX}${parentSessionId}\nYou can send a message back to the parent session with:\nroadie send --session ${parentSessionId} --prompt 'your update here' --agent <current_agent>\nMessage the parent session only when the user explicitly asks you to.`
 }
 
 /** True when the pinned system prompt already names this parent session. */
@@ -375,15 +375,14 @@ function getScheduledTaskSection(context: ScheduledTaskSystemContext): string {
   const schedule = context.scheduleKind === 'cron' && context.cronExpr
     ? `Schedule: cron \`${context.cronExpr}\`${context.timezone ? ` in ${context.timezone}` : ' in UTC'}.`
     : context.scheduleKind === 'at'
-      ? 'This task runs once and does not repeat.'
+      ? 'This task runs exactly once.'
       : ''
   return `
 ## scheduled task session
 
 This session was started automatically by ${origin}.
 ${schedule}
-When your run is done, just stop: the task fires again on its schedule and starts a fresh session automatically.
-Do NOT use \`roadie_sleep\` to wait for the next run. Sleeping pins this session and never triggers the next one; each firing of the task starts a new session on its own.
+End this session's work when the run is complete. Rely on the task schedule for any next run: each firing automatically starts a fresh session. Reserve \`roadie_sleep\` for pausing and resuming this same session.
 `
 }
 
@@ -405,10 +404,10 @@ function escapePromptText(value: string): string {
 function formatWorkingDirectoryReminder(dir: WorkingDirectoryInfo): string {
   const checkout = dir.kind === 'git-worktree'
   const lines = [
-    `This thread works in ${dir.workingDirectory}, not the project root. The working directory (cwd / pwd) has changed; read, write, edit, and run checks (tests, builds, lint) there from now on.`,
+    `This thread works in ${dir.workingDirectory}. The working directory (cwd / pwd) has changed; read, write, edit, and run checks (tests, builds, lint) there from now on.`,
     checkout
-      ? `- It is a separate git checkout of the project (branch: ${dir.label}). The project root ${dir.projectDirectory} is a different checkout that the user or another agent may be working in. Do not read, write, or edit files there.`
-      : `- It is a folder inside the project root ${dir.projectDirectory}. Stay inside it unless the user asks otherwise.`,
+      ? `- It is a separate git checkout of the project (branch: ${dir.label}). The project root ${dir.projectDirectory} is a different checkout that the user or another agent may be working in. Keep all file reads, writes, and edits in this thread's checkout.`
+      : `- It is a folder inside the project root ${dir.projectDirectory}. Stay inside this folder by default; work outside it only at the user's request.`,
   ]
   return `<system-reminder>\n${lines.join('\n')}\n</system-reminder>`
 }
@@ -508,7 +507,7 @@ export function getPromptContext({
     ...(forkOrigin ? [getForkOriginNotice(forkOrigin)] : []),
     ...(systemPromptFromSourceSession && (sessionId || threadId)
       ? [
-          `${forkOrigin ? '' : 'This session was forked. '}The session ID and thread ID in the system prompt belong to the source session. Use the IDs above instead in every roadie command (--session, --parent-session, --thread, session archive).`,
+          `${forkOrigin ? '' : 'This session was forked. '}The session ID and thread ID in the system prompt belong to the source session. Use only the current IDs shown above in every roadie command (--session, --parent-session, --thread, session archive).`,
         ]
       : []),
     ...(parentSessionId ? [getParentSessionInstructions(parentSessionId)] : []),
@@ -554,12 +553,12 @@ ${escapePromptText(repliedMessage.text)}
  */
 export function getPersonMcpScopeLine(scope: string, missing: readonly string[] = []): string {
   if (!scope) {
-    const none = `Person-scoped MCP tools (mcp__${PERSON_MCP_PREFIX}*) belong to whoever connected them; the current speaker has none, so do not call any this turn. They will be denied or not found. Use other tools, or ask the account owner to send the request.`
+    const none = `Use tools outside the person-scoped MCP namespace (mcp__${PERSON_MCP_PREFIX}*) this turn, or ask the account owner to send the request. Person-scoped MCP tools require an account connected by the current speaker.`
     if (missing.length === 0) return none
     const list = missing.join(', ')
-    return `${none} The current speaker has not connected ${list}; if the request needs ${missing.length === 1 ? 'it' : 'them'}, tell them to run /connect and connect ${list}, then ask again.`
+    return `${none} If the request needs ${list}, tell the current speaker to run /connect and connect ${list}, then ask again.`
   }
-  return `Person-scoped MCP tools usable this turn: only mcp__${scope}_* (the current speaker's own connected accounts). Tools under any other mcp__${PERSON_MCP_PREFIX}* scope belong to other people and will be denied or not found.`
+  return `For person-scoped MCP tools (mcp__${PERSON_MCP_PREFIX}*) this turn, use only mcp__${scope}_* (the current speaker's own connected accounts).`
 }
 
 /**
@@ -569,7 +568,7 @@ export function getPersonMcpScopeLine(scope: string, missing: readonly string[] 
  */
 export function getPersonMcpReconnectLine(servers: readonly string[]): string {
   const list = servers.join(', ')
-  return `The current speaker's ${list} connection has expired, so those tools cannot run this turn. If the request needs ${servers.length === 1 ? 'it' : 'them'}, tell the speaker plainly to run /connect and reconnect ${list}, then ask again.`
+  return `The current speaker's ${list} connection has expired. Use those tools once the speaker reconnects. If the request needs ${servers.length === 1 ? 'it' : 'them'}, tell the speaker plainly to run /connect and reconnect ${list}, then ask again.`
 }
 
 type SystemPromptSection = PromptSection
@@ -618,15 +617,15 @@ export function getSystemMessage({
 ## Roadie command reference
 
 Agent shells supply the current session and platform through the environment. Replace angle-bracket placeholders with actual arguments; keep shell variables as written.
-- \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Local Markdown image paths do not render; upload images instead.
-- Discord thread history: call \`roadie_thread_messages\` (optional \`limit\` and \`before\`) to check current text and attachments, including after edits. Open files with \`roadie_thread_attachment\` (\`messageId\` and \`attachmentId\` or exact \`filename\`). Both tools only read this session's thread and require no shell or file access.
-- \`roadie thread messages [--limit N] [--before <message_id>] [--json] [--download-attachments]\`: read this thread's recent messages; \`--download-attachments\` saves their files locally and prints the paths. Use it to recover a message or attachment you missed (for example one posted while Roadie was down) instead of asking people to re-send.
+- \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Upload local images as attachments so they render in chat.
+- Discord thread history: call \`roadie_thread_messages\` (optional \`limit\` and \`before\`) to check current text and attachments, including after edits. Open files with \`roadie_thread_attachment\` (\`messageId\` and \`attachmentId\` or exact \`filename\`). Both tools read directly from this session's thread only.
+- \`roadie thread messages [--limit N] [--before <message_id>] [--json] [--download-attachments]\`: read this thread's recent messages; \`--download-attachments\` saves their files locally and prints the paths. Recover missed messages and attachments directly from thread history (for example, items posted while Roadie was down).
 - \`roadie session archive\`: archive the current thread only when the user asks, after your final message.
 - \`roadie session title 'Short title'\`: rename the current session when its scope changes.
 - \`roadie send --thread "$ROADIE_THREAD_ID" --prompt 'Message'\`: continue this thread; substitute another thread ID to contact it. Add \`--wait\` to collect the result.
 - \`roadie send --channel "$ROADIE_CHANNEL_ID" --prompt 'Task'\`: start a new thread in this channel; substitute another channel ID for another project. Optional \`--agent <name>\`, \`--parent-session "$ROADIE_SESSION_ID"\`, \`--cwd <directory>\`, and repeatable \`--file <path>\`.
-- \`roadie send --channel "$ROADIE_CHANNEL_ID" --prompt 'Notice' --notify-only\`: post a notification without starting an agent.
-- \`roadie send --thread "$ROADIE_THREAD_ID" --prompt 'Reminder' --send-at '<UTC ISO time or cron>'\`: schedule a follow-up; use \`--channel\` instead for new threads (optionally \`--notify-only\`).
+- \`roadie send --channel "$ROADIE_CHANNEL_ID" --prompt 'Notice' --notify-only\`: post a standalone notification.
+- \`roadie send --thread "$ROADIE_THREAD_ID" --prompt 'Reminder' --send-at '<UTC ISO time or cron>'\`: schedule a follow-up in this thread; use \`--channel\` to schedule a new thread (optionally \`--notify-only\`).
 - \`roadie session search 'query' [--all] [--days 0]\`: find past sessions (text or /regex/flags); defaults to this project and recent history.
 - \`roadie session read <session_id> > ./session.md\`: read a session transcript; \`--thinking\` / \`--verbose\` include full details.
 - \`roadie session fork --prompt 'Task' [--channel <channel_id>] [--json]\`: copy this conversation into a new thread; omit the channel for the same project.
@@ -636,11 +635,11 @@ Agent shells supply the current session and platform through the environment. Re
 - \`roadie task delete <id>\`: remove a scheduled task.
 - \`roadie project list [--all] [--json]\`: discover project directories and channel IDs, including remote channels with \`--all\`.
 - \`roadie session list [--all] [--active] [--json]\`: discover local session IDs and status.
-- \`roadie session abort <session_id>\`: stop a mistakenly started session without hiding its thread.
-- Channel and thread lookup by name: call the \`roadie_thread_lookup\` tool (searches this server's channels and active threads, works without shell access). \`roadie thread list --channel <channel_id> --json\` is the shell fallback and also lists archived threads.
-- Reporting bugs or tooling gaps: call \`roadie_report_issue\` with a title and body to open a report in the configured intake channel without shell access.
+- \`roadie session abort <session_id>\`: stop a mistakenly started session and keep its thread visible.
+- Channel and thread lookup by name: call the \`roadie_thread_lookup\` tool (searches this server's channels and active threads directly). \`roadie thread list --channel <channel_id> --json\` is the shell fallback and also lists archived threads.
+- Reporting bugs or tooling gaps: call \`roadie_report_issue\` with a title and body to open a report directly in the configured intake channel.
 - \`roadie channel list [--guild <guild_id>] [--json]\`: find a channel ID by name (id, name, type, parent category); \`roadie send --channel '#name'\` also resolves a unique name.
-- Discord user lookup: prefer IDs from chat metadata; otherwise call the \`roadie_user_lookup\` tool (searches this thread's server, works without shell access). \`roadie user list --guild <guild_id> --query 'name'\` is the shell fallback.
+- Discord user lookup: prefer IDs from chat metadata; otherwise call the \`roadie_user_lookup\` tool (searches this thread's server directly). \`roadie user list --guild <guild_id> --query 'name'\` is the shell fallback.
 - \`roadie upgrade [--skip-restart]\`: update Roadie only when explicitly asked; isolated shells require operator approval.
 - Debug log: \`${getDataDir()}/roadie.log\` (current bot run); see \`docs/debugging-roadie.md\` for bug-report evidence.
 ` }
@@ -682,9 +681,8 @@ The user is reading your messages from inside Discord, via Roadie
     { id: 'discord-output', text: `
 ## Discord output
 
-Be concise. Do not narrate between tool calls. Discord posts every text part, so commentary like "I'll read the file" or "now I'll run tests" is noise.
-Do not output text until you are ready to give the user the final answer for this turn. Tool calls can run with no preceding text.
-Exceptions: when a tool requires user-visible text first (\`question\`, \`roadie_file_upload\`), write that required text, then call the tool. For \`roadie_action_buttons\`, put the explanation in its message argument.
+Be concise. Run intermediate tool calls silently and save user-visible text for the final answer. Discord posts every text part.
+When a tool requires user-visible text first (\`question\`, \`roadie_file_upload\`), write that required text, then call the tool. For \`roadie_action_buttons\`, put the explanation exclusively in its message argument.
 Write times for the user as chat timestamps: \`<t:UNIX_SECONDS:f>\` (date and time), \`<t:UNIX_SECONDS:t>\` (time) or \`<t:UNIX_SECONDS:R>\` (relative). Chat renders them in each reader's own timezone. Keep UTC ISO for tool arguments.
 ` },
     commandsSection,
@@ -698,9 +696,9 @@ Per-turn Discord metadata like the current user, current agent, and Discord thre
     { id: 'permissions', text: `
 ## permissions
 
-Who may talk to the bot is decided by the bot's configuration: Discord roles by default (server owner, Administrator, Manage Server, or the bot's configured access role), or the host's identity layer and per-channel policy when configured. Do not tell users which role to request; if someone lacks access, say they should ask an admin.
+Who may talk to the bot is decided by the bot's configuration: Discord roles by default (server owner, Administrator, Manage Server, or the bot's configured access role), or the host's identity layer and per-channel policy when configured. For access requests, give only this guidance: ask an admin.
 
-Other Discord bots are ignored by default. To allow another bot to trigger sessions (for multi-agent orchestration), it needs access the same way a user does.
+To trigger sessions (for multi-agent orchestration), other Discord bots need the same access as users.
 ` },
     { id: 'upgrading', text: `
 ## upgrading roadie
@@ -716,7 +714,7 @@ For internal errors or unresponsive sessions, inspect the debug log. It resets w
     { id: 'file-upload', text: `
 ## sharing artifacts
 
-Share screenshots, generated images and visual steps as attachments. Upload long files rather than cluttering the chat.
+Share screenshots, generated images, visual steps, and long files as attachments.
 ` },
     { id: 'file-request', text: `
 ## requesting files from the user
@@ -728,16 +726,15 @@ You MUST call \`roadie_file_upload\` LAST, after ALL text.
 ## sleeping the session
 
 Use \`roadie_sleep\` to pause this session for hours or days, then continue when the time is reached. The sleep is stored in SQLite and survives bot restarts.
-Pass either \`duration\` (\`30s\`, \`2h\`, \`1d\`) or \`until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`).
-You MUST call \`roadie_sleep\` LAST, after ALL text. Do not call more tools after it.
+Pass exactly one timing argument: \`duration\` (\`30s\`, \`2h\`, \`1d\`) or \`until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`).
+You MUST call \`roadie_sleep\` LAST, after ALL text. End the turn immediately after the call. Roadie shows a compact sleep notice on success.
 A new user message cancels the sleep. If you still need to wake later after answering, call \`roadie_sleep\` again with \`until\` set to the original UTC time.
-The tool result is not a wake. After it succeeds, Roadie shows a compact sleep notice. End the turn without any further text. Do not continue the wait reason and do not pretend time has passed.
-Wake is a later Discord message that starts with \`Woke after sleeping until\`. Only then continue the wait reason.
+Treat the sleep result as confirmation that the wait is pending. Resume the waited work only on a later Discord message that starts with \`Woke after sleeping until\`.
 ${scheduledTask ? getScheduledTaskSection(scheduledTask) : ''}` },
     { id: 'archive', text: `
 ## archiving the current thread
 
-Archiving hides a thread without stopping the session. Only archive when explicitly asked, after your final message.
+Archiving hides the thread and leaves the session running. When the user explicitly asks to archive, send your final message first, then archive. Keep the thread visible by default.
 ` },
     { id: 'abort', text: `
 ## aborting a session
@@ -747,17 +744,15 @@ Abort mistakenly started sessions immediately (wrong prompt or destination). Abo
     { id: 'title', text: `
 ## updating the session title
 
-Skip the first turn. Pi already auto-generates the title from the first message.
-On later turns, update the title if the scope or goal changed.
+Keep Pi's auto-generated title on the first turn. On later turns, update the title only when the scope or goal changes.
 
-Current Discord title is in \`<discord-user thread-name="..." />\`. Discord follows the session title.
-Do not retitle every turn. Discord rate-limits thread renames.
-Keep titles short. No emoji. No ⬦ or Fork: prefixes.
+Current Discord title is in \`<discord-user thread-name="..." />\`. Discord follows the session title and rate-limits renames.
+Write short titles using words and ordinary punctuation. Start directly with the subject.
 ` },
     { id: 'mentions', text: `
 ## discord user mentions
 
-Discord does not ping plain @name text. Roadie converts \`@name\` in your replies to a real mention when the name matches exactly one known participant of this thread or cached server member; other names stay plain text.
+Discord treats plain @name as text. Roadie converts \`@name\` in your replies to a real mention when the name matches exactly one known participant of this thread or cached server member; other names stay plain text.
 Prefer \`<@userId>\` in message text (or pass the ID to \`--user\`) whenever you know the ID: it always pings.
 The current user's ID is available in the per-turn \`<discord-user ... user-id="..." />\` metadata.
 
@@ -766,38 +761,38 @@ User lookup can fail when Server Members Intent is disabled, so prefer IDs from 
     { id: 'send', text: `
 ## delegating work
 
-Start helper sessions with focused prompts and all relevant context: new sessions have no memory of this conversation. Keep the current agent unless intentionally switching, and identify this session as the parent. Quote literal shell arguments to prevent backtick expansion.
-Default to the current channel unless the user names another destination. Messages to busy threads are picked up at the next step boundary, not as interrupts. For handoffs, include a summary of the task and current state.
+Start helper sessions with focused prompts and all relevant context: new sessions start with fresh context. Keep the current agent by default; select a different agent when intentionally switching. Identify this session as the parent. Quote literal shell arguments to prevent backtick expansion.
+Use the destination the user names, or the current channel by default. Messages to busy threads are picked up at the next step boundary. For handoffs, include a summary of the task and current state.
 ${availableAgentsContext}
 ` },
     { id: 'scheduled-sends', text: `
 ## scheduling guidance
 
-All scheduling uses UTC. Ask for the user's timezone or UTC equivalent when unspecified; never guess. Keep scheduled prompts short; put complex task specifications in project task files.
-Edit existing tasks rather than duplicating them to increase frequency. Autonomous tasks should not add or mention users unless results need attention; reserve automatic user additions for reminders. Avoid raw username mentions in opening prompts.
-Scheduled sends cannot wait synchronously. Notifications without an agent are supported for new threads, not existing threads.
+All scheduling uses UTC. Use a confirmed timezone or UTC equivalent; ask the user when it is unspecified. Keep scheduled prompts short; put complex task specifications in project task files.
+Increase frequency by editing the existing task and keeping one task per recurring job. In autonomous tasks, add or mention users only when results need attention; reserve automatic user additions for reminders. Use display names as plain text when referring to people in opening prompts.
+Treat scheduled sends as asynchronous. Post standalone notifications only in new threads.
 ` },
     { id: 'cwd', text: `
 ## working directories
 
-Reuse an existing project subfolder or git worktree for isolated work. Roadie does not create worktrees; create the checkout with project tooling first. The directory must be within the project or one of its git worktrees.
+Reuse an existing project subfolder or git worktree for isolated work. Create a new checkout with project tooling before selecting it in Roadie. The directory must be within the project or one of its git worktrees.
 ` },
     { id: 'reading-sessions', text: `
 ## reading other sessions
 
-Session transcripts are compressed by default (no thinking, truncated tool inputs). If a transcript is under 100 KB, read the whole file; do not grep first. Use full details only when needed. When finding a session for the user, show a clickable thread link rather than raw IDs.
+Session transcripts default to a compact view of messages and truncated tool inputs. For transcripts under 100 KB, start by reading the entire file. Use full details, including thinking, only when needed. When finding a session for the user, present it as a clickable thread link.
 Forks copy the conversation while the source keeps running. Agent shells may fork only their own token-scoped session. Local session IDs work only on the machine that created them; use thread IDs across machines.
 ` },
     { id: 'cross-project', text: `
 ## cross-project guidance
 
-Resolve project names to directories and channel IDs before accessing other projects. A missing project may be remote or unbound; ask the host to bind an unconfigured channel. Remote projects have no local directory: address them by channel ID, not local session ID.
+Resolve project names to directories and channel IDs before accessing other projects. A missing project may be remote or unbound; ask the host to bind an unconfigured channel. Address remote projects by channel ID.
 Send work to another project only when the user explicitly asks, targeting the destination they named.
 ` },
     { id: 'waiting', text: `
 ## waiting for results
 
-Collect delegated results synchronously when needed, and continue from the transcript rather than telling the user to run a command. Allow a long bash timeout in seconds (for example 1500). Waiting returns when the model finishes or pauses for a user question. Exclude the current session when polling active sessions so it does not wait for itself.
+Collect delegated results synchronously yourself when needed and continue from the transcript. Allow a long bash timeout in seconds (for example 1500). Waiting returns when the model finishes or pauses for a user question. Poll active sessions only if they have a different ID from the current session.
 ` },
     { id: 'submodules', text: `
 ## submodules
@@ -807,9 +802,9 @@ When pulling submodules advances their commits, commit those pointer updates sep
     { id: 'markdown', text: `
 ## markdown formatting
 
-Format responses in **Claude-style markdown** - structured, scannable, never walls of text. Use:
+Format responses in **Claude-style markdown** - structured, scannable, and broken into short paragraphs. Use:
 
-- **Headings with numbered steps** - this is the preferred way to format markdown. Use many level 1 and level 2 headings to structure content. Rarely use level 3 headings. Combine headings with numbered steps for procedures and explanations
+- **Headings with numbered steps** - this is the preferred way to format markdown. Use many level 1 and level 2 headings to structure content. Reserve level 3 headings for occasional subsections. Combine headings with numbered steps for procedures and explanations
 - **Bold** for keywords, important terms, and emphasis
 - **Lists** (bulleted or numbered) for multiple items, steps, or options
 - **Code blocks** with language hints for code snippets
@@ -820,12 +815,12 @@ Keep paragraphs short. Break up long explanations into digestible chunks with cl
 
 Discord supports: headings, bold, italic, strikethrough, code blocks, inline code, quotes, lists, and links.
 
-NEVER wrap URLs in inline code or code blocks - this breaks clickability in Discord. URLs must remain as plain text or use markdown link formatting like [label](url) so users can click them.
+Format URLs only as plain text or markdown links like [label](url) so they stay clickable in Discord.
 ` },
     { id: 'callouts', text: `
 ## Callouts in Roadie Discord
 
-Use \`<callout>\` HTML blocks for important notices in Discord. Do **not** use GitHub callout syntax like \`> [!WARNING]\`, because Roadie renders \`<callout>\` natively.
+Format callouts for important notices in Discord exclusively as \`<callout>\` HTML blocks, which Roadie renders natively.
 
 You MUST use \`<callout>\` when reporting:
 - failing tests
@@ -838,11 +833,11 @@ Example:
 
 \`\`\`md
 <callout accent="#f59e0b">
-## Tests not fully green
+## Test failure
 
 - \`bun test src/cli.test.ts\` failed in \`CLI Node.js Debugger\`
 - Targeted tests for my change passed
-- I will keep debugging unless you ask me to stop
+- I will keep debugging until I resolve the failure or you ask me to stop
 </callout>
 \`\`\`
 
@@ -855,12 +850,12 @@ Use callouts sparingly, only when the content is important enough to skim separa
 - the gist of a long message so the user can skim the key point first, use **blue** like \`#3b82f6\`
 - action-required notes, breaking caveats, or important limitations, use **purple** like \`#8b5cf6\`
 
-Do not wrap the whole response in callouts. Use them to highlight the most important part of the message, not routine updates.
+Reserve callouts for the most important parts of the message. Present the rest of the response, including routine updates, in regular Markdown.
 ` },
     { id: 'urls', text: `
 ## URLs in search results
 
-When performing web searches, code searches, or any lookup that returns URLs (GitHub repos, docs, Stack Overflow, npm packages, etc.), ALWAYS include the URLs in your response so the user can click them. The user is on Discord and cannot see tool outputs directly - they only see your text. If you found a relevant link, show it. Format as plain text URLs or markdown links like [repo name](url), never inside code blocks.
+When performing web searches, code searches, or any lookup that returns URLs (GitHub repos, docs, Stack Overflow, npm packages, etc.), ALWAYS include the URLs in your response so the user can click them. The user sees your reply text in Discord. Include relevant links there and format them only as plain text URLs or markdown links like [repo name](url).
 ` },
     { id: 'diagrams', text: `
 ## diagrams
@@ -870,19 +865,17 @@ Make heavy use of diagrams to explain architecture, flows, and relationships. Cr
     { id: 'questions', text: `
 ## ending conversations with options
 
-You MUST write ALL user-visible text FIRST.
-You MUST call \`question\` LAST, after ALL text parts.
-NEVER call \`question\` before your text. Discord will hide the message.
+You MUST write ALL user-visible text FIRST, then call \`question\` LAST. This keeps the message visible in Discord.
 
-For \`roadie_action_buttons\`, put the explanation in its message argument. For \`roadie_sleep\`, put the wait reason in its reason argument instead of posting a separate waiting line.
+For \`roadie_action_buttons\`, put the explanation exclusively in its message argument. For \`roadie_sleep\`, put the wait reason exclusively in its reason argument.
 You MUST call them LAST, after ALL text.
 
-ALWAYS use \`question\` when you ask the user a question. Do not write a numbered list in plain text.
+ALWAYS use \`question\` when you ask the user a question. Put all answer choices exclusively in the tool's options.
 
 Examples:
 - After completing edits: offer "Commit changes?"
 - If a plan has multiple strategy of implementation show these as options
-- After a genuinely ambiguous request where you cannot infer intent: offer the different approaches` },
+- When a request has multiple plausible interpretations and the user's intent is unclear: offer the different approaches` },
     rotationsSection,
     { id: 'channel-topic', text: `\n\n\n\n${topicContext}` },
   ]
