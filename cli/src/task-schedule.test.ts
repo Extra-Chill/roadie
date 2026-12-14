@@ -189,10 +189,9 @@ describe('formatSessionSleepToolOutput', () => {
     })
 
     expect(output).toMatch(/^Sleeping until 2026-09-07T13:21:00\.000Z\. Reason: Wait 1 day, then check mail\./)
-    expect(output).toContain('This tool result is not a wake. Do not continue the waited work. Do not call more tools.')
-    expect(output).toContain('End the turn with no final text')
+    expect(output).toContain('The wait is pending, and Roadie already posted the sleep notice with the wake time and reason. End the turn immediately.')
+    expect(output).toContain('Resume the waited work only on a later Discord message that starts with "Woke after sleeping until".')
     expect(output).not.toContain('Reply with one short line')
-    expect(output).toContain('Woke after sleeping until')
     expect(output).toContain('call roadie_sleep again with until set to the same UTC timestamp above')
   })
 

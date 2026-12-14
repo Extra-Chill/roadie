@@ -3085,7 +3085,7 @@ export class ThreadSessionRuntime {
             return `- ${img.sourceUrl || img.filename}`
           })
           .join('\n')
-        return `${input.prompt}\n\n**The following images are already included in this message as inline content (do not use Read tool on these):**\n${imageList}`
+        return `${input.prompt}\n\n**The following images are already included in this message as inline content (view them directly here):**\n${imageList}`
       })()
 
       // ── Working directory + channel topic for per-turn prompt context ──
@@ -3825,7 +3825,7 @@ export class ThreadSessionRuntime {
           return `- ${img.sourceUrl || img.filename}`
         })
         .join('\n')
-      return `${input.prompt}\n\n**The following images are already included in this message as inline content (do not use Read tool on these):**\n${imageList}`
+      return `${input.prompt}\n\n**The following images are already included in this message as inline content (view them directly here):**\n${imageList}`
     })()
 
     // ── Working directory for per-turn prompt context ─────────

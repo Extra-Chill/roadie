@@ -163,13 +163,13 @@ describe('bounded compaction through the extension hook', () => {
     })
   })
 
-  test('carries multiline user copy verbatim, with speaker, timestamp, and an image marker', async () => {
+  test.each(['view them directly here', 'do not use Read tool on these'])('carries multiline user copy verbatim with inline image guidance: %s', async (imageGuidance) => {
     const { handler, ctx, event, completeSimple } = setup()
     const copy = '  December 23: Thaddeus Adams\r\n\r\nDoors at 7:30 — $12.  \n'
     event.preparation.messagesToSummarize = [{
       role: 'user', timestamp: Date.parse('2026-12-13T07:40:00Z'),
       content: [
-        { type: 'text', text: `${copy}\n\n**The following images are already included in this message as inline content (do not use Read tool on these):**\n- omit image path\n\n<discord-user name="Gardner" thread-name="omit thread title" />\n\n<system-reminder>omit identity context</system-reminder>\n\nThis message was a reply to message\n\n<replied-message author="Alice">omit quote context</replied-message>\n\n\n\n<host-context>omit host context</host-context>\n` },
+        { type: 'text', text: `${copy}\n\n**The following images are already included in this message as inline content (${imageGuidance}):**\n- omit image path\n\n<discord-user name="Gardner" thread-name="omit thread title" />\n\n<system-reminder>omit identity context</system-reminder>\n\nThis message was a reply to message\n\n<replied-message author="Alice">omit quote context</replied-message>\n\n\n\n<host-context>omit host context</host-context>\n` },
         { type: 'image', data: 'never-carry-image-data', mimeType: 'image/png' },
       ],
     }]
@@ -179,7 +179,7 @@ describe('bounded compaction through the extension hook', () => {
     expect(summary).toContain(`<user-messages>\n[2026-12-13T07:40:00.000Z] Gardner: ${copy}[image]\n\n`)
     expect(summary).toContain('TURN_PREFIX')
     expect(summary).not.toMatch(/omit |system-reminder|replied-message|host-context|never-carry-image-data/)
-    expect(completeSimple.mock.calls[0]![1].systemPrompt).toContain('Never reconstruct or guess names.')
+    expect(completeSimple.mock.calls[0]![1].systemPrompt).toContain('Use only names present in the supplied history, preserving their exact spelling.')
   })
 
   test('caps the full block and drops oldest entries; truncates long messages explicitly', async () => {

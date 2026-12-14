@@ -94,7 +94,7 @@ describe('system prompt with a config file', () => {
     for (const debt of ['hasSideEffect', 'ses_xxx', 'opencode.json', 'current-session', 'current-channel', 'current-thread']) {
       expect(message).not.toContain(debt)
     }
-    expect(message).toContain('Local Markdown image paths do not render')
+    expect(message).toContain('Upload local images as attachments so they render in chat')
     expect(message).toContain('only when the user asks')
     expect(message).toContain('$ROADIE_THREAD_ID')
     expect(message).toContain('$ROADIE_CHANNEL_ID')

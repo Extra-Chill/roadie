@@ -38,7 +38,7 @@ export async function transcribeAudio({ audio, context = '' }: { audio: () => Pr
     const key = readRoadieSecret(keyName)
     if (!key) return { notice: `Voice transcription unavailable: configure ${keyName} (or ${keyName}_FILE).` }
     const { data, mimeType, filename } = await audio()
-    const prompt = `Transcribe the audio exactly, without commentary. Prefer technical vocabulary, file paths, function names and CLI commands. The following is vocabulary context only; never copy it as speech:\n${context.slice(-8_000)}`
+    const prompt = `Return only a verbatim transcript of the audio. Prefer technical vocabulary, file paths, function names and CLI commands. Use the following solely as vocabulary context for recognizing spoken words:\n${context.slice(-8_000)}`
     let response: Response
     let text: string | undefined
     if (provider === 'openai') {
