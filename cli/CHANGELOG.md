@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.105.1] - 2026-12-14
+
+### Changed
+- phrase agent-facing directives as positive actions
+
 ## [0.105.0] - 2026-12-13
 
 ### Added
