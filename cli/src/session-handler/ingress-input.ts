@@ -87,6 +87,20 @@ export function applyChannelPolicyToIngress({
   return { ...input, permissions: [...(input.permissions ?? []), ...permissions] }
 }
 
+/**
+ * A host notice is a prompt the bot posts for the host itself: `roadie send`
+ * without `--user` (a Homeboy Cook completion, a CI alert) or a sleep wake.
+ * It names no speaker (no person, no user, or the bot's own user) and asks
+ * for no agent, model, permission rules or command of its own.
+ *
+ * Check the raw input, before person and channel policy rules are added.
+ */
+export function isHostNotice(input: IngressInput, botUserId: string | undefined): boolean {
+  if (input.personId || input.agent || input.model || input.command) return false
+  if (input.permissions?.length || input.injectionGuardPatterns?.length) return false
+  return !input.userId || input.userId === botUserId
+}
+
 export type IngressInput = {
   /**
    * The platform message this turn came from, after intake admitted it. The
@@ -102,6 +116,10 @@ export type IngressInput = {
   // How userId was established: 'chat' (platform-authenticated author,
   // default) or 'cli' (asserted by a local `roadie send --user` caller).
   actorVia?: 'chat' | 'cli'
+  // Set by enqueueIncoming when the raw input is a host notice (see
+  // isHostNotice). A busy session takes it at its next step boundary under
+  // the running turn's rules instead of queueing it until the turn ends.
+  hostNotice?: boolean
   // Opaque host person id resolved by the person filter for this turn.
   personId?: string
   // Credential pool override from the person filter (`credentialPool`),
