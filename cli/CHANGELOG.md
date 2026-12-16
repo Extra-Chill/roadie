@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.105.2] - 2026-12-16
+
+### Fixed
+- let host notices steer a busy turn instead of waiting it out
+
 ## [0.105.1] - 2026-12-14
 
 ### Changed
