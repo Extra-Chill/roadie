@@ -196,6 +196,7 @@ import type { RuntimeOptions } from './runtime-registry.js'
 import {
   applyChannelPolicyToIngress,
   applyPersonToIngress,
+  isHostNotice,
   maybeConvertLeadingCommand,
   type EnqueueResult,
   type IngressInput,
@@ -2830,6 +2831,10 @@ export class ThreadSessionRuntime {
     await this.supersedePendingSleep(input)
     let skippedBySessionGuard = false
     let deferPiTurn = false
+    // A host notice arriving mid-turn rides the running turn: its own
+    // speaker policy and MCP servers are not applied, so the turn's owner
+    // keeps its rules and can still steer.
+    let ridesRunningTurn = false
 
     await this.dispatchAction(async () => {
       if (
@@ -2846,13 +2851,16 @@ export class ThreadSessionRuntime {
       // Pi steering shares the running model turn, so it stays with that
       // turn's speaker. Judged turns also need to settle before accepting
       // steering, so their skip decision cannot swallow a later message.
-      if (
-        !input.noReply && (this.judgedTurn || this.isBusy() &&
-        (input.personId ?? input.userId) !== this.permissionOwner)
-      ) {
+      // A host notice (a Cook completion, a CI alert) names no speaker, so
+      // it steers too: queued behind a long turn it arrives after the agent
+      // already acted on the event it reports.
+      const otherSpeakerMidTurn = this.isBusy() &&
+        (input.personId ?? input.userId) !== this.permissionOwner
+      if (!input.noReply && (this.judgedTurn || otherSpeakerMidTurn && !input.hostNotice)) {
         deferPiTurn = true
         return
       }
+      ridesRunningTurn = !input.noReply && otherSpeakerMidTurn && Boolean(input.hostNotice)
 
       // Context-only messages (noReply) should not create a new session.
       // If there is no existing session, silently skip.
@@ -2929,8 +2937,10 @@ export class ThreadSessionRuntime {
       const { session, getClient, createdNewSession } = sessionResult
       schedulePendingSessionTitle({ session, prompt: sessionTitlePrompt(input), backend: getClient(), directory: this.sdkDirectory })
 
-      const speakerMcp = await this.registerSpeakerMcp(getClient(), input)
-      const updatePermissionsResult = await this.updateExistingSessionPermissions({
+      const speakerMcp = ridesRunningTurn
+        ? { permissions: input.permissions, personMcpScope: undefined, personMcpMissing: [], personMcpReconnect: [] }
+        : await this.registerSpeakerMcp(getClient(), input)
+      const updatePermissionsResult = ridesRunningTurn ? null : await this.updateExistingSessionPermissions({
         client: getClient(),
         sessionId: session.id,
         permissions: speakerMcp.permissions,
@@ -3249,6 +3259,8 @@ export class ThreadSessionRuntime {
       })
     }
     if (input.contextOnly) input = { ...input, noReply: true }
+    // Classify before person and channel rules add permissions to the input.
+    if (isHostNotice(input, this.chat.botUserId)) input = { ...input, hostNotice: true }
     input = applyPersonToIngress({ ...input, actorPlatform: this.chat.platform })
     input = applyChannelPolicyToIngress({ input: { ...input, actorPlatform: this.chat.platform }, channelId: this.channelId || this.chat.parentId || this.threadId })
     if (!input.contextOnly) threadState.setSessionUsername(this.threadId, input.username)

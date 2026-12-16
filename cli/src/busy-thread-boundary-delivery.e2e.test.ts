@@ -98,6 +98,9 @@ describe.skipIf(!findPi())('busy thread: boundary delivery', () => {
     { name: 'no nonce', person: TEST_USER_ID, nonce: 'none', queued: true },
     { name: 'replayed nonce', person: TEST_USER_ID, nonce: 'replayed', queued: true },
     { name: 'unknown nonce', person: TEST_USER_ID, nonce: 'unknown', queued: true },
+    // A host notice (`roadie send` without --user, e.g. a Cook completion)
+    // names no speaker, so it steers instead of waiting out the turn.
+    { name: 'host notice', person: TEST_USER_ID, nonce: 'none', queued: false, hostNotice: true },
   ] as const)('agent send from $name respects busy-turn isolation', async (row) => {
     await ctx.discord.channel(TEXT_CHANNEL_ID).user(TEST_USER_ID).sendMessage({
       content: `BOUNDARY_SLOW_TOOL_MARKER ${row.name}`,
@@ -125,7 +128,8 @@ describe.skipIf(!findPi())('busy thread: boundary delivery', () => {
       body: {
         content: 'BOUNDARY_STEER_MARKER please also note this',
         embeds: [{ footer: { text: YAML.stringify({
-          start: true, userId: 'cli-asserted-user',
+          start: true,
+          ...('hostNotice' in row ? {} : { userId: 'cli-asserted-user' }),
           agentSendNonce: nonce,
         }) } }],
       },
