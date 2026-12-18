@@ -189,7 +189,7 @@ import { TypingKeepalive } from './typing-keepalive.js'
 import { ToolCallWatchdog, formatElapsed, readToolCallWatchdogConfig } from './tool-call-watchdog.js'
 import { InteractiveUi } from './interactive-ui.js'
 import { MessageQueue } from './message-queue.js'
-import { resolveTurnContext, resolveTurnSystemPrompt } from './turn-context.js'
+import { compactionDroppedSpeakerContext, resolveTurnContext, resolveTurnSystemPrompt } from './turn-context.js'
 import { conversationJudgeInstruction, isConversationJudgeSkip } from './conversation-judge.js'
 import { releaseCurrentThreadIngress, waitForCurrentThreadIngress } from './thread-ingress.js'
 import type { RuntimeOptions } from './runtime-registry.js'
@@ -2515,6 +2515,9 @@ export class ThreadSessionRuntime {
       const record = rawBackendEvent as { type?: unknown; reason?: unknown; aborted?: unknown } | undefined
       if (record?.type === 'compaction_end') {
         logger.info(`[COMPACTION] ended ${record.aborted ? 'aborted' : 'success'} reason=${String(record.reason ?? 'threshold')} sessionId=${sessionId}`)
+      }
+      if (compactionDroppedSpeakerContext(record)) {
+        this.lastContextSpeakerKey = undefined
       }
       this.typing.ensureTypingNow()
       return
