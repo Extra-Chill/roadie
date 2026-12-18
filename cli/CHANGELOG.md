@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.105.3] - 2026-12-18
+
+### Fixed
+- re-send speaker context after compaction
+
 ## [0.105.2] - 2026-12-16
 
 ### Fixed
