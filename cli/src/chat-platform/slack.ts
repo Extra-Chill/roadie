@@ -335,13 +335,28 @@ export class SlackChatThread implements ChatThread {
     const result = await this.options.api.call(
       'conversations.info',
       { channel: this.parentId },
-      z.object({ channel: z.object({ topic: z.object({ value: z.string() }).optional() }) }),
+      z.object({
+        channel: z.object({
+          topic: z.object({ value: z.string() }).optional(),
+          name: z.string().optional(),
+          is_im: z.boolean().optional(),
+          is_mpim: z.boolean().optional(),
+          is_channel: z.boolean().optional(),
+          is_group: z.boolean().optional(),
+        }),
+      }),
     )
     if (result instanceof Error) {
       logger.warn(result.message)
       return undefined
     }
-    return result.channel.topic?.value
+    const { name, is_im, is_mpim, is_channel, is_group, topic } = result.channel
+    const kind = is_im || is_mpim ? 'direct' : is_channel || is_group ? 'channel' : undefined
+    this.options.api.rememberChannel(this.parentId, {
+      ...(name && { name }),
+      ...(kind && { kind }),
+    })
+    return topic?.value
   }
 
   private async persist(hash: string, item: Pending) {

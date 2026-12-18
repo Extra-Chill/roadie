@@ -75,7 +75,7 @@ import { waitForSessionComplete } from './wait-session.js'
 import { REMOTE_SEND_OPTIONS, setRemoteSendRunner } from './remote-send.js'
 import { prepareChatAttachments } from './chat-platform/attachments.js'
 import { markChatPlatformReady } from './hrana-server.js'
-import { doAction } from './hooks.js'
+import { doAction, type RoadieActions } from './hooks.js'
 import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, sendStatusNotice } from './conversation-actions.js'
 import { readConversationAdmission, resolveConversationIntake, recordConversationAdmission } from './conversation-intake.js'
 import { startRuntimeIdleSweeper } from './runtime-idle-sweeper.js'
@@ -91,6 +91,7 @@ const logger = createLogger('SLACK')
 const messageSchema = z.object({
   type: z.enum(['message', 'app_mention']),
   channel: z.string(),
+  channel_type: z.string().optional(),
   ts: z.string().regex(/^\d+\.\d+$/),
   user: z.string().optional(),
   text: z.string().default(''),
@@ -130,6 +131,7 @@ const messageChangeSchema = z.object({
 const commandSchema = z.object({
   team_id: z.string(),
   channel_id: z.string(),
+  channel_name: z.string().optional(),
   user_id: z.string(),
   user_name: z.string().default(''),
   command: z.string(),
@@ -209,6 +211,7 @@ const sendSchema = z.object({
 export class NativeSlackBot {
   readonly api: SlackApi
   workspaceId = ''
+  private workspaceName?: string
   botUserId = ''
   private botId = ''
   private server: http.Server | null = null
@@ -235,7 +238,7 @@ export class NativeSlackBot {
     const auth = await this.api.call(
       'auth.test',
       {},
-      z.object({ team_id: z.string(), user_id: z.string(), bot_id: z.string().optional() }),
+      z.object({ team_id: z.string(), team: z.string().optional(), user_id: z.string(), bot_id: z.string().optional() }),
     )
     if (auth instanceof Error) return auth
     if (this.options.workspaceId && auth.team_id !== this.options.workspaceId)
@@ -244,6 +247,7 @@ export class NativeSlackBot {
         detail: 'bot token belongs to another workspace',
       })
     this.workspaceId = auth.team_id
+    this.workspaceName = auth.team
     this.botUserId = auth.user_id
     this.botId = auth.bot_id ?? ''
     setChannelParentResolver((id) => parseSlackThreadId(id)?.channelId, { key: 'slack' })
@@ -441,6 +445,20 @@ export class NativeSlackBot {
     })
   }
 
+  private threadChannel(channelId: string): Pick<RoadieActions['thread_created'], 'channelName' | 'channelKind' | 'server'> {
+    const cached = this.api.cachedChannel(channelId)
+    // IM ids start with D. MPIMs can share the G prefix with private channels,
+    // so use the event or cached conversation type to distinguish those.
+    const channelKind = channelId.startsWith('D')
+      ? 'direct'
+      : cached?.kind ?? (channelId.startsWith('C') ? 'channel' : undefined)
+    return {
+      channelName: cached?.name,
+      channelKind,
+      ...(channelKind === 'channel' && this.workspaceId && { server: { id: this.workspaceId, name: this.workspaceName } }),
+    }
+  }
+
   /** CLI/automation delivery is explicitly asserted, never a platform-authenticated person. */
   async send(
     input: unknown,
@@ -602,6 +620,7 @@ export class NativeSlackBot {
       emitThreadCreated({
         platform: 'slack',
         channelId,
+        ...this.threadChannel(channelId),
         threadId: id,
         title: options.name || getPromptPreview(options.prompt) || 'Roadie files',
         ...(options.user && { createdBy: { id: options.user } }),
@@ -1102,6 +1121,11 @@ export class NativeSlackBot {
       return result instanceof Error ? result : undefined
     }
     const message = delivery.event
+    if (message.channel_type === 'im' || message.channel_type === 'mpim') {
+      this.api.rememberChannel(message.channel, { kind: 'direct' })
+    } else if (message.channel_type === 'channel' || message.channel_type === 'group') {
+      this.api.rememberChannel(message.channel, { kind: 'channel' })
+    }
     const identity = await this.authorize(
       message.channel,
       message.user ?? message.bot_id!,
@@ -1141,6 +1165,7 @@ export class NativeSlackBot {
       emitThreadCreated({
         platform: 'slack',
         channelId: message.channel,
+        ...this.threadChannel(message.channel),
         threadId,
         createdBy: reply ? undefined : { id: identity.actor.id, displayName: identity.actor.name },
         createdAt: Number(threadTs) * 1000,
@@ -1191,6 +1216,11 @@ export class NativeSlackBot {
   // Slack slash commands do not carry a thread timestamp. Require an explicit
   // target for session operations instead of guessing which shared session.
   private async command(event: z.infer<typeof commandSchema>) {
+    if (event.channel_name === 'directmessage') {
+      this.api.rememberChannel(event.channel_id, { kind: 'direct' })
+    } else if (event.channel_name && event.channel_name !== 'privategroup') {
+      this.api.rememberChannel(event.channel_id, { name: event.channel_name })
+    }
     const [name, target, ...words] = event.text.trim().split(/\s+/)
     // Personal commands are answered privately from the speaker's own person;
     // they do not need a session-capable channel.
@@ -1225,6 +1255,7 @@ export class NativeSlackBot {
       emitThreadCreated({
         platform: 'slack',
         channelId: event.channel_id,
+        ...this.threadChannel(event.channel_id),
         threadId: runtime.threadId,
         title: [target, ...words].filter(Boolean).join(' ') || 'New Roadie session',
         createdBy: { id: identity.actor.id, displayName: identity.actor.name },
@@ -1408,6 +1439,7 @@ export class NativeSlackBot {
       emitThreadCreated({
         platform: 'slack',
         channelId: event.channel_id,
+        ...this.threadChannel(event.channel_id),
         threadId: id,
         parentThreadId: runtime.threadId,
         title: `Fork: ${forkedSession.title}`,

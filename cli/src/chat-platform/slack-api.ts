@@ -20,8 +20,11 @@ export const slackMessageSchema = z
   .passthrough()
 const logger = createLogger('SLACK_API')
 
+type SlackChannelDetails = { name?: string; kind?: 'channel' | 'direct' }
+
 export class SlackApi {
   private readonly client: WebClient
+  private readonly channels = new Map<string, SlackChannelDetails>()
   constructor(readonly options: { token: string; apiUrl?: string }) {
     this.client = new WebClient(options.token, {
       slackApiUrl: options.apiUrl,
@@ -42,6 +45,14 @@ export class SlackApi {
         setName() {},
       },
     })
+  }
+
+  rememberChannel(id: string, details: SlackChannelDetails) {
+    this.channels.set(id, { ...this.channels.get(id), ...details })
+  }
+
+  cachedChannel(id: string): SlackChannelDetails | undefined {
+    return this.channels.get(id)
   }
 
   async call<T extends z.ZodType>(

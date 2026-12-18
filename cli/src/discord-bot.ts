@@ -1026,6 +1026,9 @@ export async function startDiscordBot({
           emitThreadCreated({
             platform: 'discord',
             channelId: thread.parentId ?? thread.id,
+            channelName: parent?.name,
+            channelKind: 'channel',
+            server: { id: thread.guild.id, name: thread.guild.name },
             threadId: thread.id,
             title: thread.name,
             ...(thread.ownerId && { createdBy: { id: thread.ownerId } }),
@@ -1253,6 +1256,9 @@ export async function startDiscordBot({
               platform: 'discord',
               channelId: channel.id,
               threadId: channel.id,
+              ...(channel.type === ChannelType.DM
+                ? { channelKind: 'direct' }
+                : { channelKind: 'channel', channelName: channel.name, server: { id: channel.guild.id, name: channel.guild.name } }),
               title: channel.type === ChannelType.DM ? 'DM' : channel.name,
               createdBy: { id: author.id, displayName: speakerMember?.displayName || author.displayName },
               createdAt: message.createdAt,
@@ -1346,6 +1352,9 @@ export async function startDiscordBot({
         emitThreadCreated({
           platform: 'discord',
           channelId: channel.id,
+          channelName: channel.name,
+          channelKind: 'channel',
+          server: { id: channel.guild.id, name: channel.guild.name },
           threadId: thread.id,
           title: thread.name,
           createdBy: { id: author.id, displayName: speakerMember?.displayName || author.displayName },
@@ -1608,6 +1617,9 @@ export async function startDiscordBot({
       emitThreadCreated({
         platform: 'discord',
         channelId: parent.id,
+        channelName: parent.name,
+        channelKind: 'channel',
+        server: { id: thread.guild.id, name: thread.guild.name },
         threadId: thread.id,
         title: thread.name,
         createdBy: marker.userId

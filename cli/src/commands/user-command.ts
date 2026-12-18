@@ -167,6 +167,9 @@ export const handleUserCommand: CommandHandler = async ({
       emitThreadCreated({
         platform: 'discord',
         channelId: textChannel.id,
+        channelName: textChannel.name,
+        channelKind: 'channel',
+        server: { id: newThread.guild.id, name: newThread.guild.name },
         threadId: newThread.id,
         title: newThread.name,
         createdBy: { id: command.user.id, displayName: command.user.displayName },

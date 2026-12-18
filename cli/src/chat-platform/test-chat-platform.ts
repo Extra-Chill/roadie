@@ -152,6 +152,7 @@ export type TestChatPlatform = {
    */
   deliverMessage(input: {
     channelId: string
+    channelName?: string
     /** Stable key of the conversation inside the channel. */
     threadKey: string
     text: string
@@ -197,7 +198,7 @@ export function createTestChatPlatform({
     definition,
     threads,
     isRunning: () => running,
-    deliverMessage: async ({ channelId, threadKey, text, userId, username, messageId }) => {
+    deliverMessage: async ({ channelId, channelName, threadKey, text, userId, username, messageId }) => {
       if (!running) return new Error(`Chat platform ${id} is not running`)
       const threadId = `${id}:${spaceId}:${channelId}:${threadKey}`
       const policy = resolveChannelPolicy(channelId)
@@ -240,6 +241,9 @@ export function createTestChatPlatform({
         emitThreadCreated({
           platform: id,
           channelId,
+          channelName,
+          channelKind: 'channel',
+          server: { id: spaceId },
           threadId,
           createdBy: { id: userId, ...(username && { displayName: username }) },
         })

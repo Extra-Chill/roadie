@@ -762,6 +762,9 @@ async function handleQuickAgentWithPrompt({
     emitThreadCreated({
       platform: 'discord',
       channelId: channel.id,
+      channelName: channel.name,
+      channelKind: 'channel',
+      server: { id: thread.guild.id, name: thread.guild.name },
       threadId: thread.id,
       title: thread.name,
       createdBy: { id: command.user.id, displayName: command.user.displayName },

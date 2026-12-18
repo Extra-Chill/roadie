@@ -108,6 +108,7 @@ function createForkThread(): ThreadChannel {
   return {
     id: 'fork-thread-1',
     name: 'Fork: source thread',
+    guild: { id: GUILD_ID, name: 'Test Guild' },
     delete: vi.fn(async () => {}),
     toString: () => '<#fork-thread-1>',
     members: { add: vi.fn(async () => {}) },

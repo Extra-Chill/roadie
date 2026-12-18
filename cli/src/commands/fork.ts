@@ -331,6 +331,9 @@ export async function forkSessionToThread({
   const forkTarget = { platform: 'discord', channelId: thread.parentId ?? channelId, threadId: thread.id }
   emitThreadCreated({
     ...forkTarget,
+    channelName: textChannel.name,
+    channelKind: 'channel',
+    server: { id: thread.guild.id, name: thread.guild.name },
     parentThreadId: sourceThread.id,
     title: thread.name,
     createdBy: { id: userId, displayName: username },

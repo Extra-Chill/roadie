@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { findPi } from './agent-backend/pi/find-pi.js'
 import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setup.js'
 import { addAction, type RoadieActions } from './hooks.js'
+import { emitThreadCreated } from './conversation-actions.js'
 import { store } from './store.js'
 import { waitForFooterMessage } from './test-utils.js'
 
@@ -23,6 +24,32 @@ async function waitUntil<T>(read: () => T | undefined, what: string, timeout = 5
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
 }
+
+test.each([
+  { label: 'present', fields: { channelName: 'general', channelKind: 'channel', server: { id: 'workspace', name: 'Workspace' } } },
+  { label: 'absent', fields: {} },
+] as const)('thread_created with channel and server fields $label', ({ label, fields }) => {
+  const input = {
+    platform: 'test-chat',
+    channelId: 'channel',
+    threadId: `thread-${label}`,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...fields,
+  }
+  const payloads: RoadieActions['thread_created'][] = []
+  const remove = addAction('thread_created', (payload) => { payloads.push(payload) })
+  try {
+    emitThreadCreated(input)
+    expect(payloads).toStrictEqual([input])
+    expect(Object.isFrozen(payloads[0])).toBe(true)
+    if (payloads[0]?.server) {
+      expect(Object.isFrozen(payloads[0].server)).toBe(true)
+      expect(payloads[0].server).not.toBe(input.server)
+    }
+  } finally {
+    remove()
+  }
+})
 
 describe.skipIf(!findPi())('conversation actions', () => {
   const ctx = setupQueueAdvancedSuite({
@@ -76,7 +103,15 @@ describe.skipIf(!findPi())('conversation actions', () => {
       expect(received.text).toContain('Reply with exactly: admitted')
       expect(Number.isNaN(Date.parse(received.createdAt))).toBe(false)
       expect(of('thread_created')).toEqual([
-        expect.objectContaining({ platform: 'discord', channelId: CHANNEL_ID, threadId: thread.id, createdBy: expect.objectContaining({ id: TEST_USER_ID }) }),
+        expect.objectContaining({
+          platform: 'discord',
+          channelId: CHANNEL_ID,
+          channelName: 'conversation-actions',
+          channelKind: 'channel',
+          server: { id: ctx.discord.guildId, name: 'conversation-actions-e2e Guild' },
+          threadId: thread.id,
+          createdBy: expect.objectContaining({ id: TEST_USER_ID }),
+        }),
       ])
 
       // The run finished after the ignored message was handled: nothing about it was reported.

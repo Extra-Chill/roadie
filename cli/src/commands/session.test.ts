@@ -90,6 +90,7 @@ describe('handleSessionCommand backend routing', () => {
     const projectDirectory = fs.mkdtempSync(path.join(tempRoot, 'project-'))
     const createdThread = {
       id: 'created-thread-1',
+      guild: { id: GUILD_ID, name: 'Test Guild' },
       toString: (): string => '<#created-thread-1>',
       members: { add: vi.fn(async () => {}) },
       send: vi.fn(async () => ({ id: 'm1' })),
