@@ -87,9 +87,21 @@ function contextSpeaker({
 }
 
 /**
+ * True when a backend event ended a successful compaction. Speaker context
+ * lives in a user turn, so a compaction summarizes it away: the runtime then
+ * forgets the last speaker and the next turn re-attaches that speaker's
+ * context (#563).
+ */
+export function compactionDroppedSpeakerContext(record: unknown): boolean {
+  const event = record as { type?: unknown; aborted?: unknown } | undefined
+  return event?.type === 'compaction_end' && !event.aborted
+}
+
+/**
  * Per-turn host context, fetched only when the speaker differs from the
- * previous turn's. First/reconstructed turns have no successful speaker
- * lookup, so they fetch too. Shared session context carries no speaker.
+ * previous turn's. First/reconstructed turns and turns after a compaction
+ * have no remembered speaker, so they fetch too. Shared session context
+ * carries no speaker.
  */
 export async function resolveTurnContext({
   sessionId,
