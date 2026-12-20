@@ -172,7 +172,7 @@ import {
   applicationDirectory,
 } from './channel-policy.js'
 import { createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
-import { emitMessageDeleted, emitMessageEdited, emitThreadCreated } from './conversation-actions.js'
+import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, emitThreadRenamed } from './conversation-actions.js'
 import { discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
 import { claimParkedForward, isBareForward, parkForward } from './forward-pairing.js'
 import { postForwardedSnapshot } from './forward-thread-snapshot.js'
@@ -1707,6 +1707,16 @@ export async function startDiscordBot({
       if (target) emitMessageDeleted(target, { messageId: message.id })
     } catch (error) {
       discordLogger.warn('Could not report a message deletion:', error)
+    }
+  })
+
+  discordClient.on(Events.ThreadUpdate, async (before, after) => {
+    try {
+      if (before.name === after.name) return
+      const target = await heldThread(after)
+      if (target) emitThreadRenamed(target, { title: after.name })
+    } catch (error) {
+      discordLogger.warn('Could not report a thread rename:', error)
     }
   })
 

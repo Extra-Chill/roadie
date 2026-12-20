@@ -120,6 +120,8 @@ export interface RoadieActions {
     createdBy?: { id: string; displayName?: string }
     createdAt: string
   }
+  /** A thread Roadie holds was renamed, by Roadie (session titles) or by a person. */
+  thread_renamed: { platform: string; channelId: string; threadId: string; title: string; renamedAt: string }
   /** Intake admitted a message (after policy and mention rules); ignored chatter never emits. */
   message_received: {
     platform: string
