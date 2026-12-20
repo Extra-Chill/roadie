@@ -9,7 +9,7 @@
 import { doAction, type ConversationAttachment, type RoadieActions } from './hooks.js'
 import type { ChatMessage, ChatThread } from './chat-platform/types.js'
 
-type ConversationActionName = 'thread_created' | 'message_received' | 'message_sent' | 'message_edited' | 'message_deleted'
+type ConversationActionName = 'thread_created' | 'thread_renamed' | 'message_received' | 'message_sent' | 'message_edited' | 'message_deleted'
 
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -126,6 +126,12 @@ export function emitMessageSent(
       createdAt: new Date().toISOString(),
     })
   }
+}
+
+export function emitThreadRenamed(target: ConversationTarget, input: { title: string; renamedAt?: string | number | Date | null }): void {
+  const title = input.title.trim()
+  if (!title) return
+  emit('thread_renamed', { ...target, title, renamedAt: isoTime(input.renamedAt) })
 }
 
 export function emitMessageEdited(
