@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.107.0] - 2026-12-20
+
+### Added
+- emit thread_renamed when a held thread's name changes
+
 ## [0.106.0] - 2026-12-20
 
 ### Added
