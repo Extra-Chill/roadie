@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.106.0] - 2026-12-20
+
+### Added
+- include channel and server metadata in thread_created
+
 ## [0.105.3] - 2026-12-18
 
 ### Fixed

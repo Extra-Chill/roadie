@@ -1,6 +1,6 @@
 {
   "name": "roadie-workspace",
-  "version": "0.105.3",
+  "version": "0.106.0",
   "private": true,
   "files": [],
   "packageManager": "pnpm@9.15.9",
