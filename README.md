@@ -155,6 +155,7 @@ Service installs configure Roadie through the environment; nothing needs to touc
 | `ROADIE_CHANNELS_CONFIG` | The [channel and project file](#channels-and-projects). |
 | `ROADIE_ACCESS_ROLE` | Discord role granting access to this bot (default: `roadie`). Override with `--access-role`. |
 | `ROADIE_CONTEXT_PROVIDER` | Host command supplying context as JSON on stdin/stdout. Same as `--context-provider`. |
+| `ROADIE_POLICY_PROVIDER` | Host command supplying [conversation policy](docs/policy-provider.md) as JSON on stdin/stdout. Same as `--policy-provider`. |
 | `ROADIE_PROMPT_CONFIG` | YAML/JSON [system prompt overrides](docs/prompt-config.md). Same as `--prompt-config`. |
 | `ROADIE_ISOLATE_SHELLS` | Unprivileged tool-shell user (Linux, opt-in). Same as `--isolate-shells`; see [Credential pools](docs/credential-pools.md#--isolate-shells-user-opt-in-os-isolation). |
 | `ROADIE_CREDENTIALS` | Pool routing: `global` (default), `per-person`, or `per-person-fallback`. Same as `--credentials`. |
@@ -246,7 +247,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 
 Plugins can also register a whole chat platform with `roadie.registerChatPlatform({ id, start })` — the same registry Discord and Slack go through — and run it with `--platform <id>`, alone or alongside the built-in platforms. See [docs/chat-platforms.md](docs/chat-platforms.md).
 
-Hosts that prefer external commands to code can use the flags `--channels-config`, `--prompt-config` and `--context-provider`. They supply the starting value that filters then refine.
+Hosts that prefer external commands to code can use the flags `--channels-config`, `--prompt-config`, `--context-provider`, and [`--policy-provider`](docs/policy-provider.md). They supply the starting value that filters then refine.
 
 #### Discord channel topics
 

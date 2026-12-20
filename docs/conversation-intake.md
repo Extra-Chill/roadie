@@ -40,14 +40,17 @@ the existing project/channel/category/default policy lookup.
 
 Explicit commands and native interactions are directed to the agent, so they
 can satisfy mention-style start/join rules. `command`-only initiation still
-requires a command. User-to-user messages take the `other` path unless they
-also explicitly address the agent or qualify for a judged turn.
+requires a command. Messages directed elsewhere take the `other` path rather
+than starting a judged turn. On Discord, mentions anywhere in the message,
+including resolved role mentions, and replies to other bots establish
+direction. An explicit mention of this bot wins.
 
 The default continuation is `eligible`, join is `mention`, and other is
 `ignore`. Start defaults to the channel's existing response rule. Without an
-`intake` object, existing adapter behavior is preserved. `respond: never`,
-channel audience/capability restrictions and identity/platform access checks
-remain bounds; intake cannot grant eligibility.
+`intake` object, the adapter's legacy response rules apply. An optional
+[policy provider](policy-provider.md) can replace the local response mode for
+inbound messages. An effective `never` mode, channel audience/capability
+restrictions, and identity/platform access checks still bound intake.
 
 ## Shell-free issue reports (Discord)
 

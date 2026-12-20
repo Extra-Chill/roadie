@@ -12,7 +12,7 @@ import {
   personHas,
   type Capability,
 } from './identity.js'
-import { applicationDirectory, channelAllowsCapability, channelPolicyOverrides, resolveSendChannel } from './channel-policy.js'
+import { applicationDirectory, channelAllowsCapability, channelPolicyOverrides, resolveChannelPolicy, resolveSendChannel } from './channel-policy.js'
 import type {
   APIInteractionGuildMember,
   AutocompleteInteraction,
@@ -980,6 +980,7 @@ export function escapeDiscordFormatting(text: string): string {
 
 export async function getRoadieMetadata(
   textChannel: Pick<TextChannel, 'id'> | null,
+  options?: { inboundResponseOverride?: boolean },
 ): Promise<{
   projectDirectory?: string
 }> {
@@ -987,7 +988,8 @@ export async function getRoadieMetadata(
     return {}
   }
   if (applicationDirectory()) {
-    if (resolveSendChannel(textChannel.id) instanceof Error) return {}
+    if (resolveSendChannel(textChannel.id) instanceof Error &&
+      !(options?.inboundResponseOverride && resolveChannelPolicy(textChannel.id))) return {}
     return { projectDirectory: applicationDirectory() }
   }
   const policyDirectory = channelPolicyOverrides(textChannel.id).directory

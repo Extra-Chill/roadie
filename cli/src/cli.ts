@@ -40,6 +40,7 @@ import {
 } from './channel-policy.js'
 import { setPromptConfigPath } from './prompt-config.js'
 import { setContextProviderCommand } from './context-provider.js'
+import { setPolicyProviderCommand } from './policy-provider.js'
 import {
   parseShellEnvTemplates,
   SHELL_ENV_TEMPLATES_ENV,
@@ -112,6 +113,7 @@ cli
     '--context-provider <command>',
     'Command that supplies host context (memory) per session and per speaker (JSON on stdin/stdout). Also ROADIE_CONTEXT_PROVIDER',
   )
+  .option('--policy-provider <command>', 'Command supplying conversation response policy (JSON on stdin/stdout). Also ROADIE_POLICY_PROVIDER')
   .option(
     '--prompt-config <path>',
     'System prompt overrides (YAML/JSON): disable, replace or append sections. Also ROADIE_PROMPT_CONFIG',
@@ -190,6 +192,7 @@ cli
       channelsConfig?: string
       promptConfig?: string
       contextProvider?: string
+      policyProvider?: string
       restrictDirectories?: boolean
       isolateShells?: string
       permissionTimeoutMinutes?: string
@@ -391,6 +394,7 @@ cli
         if (options.contextProvider) {
           setContextProviderCommand(options.contextProvider)
         }
+        if (options.policyProvider) setPolicyProviderCommand(options.policyProvider)
         if (options.promptConfig) {
           setPromptConfigPath(path.resolve(options.promptConfig))
         }

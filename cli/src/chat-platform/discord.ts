@@ -20,6 +20,7 @@ import type { ChatMessage, ChatPostedMessage, ChatThread } from './types.js'
 import type { ReceivedMessage } from '../conversation-actions.js'
 import { createDiscordActivityCards } from '../activity-cards.js'
 import { promptCardLayout } from '../prompt-card-layout.js'
+import { postDiscordTurnMarker } from '../discord-turn-order.js'
 
 /** The bot's display name where the conversation lives, for activity card headers. */
 function botDisplayName(channel: ThreadChannel | TextChannel | DMChannel | PartialDMChannel): string | undefined {
@@ -48,6 +49,7 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
   return {
     platform: 'discord',
     capabilities: { rename: true, typing: true },
+    publishTurn: (turn) => postDiscordTurnMarker(thread, turn),
     activityCards: createDiscordActivityCards(thread),
     get agentName() {
       return botDisplayName(thread)
@@ -223,6 +225,7 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
     get botUserId() {
       return channel.client.user?.id
     },
+    publishTurn: (turn) => postDiscordTurnMarker(channel, turn),
     setReplyAnchor(messageId) {
       replyAnchor = messageId
     },
