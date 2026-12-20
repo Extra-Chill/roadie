@@ -154,12 +154,13 @@ describe.skipIf(!findPi())('conversation actions', () => {
     const channel = await ctx.botClient.channels.fetch(thread.id)
     if (!channel?.isThread()) throw new Error('expected a thread')
     await channel.setName('Renamed by a person')
-    const renamed = await waitUntil(() => of('thread_renamed').find((e) => e.threadId === thread.id), 'thread_renamed')
+    // Roadie may also rename the thread to follow its session title; match the person's rename.
+    const renamed = await waitUntil(() => of('thread_renamed').find((e) => e.threadId === thread.id && e.title === 'Renamed by a person'), 'thread_renamed')
     expect(renamed).toMatchObject({ platform: 'discord', channelId: CHANNEL_ID, threadId: thread.id, title: 'Renamed by a person' })
     expect(Number.isNaN(Date.parse(renamed.renamedAt))).toBe(false)
     await channel.setAutoArchiveDuration(10080)
     await new Promise((resolve) => setTimeout(resolve, 300))
-    expect(of('thread_renamed').filter((e) => e.threadId === thread.id)).toHaveLength(1)
+    expect(of('thread_renamed').filter((e) => e.threadId === thread.id && e.title === 'Renamed by a person')).toHaveLength(1)
   }, 30_000)
 
   test('a fork emits thread_created with parentThreadId', async () => {
