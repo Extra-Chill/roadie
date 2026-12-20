@@ -111,6 +111,9 @@ export interface RoadieActions {
   thread_created: {
     platform: string
     channelId: string
+    channelName?: string
+    channelKind?: 'channel' | 'direct'
+    server?: { id: string; name?: string }
     threadId: string
     parentThreadId?: string
     title?: string

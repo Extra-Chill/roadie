@@ -237,7 +237,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 | `session_error` | `{ sessionId, threadId, message, parentSessionId? }` |
 | `child_session_started` | `{ parentSessionId, childSessionId, agent?, description?, status?, threadId }` |
 | `child_session_finished` | `{ parentSessionId, childSessionId, agent?, description?, status?, threadId }` |
-| `thread_created` | `{ platform, channelId, threadId, parentThreadId?, title?, createdBy?: { id, displayName? }, createdAt }` |
+| `thread_created` | `{ platform, channelId, channelName?, channelKind?: 'channel' \| 'direct', server?: { id, name? }, threadId, parentThreadId?, title?, createdBy?: { id, displayName? }, createdAt }` |
 | `message_received` | `{ platform, channelId, threadId, messageId, author: { id, displayName?, isBot }, text, attachments, createdAt }` |
 | `message_sent` | `{ platform, channelId, threadId, messageId, sessionId?, text, attachments, footer, createdAt }` |
 | `message_edited` | `{ platform, channelId, threadId, messageId, text, editedAt }` |
@@ -321,7 +321,7 @@ There is no `{thread_url}`: building one needs platform-specific context (a Disc
 
 The `thread_created` and `message_*` actions describe each conversation the same way on Discord, Slack and plugin chat platforms, so a host can keep its own record without platform code. `attachments` is `[{ url, name?, contentType? }]`, times are ISO 8601, and `messageId` is the platform's stable id (a Discord snowflake, a Slack `ts`).
 
-- `thread_created` fires once for each thread Roadie starts or adopts, including threads started by `roadie send`. A fork carries `parentThreadId`, the thread it was forked from. A conversation held in a channel or DM uses the channel id as its `threadId`.
+- `thread_created` fires once for each thread Roadie starts or adopts, including threads started by `roadie send`. A fork carries `parentThreadId`, the thread it was forked from. A conversation held in a channel or DM uses the channel id as its `threadId`. When known, `channelName` is the display name of the channel holding the thread (not the thread title), `channelKind` is `channel` or `direct` (including group DMs), and `server` identifies the Discord guild or Slack workspace. Direct conversations have no `server`.
 - `message_received` fires only after intake admits a message (channel policy, mention rules and identity all passed). Chatter Roadie ignores is never reported.
 - `message_sent` fires once for each message Roadie posts: assistant text, and permission and question prompts. Tool-call internals are not reported. Footers and status lines carry `footer: true`. A long reply split across several platform messages is reported once per message.
 - `message_edited` and `message_deleted` report edits and deletions in threads Roadie holds: Roadie's own edits (such as final text it unquotes in place) and people's edits and deletions where the platform delivers them.

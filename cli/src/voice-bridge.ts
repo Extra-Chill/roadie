@@ -149,6 +149,9 @@ export async function startVoiceBridge({
   emitThreadCreated({
     platform: 'discord',
     channelId: parent.id,
+    channelName: parent.name,
+    channelKind: 'channel',
+    server: { id: member.guild.id, name: member.guild.name },
     threadId: thread.id,
     title: thread.name,
     createdBy: { id: member.id, displayName: member.displayName },

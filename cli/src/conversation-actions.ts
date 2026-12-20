@@ -53,6 +53,11 @@ export function emitThreadCreated(
     platform: input.platform,
     channelId: input.channelId,
     threadId: input.threadId,
+    ...(input.channelName && { channelName: input.channelName }),
+    ...(input.channelKind && { channelKind: input.channelKind }),
+    ...(input.server && {
+      server: { id: input.server.id, ...(input.server.name && { name: input.server.name }) },
+    }),
     ...(input.parentThreadId && { parentThreadId: input.parentThreadId }),
     ...(input.title && { title: input.title }),
     ...(input.createdBy && {

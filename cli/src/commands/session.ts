@@ -67,6 +67,9 @@ export async function createNewSessionThread({
   emitThreadCreated({
     platform: 'discord',
     channelId: textChannel.id,
+    channelName: textChannel.name,
+    channelKind: 'channel',
+    server: { id: thread.guild.id, name: thread.guild.name },
     threadId: thread.id,
     title: thread.name,
     createdBy: { id: userId },

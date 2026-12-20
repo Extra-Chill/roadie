@@ -84,8 +84,11 @@ runtime reports `message_received` from `received` and `message_sent` for
 whatever it posts through the `ChatThread`. Return the platform's message id
 from `sendMessage`/`sendPart`, and `parts` when one call posts several
 messages. The platform calls `emitThreadCreated` (`src/conversation-actions.ts`)
-when it starts or adopts a thread, and `emitMessageEdited` /
-`emitMessageDeleted` for edits and deletions it learns of from the platform.
+when it starts or adopts a thread. Pass the channel's display name, kind
+(`channel` or `direct`), and server/workspace (`{ id, name? }`) when known,
+without fetching metadata just for the hook. Omit `server` for direct
+conversations. Call `emitMessageEdited` / `emitMessageDeleted` for edits and
+deletions the platform learns of.
 
 `src/chat-platform/test-chat-platform.ts` is a complete in-memory reference
 implementation; `src/chat-platform/platform-registry.e2e.test.ts` runs it
