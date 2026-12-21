@@ -2,12 +2,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, test } from 'vitest'
+import { Collection, MessageReferenceType, type Message } from 'discord.js'
+import { discordMessageDirection } from './discord-mentions.js'
+import { requestPolicy, setPolicyProviderCommand } from './policy-provider.js'
 import {
   decideConversationIntake,
   readConversationAdmission,
   recordConversationAdmission,
   setConversationPaused,
   resolveConversationIntake,
+  withProvidedResponse,
   type ConversationIntakeRequest,
 } from './conversation-intake.js'
 import { addFilter } from './hooks.js'
@@ -40,7 +44,52 @@ const policy = {
 }
 afterEach(async () => {
   setChannelsConfigPath(null)
+  setPolicyProviderCommand(undefined)
   await closeDatabase()
+})
+
+test.each([
+  { name: 'leading', text: '<@1> hello', outcome: 'ignore' },
+  { name: 'middle', text: 'hey <@1>, what’s up?', outcome: 'ignore' },
+  { name: 'role', text: 'hey <@&3>', outcome: 'ignore' },
+  { name: 'self role wins', text: 'hey <@1> and <@&4>', outcome: 'respond' },
+  { name: 'silent reply', text: 'what’s up?', reply: '1', outcome: 'ignore' },
+  { name: 'self mention wins', text: 'hey <@1> and <@2>', reply: '1', outcome: 'respond' },
+  { name: 'self reply', text: 'what’s up?', reply: '2', outcome: 'respond' },
+  { name: 'unaddressed', text: 'what’s up?', outcome: 'respond' },
+])('Discord always intake: $name', async ({ text, reply, outcome }) => {
+  const users = [...text.matchAll(/<@(\d+)>/g)].map(([, id]) => [id!, { id }] as const)
+  const message = {
+    mentions: {
+      parsedUsers: new Collection(users),
+      roles: [...text.matchAll(/<@&(\d+)>/g)].map(([, id]) => ({ members: [{ id: id === '3' ? '1' : '2' }] })),
+      has: (id: string) => users.some(([userId]) => id === userId) || (id === '2' && text.includes('<@&4>')),
+    },
+    reference: reply && { type: MessageReferenceType.Default, messageId: '100' },
+    fetchReference: async () => ({ author: { id: reply, bot: true } }),
+  } as unknown as Message
+  const direction = await discordMessageDirection(message, '2')
+  expect(decideConversationIntake({
+    policy: { respond: 'always' }, admission: null,
+    request: { ...request, text, ...direction, hasSession: false, isNewConversation: true },
+  }).outcome).toBe(outcome)
+})
+
+test('provider mentioned policy overrides always; a failing command falls back', async () => {
+  const input = {
+    platform: 'discord', guild_id: 'guild', channel_id: 'channel', thread_id: null,
+    message_id: 'first', bot_user_id: 'bot', agent: 'build',
+  }
+  const intake = async () => {
+    const provided = await requestPolicy(input)
+    return resolveConversationIntake({ ...request, threadId: undefined, isNewConversation: true, hasSession: false },
+      withProvidedResponse({ respond: 'always' }, provided?.policy))
+  }
+  setPolicyProviderCommand(`node -e 'const r=JSON.parse(require("node:fs").readFileSync(0)); if(r.bot_user_id === "bot" && r.thread_id === null && r.message_id === "first") console.log(JSON.stringify({policy:"mentioned"})); else process.exit(1)'`)
+  expect((await intake()).outcome).toBe('ignore')
+  expect(await requestPolicy({ ...input, message_id: 'second' })).toEqual({ policy: 'mentioned' })
+  setPolicyProviderCommand('exit 1')
+  expect((await intake()).outcome).toBe('respond')
 })
 
 test.each(['discord', 'slack'])(

@@ -23,9 +23,7 @@
 // injected context for that call, logged, never a blocked message.
 
 import { applyFiltersAsync, hasFilter } from './hooks.js'
-import { spawn } from 'node:child_process'
-import { childProcesses } from './child-process-lifecycle.js'
-import { PROCESS_GROUP_SPAWN_OPTIONS, signalProcessGroup } from './process-group.js'
+import { execProvider } from './provider-command.js'
 import { z } from 'zod'
 import { getRoadieEnv } from './config.js'
 import { createLogger, LogPrefix } from './logger.js'
@@ -34,7 +32,6 @@ const logger = createLogger(LogPrefix.SESSION)
 
 export const CONTEXT_PROVIDER_VERSION = 1
 const TIMEOUT_MS = 15_000
-const MAX_OUTPUT_BYTES = 256 * 1024
 const MAX_SECTION_CHARS = 64 * 1024
 const MAX_TOTAL_CHARS = 128 * 1024
 
@@ -107,7 +104,7 @@ async function requestCommandContext(request: ContextRequest): Promise<ContextSe
     ...(request.actor ? { actor: request.actor } : {}),
     ...(request.personId ? { person_id: request.personId } : {}),
   })
-  const raw = await execProvider({ command, input }).catch((e: unknown) =>
+  const raw = await execProvider({ command, input, timeoutMs: TIMEOUT_MS }).catch((e: unknown) =>
     e instanceof Error ? e : new Error(String(e)),
   )
   if (raw instanceof Error) {
@@ -163,42 +160,4 @@ export function speakerKey(request: Pick<ContextRequest, 'actor' | 'personId'>):
   if (request.personId) return `person:${request.personId}`
   if (request.actor) return `${request.actor.platform}:${request.actor.id}`
   return 'none'
-}
-
-function execProvider({ command, input }: { command: string; input: string }): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = childProcesses.track(spawn(command, { shell: true, ...PROCESS_GROUP_SPAWN_OPTIONS, stdio: ['pipe', 'pipe', 'pipe'], env: process.env }))
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-    const finish = (fn: () => void) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      fn()
-    }
-    const timer = setTimeout(() => {
-      if (child.pid) signalProcessGroup(child.pid, 'SIGKILL')
-      finish(() => reject(new Error(`timed out after ${TIMEOUT_MS}ms`)))
-    }, TIMEOUT_MS)
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8')
-      if (stdout.length > MAX_OUTPUT_BYTES) {
-        if (child.pid) signalProcessGroup(child.pid, 'SIGKILL')
-        finish(() => reject(new Error('output too large')))
-      }
-    })
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < 2048) stderr += chunk.toString('utf8')
-    })
-    child.on('error', (e) => finish(() => reject(e)))
-    child.on('close', (code) => {
-      finish(() => {
-        if (code === 0) resolve(stdout.trim())
-        else reject(new Error(`exited ${code}${stderr ? `: ${stderr.trim().slice(0, 300)}` : ''}`))
-      })
-    })
-    child.stdin.on('error', () => {})
-    child.stdin.end(input)
-  })
 }

@@ -352,8 +352,20 @@ export class ThreadSessionRuntime {
   // request can be logged as coming from the agent backend.
   private roadieAbortPending = false
 
+  private sharedTurn?: { triggerId: string; replyIds: string[] }
+
+  private async publishSharedTurn(): Promise<void> {
+    const turn = this.sharedTurn
+    this.sharedTurn = undefined
+    if (!turn) return
+    await this.chat.publishTurn?.(turn).catch((error) => logger.warn('[TURN ORDER] Could not publish turn:', error))
+  }
+
   /** Report a posted message to `message_sent` listeners (fire-and-forget). */
   private reportSent({ message, text, footer }: { message: ChatMessage | Error | undefined; text: string; footer: boolean }): void {
+    if (!footer && message && !(message instanceof Error)) {
+      this.sharedTurn?.replyIds.push(...(message.parts?.map(({ id }) => id) ?? [message.id]))
+    }
     emitMessageSent(chatTarget(this.chat), { message, text, footer, sessionId: this.state?.sessionId })
   }
 
@@ -2167,6 +2179,7 @@ export class ThreadSessionRuntime {
       // The run ended; anything still marked pending was taken or dropped.
       this.clearPendingDeliveries()
       await this.activity.settle()
+      await this.publishSharedTurn()
       const shouldDrainQueuedMessages = doesLatestUserTurnHaveNaturalCompletion({
         events: this.eventBuffer,
         sessionId: idleSessionId,
@@ -2388,6 +2401,7 @@ export class ThreadSessionRuntime {
     // buffer in a "busy" state forever (no session.idle follows the error),
     // causing local-queue items to be stuck indefinitely. See #74.
     this.markQueueDispatchIdle(sessionId)
+    await this.publishSharedTurn()
     await this.messageQueue.tryDrainQueue({ showIndicator: true })
   }
 
@@ -3398,7 +3412,7 @@ export class ThreadSessionRuntime {
               mode: 'direct',
               command: undefined,
             })
-          : (resolvedInput.mode === 'local-queue' || resolvedInput.command || resolvedInput.judgeResponse)
+          : (resolvedInput.mode === 'local-queue' || resolvedInput.command || resolvedInput.judgeResponse || resolvedInput.sharedTurn)
             ? await this.enqueueViaLocalQueue(resolvedInput)
             : await this.submitToSession(resolvedInput)
         resolveOuter(enqueueResult)
@@ -3648,12 +3662,15 @@ export class ThreadSessionRuntime {
   private async dispatchPrompt(input: QueuedMessage): Promise<boolean> {
     const judged = input.judgeResponse && !input.command ? { toolCalled: false, settled: false } : undefined
     this.judgedTurn = judged
+    const shared = input.sharedTurn && input.sourceMessageId ? { triggerId: input.sourceMessageId, replyIds: [] } : undefined
+    this.sharedTurn = shared
     let accepted = false
     try {
       accepted = await this.dispatchQueuedPrompt(input)
       return accepted
     } finally {
       if (!accepted && this.judgedTurn === judged) this.judgedTurn = undefined
+      if (!accepted && shared && this.sharedTurn === shared) await this.publishSharedTurn()
     }
   }
 
@@ -4016,7 +4033,7 @@ export class ThreadSessionRuntime {
         .catch((error) => logger.error('[SLEEP] failed to read pending sleep:', error))
       if (wake && wake.status === 'planned') this.judgedTurn.wakeDeliveryId = wake.delivery_id
     }
-    if (input.judgeResponse && input.sourceMessageId && input.sourceChannelId === this.threadId) {
+    if ((input.judgeResponse || input.sharedTurn) && input.sourceMessageId && input.sourceChannelId === this.threadId) {
       this.chat.setReplyAnchor?.(input.sourceMessageId)
     }
     const promptResponse = await getClient().sessions.prompt({

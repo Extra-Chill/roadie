@@ -6,6 +6,7 @@ import { resolveChannelPolicy, type ChannelPolicy } from './channel-policy.js'
 import { getDb } from './database.js'
 import * as schema from './schema.js'
 import type { IdentityActor } from './identity.js'
+import type { ProvidedPolicy } from './policy-provider.js'
 
 export type IntakeOutcome = 'respond' | 'context' | 'ignore'
 export type IntakeDecision = { outcome: IntakeOutcome; admit: boolean; judge?: boolean }
@@ -49,14 +50,18 @@ export function decideConversationIntake({
   if (!request.eligible || policy === null || policy?.respond === 'never') return ignored
   if (request.createsThread && policy?.threads === 'existing-only') return ignored
   if (admission?.pausedAt) return request.hasSession ? { outcome: 'context', admit: false } : ignored
-  if (!policy?.intake)
-    return { outcome: request.legacyOutcome, admit: request.legacyOutcome === 'respond' }
+  if (!policy?.intake) {
+    const outcome = request.directedElsewhere && !request.mentionsBot && request.legacyOutcome === 'respond'
+      ? (request.hasSession ? 'context' : 'ignore') : request.legacyOutcome
+    return { outcome, admit: outcome === 'respond' }
+  }
 
   const explicit = request.mentionsBot || request.isCommand
   const otherwise = (): IntakeDecision => ({
     outcome: request.hasSession && policy.intake?.other === 'context' ? 'context' : 'ignore',
     admit: false,
   })
+  if (request.directedElsewhere && !request.mentionsBot) return otherwise()
   const continuation = policy.intake.continue ?? 'eligible'
   if (continuation === 'judge' && !request.isNewConversation && request.hasSession) {
     if (!request.isBot && !explicit && !request.isShellCommand && !request.repliesToBot &&
@@ -65,7 +70,6 @@ export function decideConversationIntake({
     }
     if (request.repliesToBot) return { outcome: 'respond', admit: true }
   }
-  if (request.directedElsewhere && !explicit) return otherwise()
   if (request.isNewConversation) {
     const start = policy.intake.start ?? (policy.respond === 'mention' ? 'mention' : 'message')
     const answer =
@@ -135,14 +139,27 @@ export async function resetConversationAdmission(scope: ConversationScope): Prom
   ])
 }
 
+/** A provider controls response mode, not channel binding, audience or capabilities. */
+export function withProvidedResponse(
+  local: ChannelPolicy | null | undefined,
+  mode: ProvidedPolicy['policy'],
+): ChannelPolicy | null | undefined {
+  if (local === null || !mode) return local
+  const other = local?.intake?.other
+  if (mode === 'never') return { ...local, respond: 'never' }
+  if (mode === 'mentioned') return { ...local, respond: 'mention', intake: { start: 'mention', continue: 'mention', join: 'mention', other } }
+  return { ...local, respond: 'always', intake: { start: 'message', continue: mode === 'judge' ? 'judge' : 'eligible', other } }
+}
+
 /** Hooks may refine response/admission for already eligible actors only. */
 export async function resolveConversationIntake(
   request: ConversationIntakeRequest,
+  policy = resolveChannelPolicy(request.threadId ?? request.channelId),
 ): Promise<IntakeDecision> {
-  const policy = resolveChannelPolicy(request.threadId ?? request.channelId)
   if (
     !request.eligible ||
     policy === null ||
+    (policy?.capabilities && !policy.capabilities.includes('sessions')) ||
     policy?.respond === 'never' ||
     (request.createsThread && policy?.threads === 'existing-only')
   ) return ignored

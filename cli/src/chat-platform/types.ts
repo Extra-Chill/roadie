@@ -78,6 +78,8 @@ export type ChatThread = {
    * starts; the next `sendPart`/`sendMessage` replies to it once.
    */
   setReplyAnchor?(messageId: string | undefined): void
+  /** Publish an opted-in shared turn after its visible replies have landed. */
+  publishTurn?(turn: { triggerId: string; replyIds: string[] }): Promise<void>
   readonly platform: string
   readonly interactions: ChatInteractions
   /** Rich activity cards for `collapsed` verbosity; see `ChatActivityCards`. */

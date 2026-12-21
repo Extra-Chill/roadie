@@ -27,6 +27,7 @@ import {
   closeDatabase,
   getThreadWorkingDirectory,
   getThreadSession,
+  getChannelAgent,
   setThreadSession,
   getChannelDirectory,
   cancelAllPendingIpcRequests,
@@ -168,15 +169,18 @@ import {
   channelUsesChannelConversation,
   decideRespond,
   resolveChannelPolicy,
+  responseForPolicy,
   setChannelParentResolver,
   applicationDirectory,
 } from './channel-policy.js'
 import { createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
 import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, emitThreadRenamed } from './conversation-actions.js'
-import { discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
+import { discordMessageDirection, discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
 import { claimParkedForward, isBareForward, parkForward } from './forward-pairing.js'
 import { postForwardedSnapshot } from './forward-thread-snapshot.js'
-import { readConversationAdmission, resetConversationAdmission, resolveConversationIntake, recordConversationAdmission, type IntakeDecision } from './conversation-intake.js'
+import { readConversationAdmission, resetConversationAdmission, resolveConversationIntake, recordConversationAdmission, withProvidedResponse, type IntakeDecision } from './conversation-intake.js'
+import { policyProviderCommand, requestPolicy } from './policy-provider.js'
+import { appendEarlierReplies, discordTurnOrder, isDiscordTurnMarker, readDiscordTurns, waitForEarlierTurns } from './discord-turn-order.js'
 // Increase connection pool to prevent deadlock when multiple sessions have open SSE streams.
 // Each session's event.subscribe() holds a connection; without enough connections,
 // regular HTTP requests (question.reply, session.prompt) get blocked → deadlock.
@@ -657,7 +661,7 @@ export async function startDiscordBot({
 
       // System events (thread renames, pins, joins) are not speech: Discord
       // authors them as the acting user, with the event payload as content.
-      if (message.system) {
+      if (message.system || isDiscordTurnMarker(message)) {
         return
       }
 
@@ -689,15 +693,6 @@ export async function startDiscordBot({
           return
         }
       }
-
-      // Detect messages that start with a mention of another user (not the bot).
-      // In channels these are fully ignored. In threads they are added to the
-      // session context without triggering the AI (noReply), so the agent sees
-      // user-to-user conversation on the next real turn.
-      const leadingMentionMatch = content?.match(/^<@!?(\d+)>/)
-      const isLeadingMentionToOtherUser =
-        leadingMentionMatch &&
-        leadingMentionMatch[1] !== discordClient.user?.id
 
       if (message.partial) {
         discordLogger.log(`Fetching partial message ${message.id}`)
@@ -757,20 +752,52 @@ export async function startDiscordBot({
         }
         return
       }
-      const explicitIntake = Boolean(resolveChannelPolicy(channel.id)?.intake)
+      const botId = discordClient.user?.id
+      if (!botId) return
+      const direction = spoken || isCliInjectedPrompt
+        ? { mentionsBot: Boolean(spoken), repliesToBot: false, directedElsewhere: false }
+        : await discordMessageDirection(message, botId)
+      const { directedElsewhere, mentionsBot: botMentioned } = direction
+      const localPolicy = resolveChannelPolicy(channel.id)
+      const parentId = channel.isThread() ? channel.parentId ?? channel.id : channel.id
+      const provided = !isCliInjectedPrompt && localPolicy !== null && policyProviderCommand()
+        ? await requestPolicy({
+          platform: 'discord', guild_id: message.guildId, channel_id: parentId,
+          thread_id: channel.isThread() ? channel.id : null, message_id: message.id, bot_user_id: botId,
+          agent: localPolicy?.agent ?? (await getChannelAgent(parentId)) ?? null,
+        }) : undefined
+      const policy = withProvidedResponse(localPolicy, provided?.policy)
+      const explicitIntake = Boolean(policy?.intake)
+      // Inline conversations with explicit intake can still record traffic aimed elsewhere.
+      if (channel.type === ChannelType.GuildText && directedElsewhere &&
+        (!explicitIntake || policy?.threads !== 'none')) return
 
-      // In text channels, messages starting with a mention to another user
-      // are fully ignored before any permission or mention-mode checks.
-      // This prevents permission-error replies for user-to-user conversation.
-      if (channel.type === ChannelType.GuildText && isLeadingMentionToOtherUser && !explicitIntake) {
-        return
+      const order = discordTurnOrder(localPolicy, provided, botId)
+      const position = order.indexOf(botId)
+      const sharedTurn = order.length > 1 && position >= 0 && !isCliInjectedPrompt && !spoken && !backfill &&
+        (policy?.respond === undefined || policy.respond === 'always') && provided?.policy !== 'judge' &&
+        !content.startsWith('!')
+      // Peer output is already carried as turn context; don't start a second
+      // chain from it unless the peer explicitly addresses this bot.
+      if (position >= 0 && author.bot && !isCliInjectedPrompt && order.includes(author.id) && !botMentioned) return
+      const earlierReplies = async (lookup: () => Promise<Parameters<typeof readDiscordTurns>[0]>) => {
+        if (!sharedTurn || position === 0) return []
+        let earlier = order.slice(0, position)
+        if (botMentioned) {
+          const targeted = await Promise.all(earlier.map(async (id) => (await discordMessageDirection(message, id)).mentionsBot))
+          earlier = earlier.filter((_, index) => targeted[index])
+        }
+        return waitForEarlierTurns({
+          earlier, triggerId: message.id, timeoutMs: localPolicy?.turnTimeoutMs,
+          observe: async () => readDiscordTurns(await lookup(), message.id),
+        })
       }
 
       // Channel policy (if configured) decides whether this channel is
       // answered at all and whether a mention is required. Without a policy
       // file the built-in per-channel mention mode applies.
       if (!isCliInjectedPrompt) {
-        const respond = decideRespond(channel.id)
+        const respond = responseForPolicy(policy)
         if (respond === 'ignore') {
           return
         }
@@ -780,8 +807,6 @@ export async function startDiscordBot({
             store.getState().defaultMentionMode)
         // Mentions only gate new conversations in channels; threads continue.
         if (!explicitIntake && mentionRequired && (channel.type === ChannelType.GuildText || isDm)) {
-          const botMentioned =
-            discordClient.user && (spoken || message.mentions.has(discordClient.user.id))
           const isShellCommand = content?.startsWith('!')
           if (!botMentioned && !isShellCommand) {
             voiceLogger.log(`[IGNORED] Mention required in this channel, bot not mentioned`)
@@ -916,8 +941,6 @@ export async function startDiscordBot({
         const hasExistingSession = await getThreadSession(thread.id)
         const scope = { platform: 'discord', spaceId: thread.guildId, threadId: thread.id }
         const admission = await readConversationAdmission(scope)
-        const botMentioned =
-          discordClient.user && (spoken || message.mentions.has(discordClient.user.id))
         const botCreatedThread =
           discordClient.user && thread.ownerId === discordClient.user.id
         if (
@@ -932,30 +955,23 @@ export async function startDiscordBot({
           return
         }
 
-        // Context-only messages (user-to-user replies) can't be stored without
-        // an existing session. Skip early to avoid creating a runtime or running
-        // preprocessing for nothing.
-        if (isLeadingMentionToOtherUser && !hasExistingSession && !explicitIntake) {
-          return
-        }
         const intake: IntakeDecision = isCliInjectedPrompt ? { outcome: 'respond', admit: false } : await resolveConversationIntake({
           actor: { platform: 'discord', id: author.id }, spaceId: thread.guildId,
           personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
           channelId: thread.parentId ?? thread.id, threadId: thread.id, eligible: true,
           isNewConversation: !hasExistingSession && !admission, createsThread: false,
-          hasSession: Boolean(hasExistingSession), mentionsBot: Boolean(botMentioned),
-          isCommand: content.trimStart().startsWith('/'), directedElsewhere: Boolean(isLeadingMentionToOtherUser),
-          repliesToBot: Boolean(discordClient.user && message.mentions.repliedUser?.id === discordClient.user.id),
+          hasSession: Boolean(hasExistingSession), ...direction,
+          isCommand: content.trimStart().startsWith('/'),
           isBot: author.bot,
           isShellCommand: !spoken && content.startsWith('!'),
-          legacyOutcome: isLeadingMentionToOtherUser ? 'context' : 'respond',
-        })
+          legacyOutcome: 'respond',
+        }, policy)
         if (intake.outcome === 'ignore') return
 
         const parent = thread.parent as TextChannel | null
         let projectDirectory: string | undefined
         if (parent) {
-          projectDirectory = (await getRoadieMetadata(parent)).projectDirectory
+          projectDirectory = (await getRoadieMetadata(parent, { inboundResponseOverride: Boolean(provided?.policy) })).projectDirectory
         }
 
         // A thread bound to its own working directory still runs its agent
@@ -1092,7 +1108,10 @@ export async function startDiscordBot({
         // attachment download) runs inside the runtime's serialized
         // preprocess chain, preserving Discord arrival order without
         // blocking SSE event handling in dispatchAction.
+        const coordinate = sharedTurn && intake.outcome === 'respond'
+        const replies = coordinate ? await earlierReplies(async () => thread) : []
         await runtime.enqueueIncoming({
+          sharedTurn: coordinate,
           received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName }),
           prompt: '',
           personId: cliInjectedPersonId,
@@ -1136,7 +1155,7 @@ export async function startDiscordBot({
                 thread,
                 isCliInjected: isCliInjectedPrompt,
               })
-              if (!backfill || resolved.skip) return resolved
+              if (!backfill || resolved.skip) return { ...resolved, prompt: appendEarlierReplies(resolved.prompt, replies) }
               const note = backfillNote({ timestamp: message.createdAt.toISOString(), overflow: backfill.overflow })
               return { ...resolved, prompt: `${note}\n${resolved.prompt}` }
             },
@@ -1161,12 +1180,9 @@ export async function startDiscordBot({
 
         const projectDirectory = channel.type === ChannelType.DM
           ? resolveChannelPolicy(channel.id)?.directory
-          : (await getRoadieMetadata(channel)).projectDirectory
+          : (await getRoadieMetadata(channel, { inboundResponseOverride: Boolean(provided?.policy) })).projectDirectory
 
         if (!projectDirectory) {
-          const botMentioned = Boolean(
-            discordClient.user && (spoken || message.mentions.has(discordClient.user.id)),
-          )
           if (botMentioned) {
             // TODO: Consider creating/using a session for any text channel when Roadie is
             // explicitly @mentioned, so the bot can answer quick questions even before
@@ -1207,7 +1223,7 @@ export async function startDiscordBot({
         }
 
         // ! prefix runs a shell command instead of starting a session
-        if (!spoken && content?.startsWith('!')) {
+        if (!spoken && !directedElsewhere && (provided?.policy !== 'mentioned' || botMentioned) && content?.startsWith('!')) {
           const shellCmd = content.slice(1).trim()
           if (shellCmd) {
             threadIngressSlot?.release()
@@ -1234,21 +1250,17 @@ export async function startDiscordBot({
           const scope = { platform: 'discord', spaceId, threadId: channel.id }
           const hasExistingSession = await getThreadSession(channel.id)
           const admission = await readConversationAdmission(scope)
-          const botMentioned = Boolean(
-            discordClient.user && (spoken || message.mentions.has(discordClient.user.id)),
-          )
           const isNewConversation = !hasExistingSession && !admission
           const intake: IntakeDecision = isCliInjectedPrompt ? { outcome: 'respond', admit: false } : await resolveConversationIntake({
             actor: { platform: 'discord', id: author.id }, spaceId,
             personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
             channelId: channel.id, threadId: channel.id, eligible: true,
             isNewConversation, createsThread: false,
-            hasSession: Boolean(hasExistingSession), mentionsBot: botMentioned,
-            isCommand: content.trimStart().startsWith('/'), directedElsewhere: Boolean(isLeadingMentionToOtherUser),
-            repliesToBot: Boolean(discordClient.user && message.mentions.repliedUser?.id === discordClient.user.id),
+            hasSession: Boolean(hasExistingSession), ...direction,
+            isCommand: content.trimStart().startsWith('/'),
             isBot: author.bot,
             legacyOutcome: 'respond',
-          })
+          }, policy)
           if (intake.outcome === 'ignore') return
 
           if (isNewConversation) {
@@ -1287,7 +1299,10 @@ export async function startDiscordBot({
             void cancelPendingFileUpload(channel.id)
           }
 
+          const coordinate = sharedTurn && intake.outcome === 'respond'
+          const replies = coordinate ? await earlierReplies(async () => channel) : []
           await runtime.enqueueIncoming({
+            sharedTurn: coordinate,
             received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName }),
             prompt: '',
             personId: cliInjectedPersonId,
@@ -1308,7 +1323,10 @@ export async function startDiscordBot({
             judgeResponse: intake.judge,
             preprocess: () => preprocessWithInboundCache({
               message, scope: { threadId: channel.id, sessionId: runtime.state?.sessionId || hasExistingSession },
-              preprocess: () => preprocessChannelMessage({ message, isCliInjected: isCliInjectedPrompt, forwarded }),
+              preprocess: async () => {
+                const result = await preprocessChannelMessage({ message, isCliInjected: isCliInjectedPrompt, forwarded })
+                return { ...result, prompt: appendEarlierReplies(result.prompt, replies) }
+              },
             }),
           })
           return
@@ -1326,9 +1344,9 @@ export async function startDiscordBot({
           actor: { platform: 'discord', id: author.id }, spaceId: channel.guildId, channelId: channel.id,
           personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
           eligible: true, isNewConversation: true, createsThread: true, hasSession: false,
-          mentionsBot: Boolean(discordClient.user && (spoken || message.mentions.has(discordClient.user.id))),
-          isCommand: content.trimStart().startsWith('/'), directedElsewhere: Boolean(isLeadingMentionToOtherUser), legacyOutcome: 'respond',
-        })
+          ...direction,
+          isCommand: content.trimStart().startsWith('/'), legacyOutcome: 'respond',
+        }, policy)
         if (intake.outcome !== 'respond') return
 
         const threadName =
@@ -1336,17 +1354,28 @@ export async function startDiscordBot({
             .replace(/\s+/g, ' ')
             .trim() || 'roadie thread'
 
-        const thread = await message.startThread({
+        // Public threads started from a message share its ID. Later bots reuse
+        // that thread instead of racing to create a second one.
+        const findThread = async () => (await channel.threads.fetch(message.id).catch(() => null)) ?? undefined
+        const replies = await earlierReplies(findThread)
+        let reusedThread = sharedTurn ? await findThread() : undefined
+        const thread = reusedThread ?? await message.startThread({
           name: threadName.slice(0, 80),
           autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
           reason: 'Start Claude session',
+        }).catch(async (error: unknown) => {
+          const raced = sharedTurn && await findThread()
+          if (!raced) throw error
+          reusedThread = raced
+          return raced
         })
 
-        // Make the paired forward visible before any model output in the thread.
-        if (forwarded) await postForwardedSnapshot(thread, forwarded)
-
-        // Add user to thread so it appears in their sidebar
-        await thread.members.add(author.id)
+        if (!reusedThread) {
+          // Make the paired forward visible before model output, and add the
+          // author to the thread so it appears in their sidebar.
+          if (forwarded) await postForwardedSnapshot(thread, forwarded)
+          await thread.members.add(author.id)
+        }
 
         discordLogger.log(`Created thread "${thread.name}" (${thread.id})`)
         emitThreadCreated({
@@ -1375,6 +1404,7 @@ export async function startDiscordBot({
         })
         await recordConversationAdmission({ scope: { platform: 'discord', spaceId: channel.guildId, threadId: thread.id }, actor: { platform: 'discord', id: author.id }, starter: true, decision: intake, actorVia: isCliInjectedPrompt ? 'cli' : 'chat', humanMessage: !author.bot })
         await channelRuntime.enqueueIncoming({
+          sharedTurn,
           received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName, channelId: channel.id }),
           prompt: '',
           userId: author.id,
@@ -1386,7 +1416,10 @@ export async function startDiscordBot({
           appId: currentAppId,
           preprocess: () => preprocessWithInboundCache({
             message, scope: { threadId: thread.id },
-            preprocess: () => preprocessNewThreadMessage({ message, thread, forwarded }),
+            preprocess: async () => {
+              const result = await preprocessNewThreadMessage({ message, thread, forwarded })
+              return { ...result, prompt: appendEarlierReplies(result.prompt, replies) }
+            },
           }),
         })
       } else {

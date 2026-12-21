@@ -5,6 +5,23 @@
 // in the thread plus discord.js caches): the send path never makes a network
 // call to look a name up. Unknown or ambiguous names stay plain text.
 
+import { MessageReferenceType, type Message } from 'discord.js'
+
+export async function discordMessageDirection(message: Message, botId: string) {
+  const self = message.mentions.parsedUsers.has(botId) ||
+    message.mentions.has(botId, { ignoreEveryone: true, ignoreRepliedUser: true })
+  // A silent reply may not put the referenced user in the mentions payload.
+  const replied = message.mentions.repliedUser ?? (message.reference?.type === MessageReferenceType.Default && message.reference.messageId
+    ? (await message.fetchReference().catch(() => undefined))?.author : undefined)
+  const directedElsewhere = !self && (
+    message.mentions.parsedUsers.some((user) => user.id !== botId) ||
+    message.mentions.roles.some((role) => role.members.some((member) => member.id !== botId)) ||
+    Boolean(replied?.bot && replied.id !== botId)
+  )
+  const repliesToBot = replied?.id === botId
+  return { mentionsBot: self || (repliesToBot && !directedElsewhere), repliesToBot, directedElsewhere }
+}
+
 export type MentionResolver = (name: string) => string | undefined
 
 export type MentionCandidate = {

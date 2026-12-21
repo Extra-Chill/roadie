@@ -49,7 +49,7 @@ function canShareTurn(first: QueuedMessage, next: QueuedMessage): boolean {
     || item.permissions || item.images?.length || item.injectionGuardPatterns
     || item.parentSessionId || item.sessionStartScheduleKind
     || item.sessionStartScheduledTaskId || item.titlePrompt || item.noReply
-    || item.contextOnly || item.judgeResponse || item.isSleepWake || item.isRestartContinuation,
+    || item.contextOnly || item.sharedTurn || item.judgeResponse || item.isSleepWake || item.isRestartContinuation,
   )
   return !hasOverrides(first) && !hasOverrides(next)
     && first.userId === next.userId
@@ -107,6 +107,7 @@ export class MessageQueue {
       noReply: input.noReply,
       contextOnly: input.contextOnly,
       judgeResponse: input.judgeResponse,
+      sharedTurn: input.sharedTurn,
       isSleepWake: input.isSleepWake,
       isRestartContinuation: input.isRestartContinuation,
     }

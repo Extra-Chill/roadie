@@ -64,6 +64,8 @@ const policySchema = z
       .optional(),
     who: z.union([z.literal('everyone'), z.array(whoEntrySchema).min(1)]).optional(),
     threads: z.enum(['per-message', 'existing-only', 'none']).optional(),
+    turnOrder: z.array(z.string().min(1)).refine((ids) => new Set(ids).size === ids.length).optional(),
+    turnTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
     directory: z.string().min(1).optional(),
     agent: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
@@ -481,7 +483,10 @@ export type RespondDecision = 'answer' | 'ignore' | 'needs-mention' | 'builtin'
 
 /** Whether the bot should consider a message in this channel at all. */
 export function decideRespond(channelId: string): RespondDecision {
-  const policy = resolveChannelPolicy(channelId)
+  return responseForPolicy(resolveChannelPolicy(channelId))
+}
+
+export function responseForPolicy(policy: ChannelPolicy | null | undefined): RespondDecision {
   if (policy === undefined) return 'builtin'
   if (policy === null) return 'ignore'
   if (policy.capabilities && !policy.capabilities.includes('sessions')) return 'ignore'

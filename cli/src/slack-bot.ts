@@ -11,6 +11,7 @@ import { z } from 'zod'
 import {
   getDb,
   getThreadSession,
+  getChannelAgent,
   getThreadIdBySessionId,
   getThreadWorkingDirectory,
   setThreadWorkingDirectory,
@@ -77,7 +78,8 @@ import { prepareChatAttachments } from './chat-platform/attachments.js'
 import { markChatPlatformReady } from './hrana-server.js'
 import { doAction, type RoadieActions } from './hooks.js'
 import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, sendStatusNotice } from './conversation-actions.js'
-import { readConversationAdmission, resolveConversationIntake, recordConversationAdmission } from './conversation-intake.js'
+import { readConversationAdmission, resolveConversationIntake, recordConversationAdmission, withProvidedResponse } from './conversation-intake.js'
+import { policyProviderCommand, requestPolicy } from './policy-provider.js'
 import { startRuntimeIdleSweeper } from './runtime-idle-sweeper.js'
 import {
   handleSlackConnectAction,
@@ -688,8 +690,8 @@ export class NativeSlackBot {
     return { threadId: id, sessionId }
   }
 
-  private async authorize(channelId: string, userId: string, botName?: string) {
-    if (!channelAllowsCapability(channelId, 'sessions') || decideRespond(channelId) === 'ignore')
+  private async authorize(channelId: string, userId: string, botName?: string, allowResponseOverride = false) {
+    if (!channelAllowsCapability(channelId, 'sessions') || (!allowResponseOverride && decideRespond(channelId) === 'ignore'))
       return null
     if (userId.startsWith('B')) {
       const actor = { platform: 'slack', id: userId, name: botName ?? userId }
@@ -1126,22 +1128,32 @@ export class NativeSlackBot {
     } else if (message.channel_type === 'channel' || message.channel_type === 'group') {
       this.api.rememberChannel(message.channel, { kind: 'channel' })
     }
+    const useProvider = Boolean(policyProviderCommand())
     const identity = await this.authorize(
       message.channel,
       message.user ?? message.bot_id!,
       message.bot_profile?.name,
+      useProvider,
     )
     if (identity instanceof Error) return identity
     if (!identity) return
     this.welcome({ identity, channelId: message.channel })
-    const mentioned = message.text.includes(`<@${this.botUserId}>`)
     const decision = decideRespond(message.channel)
     // A host-relayed root may repeat its own ts as thread_ts. That is still a
     // new platform thread, not a continuation that bypasses start policy.
     const reply = Boolean(message.thread_ts && message.thread_ts !== message.ts)
+    const repliesToBot = reply && message.parent_user_id === this.botUserId
+    const mentioned = message.text.includes(`<@${this.botUserId}>`)
     const threadTs = reply ? message.thread_ts! : message.ts
     const threadId = slackThreadId({ workspaceId: this.workspaceId, channelId: message.channel, threadTs })
     const scope = { platform: 'slack', spaceId: this.workspaceId, threadId }
+    const local = resolveChannelPolicy(threadId)
+    const provided = useProvider && local !== null && this.botUserId ? await requestPolicy({
+      platform: 'slack', guild_id: this.workspaceId, channel_id: message.channel,
+      thread_id: reply ? threadId : null, message_id: message.ts, bot_user_id: this.botUserId,
+      agent: local?.agent ?? (await getChannelAgent(message.channel)) ?? null,
+    }) : undefined
+    if (!provided?.policy && decision === 'ignore') return
     const hasSession = Boolean(await getThreadSession(threadId))
     const admission = await readConversationAdmission(scope)
     const legacyOutcome = (decision === 'needs-mention' || decision === 'builtin' && store.getState().defaultMentionMode) && !mentioned ? 'ignore' : 'respond'
@@ -1150,11 +1162,11 @@ export class NativeSlackBot {
       personId: identity.person?.personId, messageId: message.ts, text: message.text,
       eligible: true, isNewConversation: !hasSession && !admission, createsThread: !reply,
       hasSession, mentionsBot: mentioned, isCommand: message.text.trimStart().startsWith('/'),
-      directedElsewhere: /^<@[A-Z0-9]+>/.test(message.text) && !mentioned,
-      repliesToBot: reply && message.parent_user_id === this.botUserId,
+      directedElsewhere: /<@[A-Z0-9]+>/.test(message.text) && !mentioned,
+      repliesToBot,
       isBot: Boolean(message.bot_id || message.subtype === 'bot_message'),
       legacyOutcome,
-    })
+    }, withProvidedResponse(local, provided?.policy))
     if (intake.outcome === 'ignore') return
     await recordConversationAdmission({ scope, actor: identity.actor, starter: !hasSession && !admission, decision: intake, humanMessage: Boolean(message.user && !message.bot_id && message.subtype !== 'bot_message') })
     const runtime = await this.runtimeFor(message.channel, threadTs)

@@ -188,6 +188,8 @@ export type IngressInput = {
   contextOnly?: boolean
   /** Hold chat output until this turn responds or explicitly skips. */
   judgeResponse?: boolean
+  /** This turn publishes its reply IDs for other bots waiting on the same trigger. */
+  sharedTurn?: boolean
   /**
    * True only for the wake prompt posted by the roadie_sleep task runner.
    * Every other ingress cancels a pending sleep; this one must not, because it
