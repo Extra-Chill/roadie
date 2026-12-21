@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.108.0] - 2026-12-21
+
+### Added
+- coordinate Discord bot turns and add a policy provider
+
 ## [0.107.0] - 2026-12-20
 
 ### Added
