@@ -36,6 +36,7 @@ describe('parseTurnRequest', () => {
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', system_prompt_append: 'x' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: '/a.png' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', images: ['relative.png'] })).toBeInstanceOf(Error)
+    expect(parseTurnRequest({ conversation: 'c', message: 'hi', tools: 'bash' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', persist: 'no' })).toBeInstanceOf(Error)
     expect(parseTurnRequest({ conversation: 'c', message: 'hi', model: 'no-slash' })).toBeInstanceOf(Error)
   })

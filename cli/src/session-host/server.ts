@@ -36,7 +36,7 @@ export type ServeOptions = {
 /** The contract's conversation ID rule. */
 export const CONVERSATION_ID = /^[A-Za-z0-9._:-]{1,191}$/
 
-const TURN_FIELDS = new Set(['conversation', 'message', 'images', 'system_prompt_append', 'model', 'deadline_ms', 'env', 'persist'])
+const TURN_FIELDS = new Set(['conversation', 'message', 'images', 'system_prompt_append', 'model', 'deadline_ms', 'env', 'persist', 'tools'])
 
 const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every((entry) => typeof entry === 'string')
 
@@ -69,6 +69,8 @@ export function parseTurnRequest(body: unknown): TurnRequest | Error {
   }
   const persist = value['persist']
   if (persist !== undefined && typeof persist !== 'boolean') return new Error('persist must be a boolean')
+  const tools = value['tools']
+  if (tools !== undefined && !isStringArray(tools)) return new Error('tools must be an array of strings')
   return {
     conversation,
     message: value['message'],
@@ -78,6 +80,7 @@ export function parseTurnRequest(body: unknown): TurnRequest | Error {
     ...(append ? { system_prompt_append: append } : {}),
     ...(images && images.length > 0 ? { images } : {}),
     ...(persist === false ? { persist: false } : {}),
+    ...(tools ? { tools } : {}),
   }
 }
 

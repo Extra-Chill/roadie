@@ -38,6 +38,14 @@ export type TurnRequest = {
   images?: string[]
   /** False: an in-memory session, never restored, saved or written to disk, forgotten after the turn. */
   persist?: boolean
+  /** The only tools this turn may run, by name; empty: none. Unset: all the session's tools. */
+  tools?: string[]
+}
+
+/** Whether two turns may run the same tools, so a message of one can join the other. */
+function sameTools(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (!a || !b) return a === b
+  return [...new Set(a)].sort().join('\n') === [...new Set(b)].sort().join('\n')
 }
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -123,6 +131,8 @@ type ActiveTurn = {
   /** Stat of the session file once the session opened; undefined for an ephemeral turn or one that never opened. */
   stampBefore?: string | null
   unsubscribe?: () => void
+  /** Gives the session back the tools a turn's `tools` took away. */
+  restoreTools?: () => void
 }
 
 type Conversation = {
@@ -138,6 +148,8 @@ type Conversation = {
   /** Read by the session's bash spawn hook and system prompt extension. */
   env: Record<string, string>
   systemPromptAppend: string[]
+  /** The running turn's `tools`, enforced on each call. */
+  tools?: string[]
   lastActive: number
   idleTimer?: NodeJS.Timeout
 }
@@ -292,6 +304,10 @@ export class SessionHost {
         if (conversation.systemPromptAppend.length === 0) return undefined
         return { systemPrompt: [event.systemPrompt, ...conversation.systemPromptAppend].join('\n\n') }
       })
+      // Every call is checked, so a tool another extension activates mid-turn is refused too.
+      pi.on('tool_call', (event) =>
+        conversation.tools && !conversation.tools.includes(event.toolName) ? { block: true, reason: `${event.toolName} is not available in this turn` } : undefined,
+      )
     }
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd,
@@ -335,7 +351,8 @@ export class SessionHost {
    * Run a turn, streaming its contract records through `emit`; the last one is
    * the turn_result, also returned. Mid-turn, the message is steered into the
    * running turn and the result is `steered`. `images` are the request's image
-   * files, already read with loadTurnImages(). The session is saved to the
+   * files, already read with loadTurnImages(). A message whose `tools` differ
+   * from the running turn's waits for a turn of its own. The session is saved to the
    * store after the turn_result is emitted.
    */
   async turn(request: TurnRequest, emit: (record: TurnRecord) => void, images: ImageContent[] = []): Promise<TurnResult> {
@@ -349,7 +366,7 @@ export class SessionHost {
       if (!conversation.busy) return this.runTurn(conversation, request, emit, images)
       const active = conversation.turn!
       await active.started
-      if (conversation.turn === active && active.session?.isStreaming) {
+      if (conversation.turn === active && active.session?.isStreaming && sameTools(conversation.tools, request.tools)) {
         try {
           await active.session.steer(request.message, images.length > 0 ? images : undefined, { source: 'rpc' })
         } catch (error) {
@@ -364,6 +381,7 @@ export class SessionHost {
 
   private async runTurn(conversation: Conversation, request: TurnRequest, emit: (record: TurnRecord) => void, images: ImageContent[]): Promise<TurnResult> {
     conversation.busy = true
+    conversation.tools = request.tools
     clearTimeout(conversation.idleTimer)
     const ephemeral = request.persist === false
     const started = deferred()
@@ -385,6 +403,7 @@ export class SessionHost {
     }
     clearTimeout(deadline)
     active.unsubscribe?.()
+    active.restoreTools?.()
     // The result goes out first; the save runs after it, in the background.
     emit(result)
     if (ephemeral) {
@@ -434,6 +453,12 @@ export class SessionHost {
       await session.setModel(model)
     }
 
+    if (request.tools) {
+      const before = session.getActiveToolNames()
+      active.restoreTools = () => session.setActiveToolsByName(before)
+      session.setActiveToolsByName(before.filter((name) => request.tools!.includes(name)))
+    }
+
     const settled = deferred()
     let settledAborted: boolean | undefined
     // The run's last assistant message, as streamed: compaction can rewrite session.messages.
@@ -450,7 +475,8 @@ export class SessionHost {
       }
     })
     let promptError: unknown
-    const prompted = session.prompt(request.message, { source: 'rpc', ...(images.length > 0 ? { images } : {}) }).then(
+    // An extension command acts without a tool call, so a turn with limited tools runs none.
+    const prompted = session.prompt(request.message, { source: 'rpc', ...(request.tools ? { expandPromptTemplates: false } : {}), ...(images.length > 0 ? { images } : {}) }).then(
       () => {},
       (error: unknown) => {
         promptError = error
