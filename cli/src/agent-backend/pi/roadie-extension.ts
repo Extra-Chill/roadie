@@ -11,7 +11,9 @@
 //   roadie_thread_attachment, roadie_report_issue)
 //   from the schemas in ROADIE_PI_TOOLS_FILE. Each call is sent to
 //   Roadie as an `input` UI request titled ROADIE_TOOL_TITLE; Roadie runs the
-//   tool in the bot process and answers with the JSON result.
+//   tool in the bot process and answers with the JSON result. Host plugins' tools
+//   (`agent_tools`) take the same path; ROADIE_PI_AGENT_TOOLS_FILE lists them and
+//   is re-read before each agent run, as they can change per turn.
 // - Serves person-scoped remote MCP servers that speak the stateless
 //   2026-07-28 protocol revision with a small native client (./mcp-native.ts):
 //   their tools are registered under the same `mcp__<server>__<tool>` names
@@ -201,8 +203,8 @@ type ExtensionApi = {
   sendMessage?(message: { customType: string; content: string | Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>; display: boolean }, options?: { triggerTurn?: boolean }): void
 }
 
-function readToolSchemas(): ToolSchema[] {
-  const file = process.env['ROADIE_PI_TOOLS_FILE']
+function readToolSchemas(variable: 'ROADIE_PI_TOOLS_FILE' | 'ROADIE_PI_AGENT_TOOLS_FILE'): ToolSchema[] {
+  const file = process.env[variable]
   if (!file) return []
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8')) as ToolSchema[]
@@ -1130,6 +1132,64 @@ Treat the supplied history as source material for summarization. Return only the
   return undefined
 }
 
+/** Register a tool that runs in the bot process: the call goes to Roadie and its answer comes back. */
+function registerForwardedTool(pi: ExtensionApi, schema: ToolSchema): void {
+  pi.registerTool({
+    name: schema.name,
+    label: schema.name,
+    description: schema.description,
+    parameters: schema.parameters,
+    async execute(callId, params, _signal, _onUpdate, ctx) {
+      const answer = await ctx.ui.input(ROADIE_TOOL_TITLE, JSON.stringify({ tool: schema.name, callId, args: params }))
+      if (answer === undefined) throw new Error(`${schema.name} was cancelled`)
+      const result = JSON.parse(answer) as { output?: string; title?: string; error?: string; images?: Array<{ data: string; mimeType: string }> }
+      if (result.error) throw new Error(result.error)
+      return {
+        content: [
+          { type: 'text', text: result.output ?? '' },
+          ...(result.images ?? []).map(({ data, mimeType }) => ({ type: 'image' as const, data, mimeType })),
+        ],
+        details: { ...(result.title && { title: result.title }) },
+      }
+    },
+  })
+}
+
+/**
+ * Register this turn's plugin tools (`agent_tools`), re-read before each run.
+ * Tools cannot be unregistered, so one that is gone is registered again hidden.
+ * `registered` holds each tool's schema as JSON, or undefined while hidden.
+ */
+function syncAgentTools(pi: ExtensionApi, registered: Map<string, string | undefined>): void {
+  const schemas = readToolSchemas('ROADIE_PI_AGENT_TOOLS_FILE')
+  if (schemas.length === 0 && registered.size === 0) return
+  const others = new Set(pi.getAllTools().map((tool) => tool.name).filter((name) => !registered.has(name)))
+  for (const name of registered.keys()) {
+    if (registered.get(name) === undefined || schemas.some((schema) => schema.name === name)) continue
+    pi.registerTool({
+      name,
+      label: name,
+      description: 'Not available in this turn.',
+      parameters: { type: 'object', properties: {} },
+      exposure: 'hidden',
+      async execute() {
+        throw new Error(`${name} is not available in this turn`)
+      },
+    })
+    registered.set(name, undefined)
+  }
+  for (const schema of schemas) {
+    if (others.has(schema.name)) {
+      console.error(`[roadie-tools] skipped plugin tool ${schema.name}: Pi already has a tool with this name`)
+      continue
+    }
+    const json = JSON.stringify(schema)
+    if (registered.get(schema.name) === json) continue
+    registerForwardedTool(pi, schema)
+    registered.set(schema.name, json)
+  }
+}
+
 export default function roadieExtension(pi: ExtensionApi) {
   pi.on('session_before_compact', boundedCompaction)
   const toolNames = () => pi.getAllTools().map((tool) => tool.name)
@@ -1226,30 +1286,12 @@ export default function roadieExtension(pi: ExtensionApi) {
     },
   })
 
-  for (const schema of readToolSchemas()) {
-    pi.registerTool({
-      name: schema.name,
-      label: schema.name,
-      description: schema.description,
-      parameters: schema.parameters,
-      async execute(callId, params, _signal, _onUpdate, ctx) {
-        const answer = await ctx.ui.input(ROADIE_TOOL_TITLE, JSON.stringify({ tool: schema.name, callId, args: params }))
-        if (answer === undefined) throw new Error(`${schema.name} was cancelled`)
-        const result = JSON.parse(answer) as { output?: string; title?: string; error?: string; images?: Array<{ data: string; mimeType: string }> }
-        if (result.error) throw new Error(result.error)
-        return {
-          content: [
-            { type: 'text', text: result.output ?? '' },
-            ...(result.images ?? []).map(({ data, mimeType }) => ({ type: 'image' as const, data, mimeType })),
-          ],
-          details: { ...(result.title && { title: result.title }) },
-        }
-      },
-    })
-  }
+  for (const schema of readToolSchemas('ROADIE_PI_TOOLS_FILE')) registerForwardedTool(pi, schema)
+  const agentTools = new Map<string, string | undefined>()
 
   pi.on('before_agent_start', async (event) => {
     await syncMcpServers(pi, mcpServers, nativeServers, noNativeUrls)
+    syncAgentTools(pi, agentTools)
     const file = process.env['ROADIE_PI_SYSTEM_FILE']
     if (!file) return undefined
     let roadie = ''

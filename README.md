@@ -225,6 +225,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 | `link_identity` | async. Starts as `null` (not linked). Verify the sign-in token and record the link; return `{ linked: true }` or `{ linked: false, reason }`. The token is a secret: never log or store it | `{ actor, context, token: { access, refresh?, expires?, tokenEndpoint?, clientId?, revocationEndpoint? } }` |
 | `system_prompt_sections` | system prompt sections, in order | `{ sessionId }` |
 | `context_sections` | host context sections for a session start or turn | the context request |
+| `agent_tools` | async. Tools the agent can call this turn, see [Agent tools](#agent-tools) (plugin API 2) | the turn: `{ sessionId, directory, threadId?, channelId?, spaceId?, projectId?, contextId?, actor?, personId? }` |
 | `agent_providers` | providers and models offered to users (hide, rename, reorder) | `{ directory }` |
 | `agent_definitions` | agents offered to users and validated against | `{ directory }` |
 | `permission_rules` | a session's permission rules (`{ permission, pattern, action }`, last match wins) | `{ directory, phase }` |
@@ -248,6 +249,34 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 Plugins can also register a whole chat platform with `roadie.registerChatPlatform({ id, start })` — the same registry Discord and Slack go through — and run it with `--platform <id>`, alone or alongside the built-in platforms. See [docs/chat-platforms.md](docs/chat-platforms.md).
 
 Hosts that prefer external commands to code can use the flags `--channels-config`, `--prompt-config`, `--context-provider`, and [`--policy-provider`](docs/policy-provider.md). They supply the starting value that filters then refine.
+
+#### Agent tools
+
+The `agent_tools` filter gives the agent tools that run in the bot process, so they also work for an agent without a host shell. It needs plugin API version 2 (`roadie.apiVersion >= 2`); older versions ignore the filter.
+
+```js
+roadie.addFilter('agent_tools', async (tools, request) => [...tools, {
+  name: 'remember',
+  description: 'Save a note to your long-term memory.',
+  inputSchema: {                       // JSON Schema of the arguments
+    type: 'object',
+    properties: { note: { type: 'string' } },
+    required: ['note'],
+  },
+  sandboxSafe: true,                   // default false
+  async execute(args, context) {
+    await memory.append(context.contextId, args.note)
+    return 'Saved.'                    // text shown to the agent
+  },
+}])
+```
+
+- **Trusted context.** `request` and the `context` passed to `execute` have the same fields as the `context_sections` request, without `event`. In a thread, `channelId` is the parent channel. They come from the bot's state for the turn, never from the model's arguments. Without an authenticated chat speaker (a scheduled task, a CLI prompt, a host notice) there is no `actor` or `personId`.
+- **Per turn.** The filter runs for every prompt, so the list can depend on who is speaking. A message steered into a running turn keeps that turn's tools and context. Subagents get the tools for the parent turn's speaker, with their own `sessionId`. If the filters take longer than 15 seconds, the turn runs without plugin tools.
+- **Names** match `^[a-z][a-z0-9_]{0,39}$` and must not be the name of a built-in tool, start with `roadie_` or `mcp__`, or repeat another plugin tool's name (the first one wins). A bad definition is logged and skipped.
+- **Errors.** Arguments are validated against `inputSchema` first (JSON Schema 2020-12, or draft-07 when `$schema` says so; `format` is not checked). A thrown error reaches the agent as a tool error with its message but no stack trace, so keep secrets out of error messages. A call fails after 60 seconds, but Roadie cannot stop the work `execute` started.
+- **Permissions.** Normal rules apply under the tool's own name, for example `remember:allow` in a channel that denies everything else. As with other tools, an argument named `path` or `file_path` that points outside the session directory also needs `external_directory`.
+- **`sandboxSafe`** says that a sandboxed session may call the tool. Set it to `true` only if the tool cannot be used to get around the sandbox. Sandboxed sessions do not exist yet, so the flag currently has no effect.
 
 #### Discord channel topics
 

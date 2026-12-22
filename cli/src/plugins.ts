@@ -9,6 +9,7 @@
 //
 //   export function register(roadie) {
 //     roadie.addFilter('context_sections', async (sections, request) => [...sections, ...])
+//     roadie.addFilter('agent_tools', async (tools, request) => [...tools, { name, description, inputSchema, execute }])
 //     roadie.addAction('session_idle', ({ sessionId }) => { ... })
 //     roadie.registerChatPlatform({ id: 'host-chat', start: async () => ({ stop: async () => {} }) })
 //   }
@@ -33,7 +34,8 @@ import { getRoadieEnv } from './config.js'
 
 const logger = createLogger(LogPrefix.CLI)
 
-export const PLUGIN_API_VERSION = 1
+/** 2 added the `agent_tools` filter. */
+export const PLUGIN_API_VERSION = 2
 
 export type RoadiePluginApi = {
   apiVersion: number

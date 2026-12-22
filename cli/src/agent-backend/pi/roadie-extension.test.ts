@@ -61,6 +61,41 @@ test('forwarded Roadie tools turn image results into Pi image content', async ()
   }
 })
 
+test('plugin tools are re-read before each run: added, hidden when gone, never replacing another tool', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-pi-agent-tools-'))
+  const file = path.join(directory, 'agent-tools.json')
+  vi.stubEnv('ROADIE_PI_AGENT_TOOLS_FILE', file)
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    type Tool = Parameters<Parameters<typeof roadieExtension>[0]['registerTool']>[0]
+    const tools = new Map<string, Tool>([['other_extension', { name: 'other_extension' } as Tool]])
+    const starts: Array<(event: { systemPrompt: string }) => Promise<unknown>> = []
+    roadieExtension({
+      on: (name: string, handler: (typeof starts)[number]) => { if (name === 'before_agent_start') starts.push(handler) },
+      registerTool: (tool: Tool) => tools.set(tool.name, tool),
+      getAllTools: () => [...tools.values()],
+    } as unknown as Parameters<typeof roadieExtension>[0])
+    const run = async (...names: string[]) => {
+      fs.writeFileSync(file, JSON.stringify(names.map((name) => ({ name, description: `${name} tool`, parameters: { type: 'object' } }))))
+      for (const start of starts) await start({ systemPrompt: '' })
+    }
+    await run('remember', 'other_extension')
+    expect(tools.get('remember')).toMatchObject({ description: 'remember tool', parameters: { type: 'object' } })
+    expect(tools.get('other_extension')).toEqual({ name: 'other_extension' })
+    const input = vi.fn(async () => JSON.stringify({ error: 'remember failed: disk full' }))
+    await expect(tools.get('remember')!.execute('call-1', { note: 'x' }, undefined, undefined, { cwd: directory, ui: { input, confirm: async () => true } })).rejects.toThrow('remember failed: disk full')
+    expect(input).toHaveBeenCalledWith(ROADIE_TOOL_TITLE, JSON.stringify({ tool: 'remember', callId: 'call-1', args: { note: 'x' } }))
+    await run()
+    expect(tools.get('remember')?.exposure).toBe('hidden')
+    await run('remember')
+    expect(tools.get('remember')?.exposure).toBeUndefined()
+  } finally {
+    errors.mockRestore()
+    vi.unstubAllEnvs()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 describe('shared Pi spill hints', () => {
   type Content = Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>
   type Event = { toolName: string; toolCallId: string; input: Record<string, unknown>; content: Content; isError: boolean }

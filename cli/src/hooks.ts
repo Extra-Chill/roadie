@@ -17,6 +17,7 @@ import type { AgentBackendProvider, AgentDefinition, AgentPermissionRule, AgentP
 import type { AgentChildSessionStatus } from './agent-backend/events.js'
 import type { PermissionRulesContext } from './permission-policy.js'
 import type { ChannelPolicy } from './channel-policy.js'
+import type { AgentTool, AgentToolRequest } from './agent-tools.js'
 import type { ContextRequest, ContextSection } from './context-provider.js'
 import type { IdentityActor, IdentityContext, PersonLookup } from './identity.js'
 import type { PromptSection } from './prompt-config.js'
@@ -64,6 +65,11 @@ export interface RoadieFilters {
   system_prompt_sections: [PromptSection[], { sessionId?: string }]
   /** Host context (memory) for a session start or a turn. */
   context_sections: [ContextSection[], ContextRequest]
+  /**
+   * Tools the agent can call this turn, run in the bot process. Resolved per
+   * turn; a bad definition is logged and skipped (./agent-tools.ts).
+   */
+  agent_tools: [AgentTool[], AgentToolRequest]
   /** Providers and models offered to users (e.g. hide or rename models). */
   agent_providers: [AgentProviderCatalog, { directory?: string }]
   /** Agents offered to users and validated against. */

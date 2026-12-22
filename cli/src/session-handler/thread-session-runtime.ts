@@ -189,7 +189,7 @@ import { TypingKeepalive } from './typing-keepalive.js'
 import { ToolCallWatchdog, formatElapsed, readToolCallWatchdogConfig } from './tool-call-watchdog.js'
 import { InteractiveUi } from './interactive-ui.js'
 import { MessageQueue } from './message-queue.js'
-import { compactionDroppedSpeakerContext, resolveTurnContext, resolveTurnSystemPrompt } from './turn-context.js'
+import { compactionDroppedSpeakerContext, resolveTurnContext, resolveTurnSystemPrompt, turnToolRequest } from './turn-context.js'
 import { conversationJudgeInstruction, isConversationJudgeSkip } from './conversation-judge.js'
 import { releaseCurrentThreadIngress, waitForCurrentThreadIngress } from './thread-ingress.js'
 import type { RuntimeOptions } from './runtime-registry.js'
@@ -3172,6 +3172,7 @@ export class ThreadSessionRuntime {
         ...(resolvedAgent ? { agent: resolvedAgent } : {}),
         ...(modelField ? { model: { providerId: modelField.providerID, modelId: modelField.modelID } } : {}),
         ...(variantField.variant ? { variant: variantField.variant } : {}),
+        toolRequest: this.turnToolRequest(session.id, input),
         ...(input.noReply ? { noReply: true } : {}),
       })
       if (promptResult instanceof Error) {
@@ -3905,6 +3906,7 @@ export class ThreadSessionRuntime {
           agent: earlyAgentPreference,
           model: { providerId: earlyModelParam.providerID, modelId: earlyModelParam.modelID },
           ...(variantField.variant ? { variant: variantField.variant } : {}),
+          toolRequest: this.turnToolRequest(session.id, input),
         },
         { signal: commandSignal },
       )
@@ -3986,6 +3988,7 @@ export class ThreadSessionRuntime {
       model: { providerId: earlyModelParam.providerID, modelId: earlyModelParam.modelID },
       agent: earlyAgentPreference,
       ...(variantField.variant ? { variant: variantField.variant } : {}),
+      toolRequest: this.turnToolRequest(session.id, input),
     })
 
     if (promptResponse instanceof Error) {
@@ -4032,6 +4035,18 @@ export class ThreadSessionRuntime {
       setLastSpeakerKey: (key) => {
         this.lastContextSpeakerKey = key
       },
+    })
+  }
+
+  private turnToolRequest(sessionId: string, input: IngressInput | QueuedMessage) {
+    return turnToolRequest({
+      sessionId,
+      input,
+      chat: this.chat,
+      threadId: this.thread.id,
+      runtimeThreadId: this.threadId,
+      channelId: this.channelId,
+      directory: this.sdkDirectory,
     })
   }
 
