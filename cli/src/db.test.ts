@@ -309,6 +309,118 @@ describe('getDb', () => {
     expect(await getSessionForkOrigin('ses_fork_origin')).toEqual({ sourceSessionId: 'ses_src', sourceThreadId: 'thread_src' })
   })
 
+  test('adds columns schema.sql gained since an existing database was created', async () => {
+    await closeDb()
+
+    const previousDbUrl = process.env['ROADIE_DB_URL']
+    const dbPath = path.join(testDbDir, `test-db-old-columns-${crypto.randomUUID().slice(0, 8)}.db`)
+
+    try {
+      // Shapes from a database last written before guild_id, parent_session_id
+      // and updated_at existed. part_messages references thread_sessions with
+      // ON DELETE CASCADE, so rebuilding thread_sessions must not delete it.
+      const client = createClient({ url: `file:${dbPath}` })
+      await client.execute(`
+        CREATE TABLE channel_directories (
+          channel_id text PRIMARY KEY,
+          directory text NOT NULL,
+          channel_type text NOT NULL,
+          created_at datetime DEFAULT CURRENT_TIMESTAMP
+        )
+      `)
+      await client.execute(`
+        CREATE TABLE thread_sessions (
+          thread_id text PRIMARY KEY,
+          session_id text NOT NULL,
+          last_synced_name text,
+          created_at datetime DEFAULT CURRENT_TIMESTAMP
+        )
+      `)
+      await client.execute(`
+        CREATE TABLE part_messages (
+          part_id text PRIMARY KEY,
+          message_id text NOT NULL,
+          thread_id text NOT NULL,
+          created_at datetime DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT fk_part_messages_thread_id_thread_sessions_thread_id_fk
+            FOREIGN KEY (thread_id) REFERENCES thread_sessions(thread_id) ON UPDATE CASCADE ON DELETE CASCADE
+        )
+      `)
+      await client.execute(`
+        INSERT INTO channel_directories (channel_id, directory, channel_type)
+        VALUES ('chan-old', '/srv/project', 'text')
+      `)
+      await client.execute(`
+        INSERT INTO thread_sessions (thread_id, session_id, last_synced_name, created_at)
+        VALUES
+          ('thr-old-1', 'ses-old-1', 'first', '2026-05-01 10:00:00'),
+          ('thr-old-2', 'ses-old-2', NULL, '2026-05-02 10:00:00')
+      `)
+      await client.execute(`
+        INSERT INTO part_messages (part_id, message_id, thread_id)
+        VALUES ('part-old', 'msg-old', 'thr-old-1')
+      `)
+      client.close()
+
+      process.env['ROADIE_DB_URL'] = `file:${dbPath}`
+      const db = await getDb()
+
+      const columnsOf = async (table: string) =>
+        (await db.all<{ name: string }>(`PRAGMA table_info(${table})`)).map((row) => row.name)
+      expect(await columnsOf('channel_directories')).toContain('guild_id')
+      expect(await columnsOf('thread_sessions')).toEqual(
+        expect.arrayContaining(['parent_session_id', 'updated_at']),
+      )
+
+      // The relational queries that failed with "no such column: d0.guild_id"
+      // and "no such column: d0.parent_session_id".
+      expect(await getChannelDirectory('chan-old')).toEqual({ directory: '/srv/project' })
+      expect(await db.query.channel_directories.findMany()).toMatchObject([
+        { channel_id: 'chan-old', directory: '/srv/project', guild_id: null },
+      ])
+      expect(await getThreadSession('thr-old-1')).toBe('ses-old-1')
+      expect(
+        await db.query.thread_sessions.findMany({
+          columns: { thread_id: true, session_id: true, last_synced_name: true, parent_session_id: true },
+          orderBy: { thread_id: 'asc' },
+        }),
+      ).toEqual([
+        { thread_id: 'thr-old-1', session_id: 'ses-old-1', last_synced_name: 'first', parent_session_id: null },
+        { thread_id: 'thr-old-2', session_id: 'ses-old-2', last_synced_name: null, parent_session_id: null },
+      ])
+      expect(await db.query.part_messages.findMany({ columns: { part_id: true } })).toEqual([
+        { part_id: 'part-old' },
+      ])
+
+      // New writes work against the upgraded tables.
+      await setThreadSession('thr-old-2', 'ses-new-2')
+      expect(await getThreadSession('thr-old-2')).toBe('ses-new-2')
+      await setChannelDirectory({ channelId: 'chan-old', directory: '/srv/project', channelType: 'text', guildId: 'guild-1' })
+      expect(await db.query.channel_directories.findFirst({ where: { channel_id: 'chan-old' } })).toMatchObject({
+        guild_id: 'guild-1',
+      })
+
+      // Idempotent: reopening the upgraded database changes nothing.
+      await closeDb()
+      const reopened = await getDb()
+      expect(await reopened.query.thread_sessions.findMany({ columns: { thread_id: true } })).toHaveLength(2)
+    } finally {
+      await closeDb()
+      if (previousDbUrl === undefined) {
+        delete process.env['ROADIE_DB_URL']
+      } else {
+        process.env['ROADIE_DB_URL'] = previousDbUrl
+      }
+      for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try {
+          fs.unlinkSync(file)
+        } catch {
+          // Test cleanup best effort.
+        }
+      }
+    }
+  })
+
   test('removes part_messages rows whose thread_sessions parent is gone', async () => {
     await closeDb()
 
