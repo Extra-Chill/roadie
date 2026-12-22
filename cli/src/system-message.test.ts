@@ -7,12 +7,8 @@ import { afterEach, describe, expect, test } from 'vitest'
 import {
   copySessionSystemPrompt,
   deleteSessionSystemPrompt,
-  isSystemPromptForSession,
-  systemPromptNamesOtherSession,
   resolveSessionSystemPrompt,
-  systemPromptHasParentSession,
   getPromptContext,
-  getPersonMcpScopeLine,
   getSystemMessage,
   getSessionSystemPromptPath,
   ROADIE_SYSTEM_PROMPT_MARKER,
@@ -157,23 +153,14 @@ describe('system-message', () => {
     if (forkSystem instanceof Error) throw forkSystem
     expect(copied).toBe(true)
     expect(forkSystem).toBe(firstTurn)
-    expect(isSystemPromptForSession({ system: forkSystem, sessionId: sourceSessionId })).toBe(true)
-    expect(isSystemPromptForSession({ system: forkSystem, sessionId: forkSessionId })).toBe(false)
-    expect(systemPromptNamesOtherSession({ system: forkSystem, sessionId: forkSessionId })).toBe(true)
-    expect(systemPromptNamesOtherSession({ system: forkSystem, sessionId: sourceSessionId })).toBe(false)
+    // The source session itself needs no reminder.
+    expect(getPromptContext({ sessionId: sourceSessionId, threadId: 'thread_source', systemPrompt: forkSystem })).toBe('')
     // A parent set after the first turn is missing from the pinned prompt.
-    expect(systemPromptHasParentSession({ system: forkSystem, parentSessionId: 'ses_parent_added_later' })).toBe(false)
-    expect(
-      systemPromptHasParentSession({
-        system: getSystemMessage({ sessionId: 'ses_child', parentSessionId: 'ses_parent' }),
-        parentSessionId: 'ses_parent',
-      }),
-    ).toBe(true)
     expect(
       getPromptContext({
         sessionId: forkSessionId,
         threadId: 'thread_fork',
-        systemPromptFromSourceSession: true,
+        systemPrompt: forkSystem,
         forkOrigin: { sourceSessionId, sourceThreadId: 'thread_source' },
         parentSessionId: 'ses_parent_added_later',
       }),
@@ -200,20 +187,33 @@ describe('system-message', () => {
   // session looked forked.
   test('does not call a session forked when the prompt has no session ID line', () => {
     const managedSystem = 'You are a managed agent.\nNo identity lines here.'
-    expect(systemPromptNamesOtherSession({ system: managedSystem, sessionId: 'ses_any' })).toBe(false)
     const context = getPromptContext({
       sessionId: 'ses_any',
       threadId: 'thread_any',
-      systemPromptFromSourceSession: systemPromptNamesOtherSession({ system: managedSystem, sessionId: 'ses_any' }),
+      systemPrompt: managedSystem,
     })
     expect(context).not.toContain('forked')
-    expect(context).toContain('Your current session ID is: ses_any')
+    expect(context).toContain('Your current session ID is: ses_any\nYour current Discord thread ID is: thread_any\n')
   })
 
-  test('names the agent backend running the session in the turn reminder', () => {
-    const context = getPromptContext({ sessionId: 'ses_pi', backend: 'Pi', threadId: 'thread_pi' })
-    expect(context).toContain('Your current session ID is: ses_pi\nYour agent backend is: Pi\n')
-    expect(context).not.toContain('OpenCode')
+  test.each(['discord', 'slack'])('an ordinary %s turn has no reminder; the prompt names the IDs and backend', (platform) => {
+    const ids = { platform, sessionId: 'ses_pi', threadId: 'thread_pi' }
+    const systemPrompt = getSystemMessage({ ...ids, backend: 'Pi', parentSessionId: 'ses_parent' })
+    expect(systemPrompt).toContain('Your current session ID is: ses_pi\nYour agent backend is: Pi\n')
+    const context = getPromptContext({
+      ...ids, systemPrompt, parentSessionId: 'ses_parent', username: 'Tommy', personMcpScope: '', personMcpMissing: [], personMcpReconnect: [],
+    })
+    expect(context).toContain('name="Tommy"')
+    expect(context).not.toContain('<system-reminder>')
+  })
+
+  test('decides session and thread IDs separately, matching whole IDs', () => {
+    const systemPrompt = getSystemMessage({ platform: 'slack', sessionId: 'ses_1', threadId: 'C1:22' })
+    expect(getPromptContext({ platform: 'slack', sessionId: 'ses_1', threadId: 'C1:2', systemPrompt }))
+      .toBe('<system-reminder>\nYour current Slack thread ID is: C1:2\n</system-reminder>\n')
+    const fork = getPromptContext({ platform: 'slack', sessionId: 'ses_2', threadId: 'C1:3', systemPrompt })
+    expect(fork).toContain('Your current session ID is: ses_2\nYour current Slack thread ID is: C1:3\nThis session was forked.')
+    expect(fork).toContain('belong to the source session')
   })
 
   test('a late message carries its send time and how long it waited', () => {
@@ -235,7 +235,7 @@ describe('system-message', () => {
     const context = getPromptContext({
       sessionId: 'ses_fork',
       threadId: 'thread_fork',
-      systemPromptFromSourceSession: false,
+      systemPrompt: getSystemMessage({ sessionId: 'ses_fork', threadId: 'thread_fork' }),
       forkOrigin: { sourceSessionId: 'ses_source', sourceThreadId: 'thread_source' },
     })
     expect(context).toContain('This session was forked from thread thread_source (session ses_source); earlier history came from that thread, which continues independently.')
@@ -690,25 +690,18 @@ describe('system-message', () => {
   })
 })
 
-describe('person-scoped MCP turn note (issue #458)', () => {
-  test('names the speaker scope, or says there is none', () => {
-    const own = getPromptContext({ userId: '1', username: 'a', personMcpScope: 'rpm_0123456789ab' })
-    expect(own).toContain('only mcp__rpm_0123456789ab_*')
-    const none = getPromptContext({ userId: '1', username: 'a', personMcpScope: '' })
-    expect(none).toContain(getPersonMcpScopeLine(''))
-    expect(none).toContain('Use tools outside the person-scoped MCP namespace (mcp__rpm_*) this turn')
-    expect(getPromptContext({ userId: '1', username: 'a' })).not.toContain('Person-scoped MCP')
+describe('person-scoped MCP turn note (issues #458, #525, #571)', () => {
+  test('names the speaker scope only when one is registered', () => {
+    expect(getPromptContext({ personMcpScope: 'rpm_0123456789ab' }))
+      .toBe("<system-reminder>\nFor person-scoped MCP tools this turn, use only mcp__rpm_0123456789ab_* (the current speaker's own accounts).\n</system-reminder>\n")
+    expect(getPromptContext({ personMcpScope: '' })).toBe('')
+    expect(getPromptContext({})).toBe('')
   })
 
-  test('with no registered server, says none and points a missing credential at /connect (issue #525)', () => {
-    const missing = getPromptContext({ userId: '1', username: 'a', personMcpScope: '', personMcpMissing: ['extrachill'] })
-    expect(missing).toContain(getPersonMcpScopeLine(''))
-    expect(missing).toContain('run /connect and connect extrachill')
-    expect(missing).not.toContain('only mcp__rpm_')
-    expect(getPersonMcpScopeLine('')).not.toContain('/connect')
-    // A registered scope is named; missing servers alone do not add /connect.
-    const own = getPromptContext({ userId: '1', username: 'a', personMcpScope: 'rpm_0123456789ab', personMcpMissing: [] })
-    expect(own).toContain('only mcp__rpm_0123456789ab_*')
-    expect(own).not.toContain('/connect')
+  test('points missing and expired credentials at /connect, one line each', () => {
+    expect(getPromptContext({ personMcpScope: '', personMcpMissing: ['wiki', 'mail'] }))
+      .toBe('<system-reminder>\nIf the request needs wiki, mail, ask the current speaker to run /connect first.\n</system-reminder>\n')
+    expect(getPromptContext({ personMcpScope: '', personMcpReconnect: ['wiki'] }))
+      .toBe("<system-reminder>\nThe current speaker's wiki connection has expired. If the request needs it, ask them to run /connect and reconnect first.\n</system-reminder>\n")
   })
 })

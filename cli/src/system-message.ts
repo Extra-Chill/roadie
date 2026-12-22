@@ -12,7 +12,6 @@
 // per-turn synthetic context. session.command has no `system` field, so the
 // context-awareness plugin copies the pinned file onto command user messages.
 
-import { PERSON_MCP_PREFIX } from './person-mcp-name.js'
 import { applyFilters } from './hooks.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -182,58 +181,14 @@ export async function copySessionSystemPrompt({
   return true
 }
 
-// Backend-neutral: the per-turn reminder names the backend.
+// getPromptContext looks for these exact lines in the pinned prompt.
 const SESSION_ID_LINE_PREFIX = 'Your current session ID is: '
 const PARENT_SESSION_ID_LINE_PREFIX = 'Your parent session ID is: '
-const SESSION_ID_LINE_PREFIXES = [SESSION_ID_LINE_PREFIX]
-const PARENT_SESSION_ID_LINE_PREFIXES = [PARENT_SESSION_ID_LINE_PREFIX]
-
-function sessionIdFromLine(line: string, prefixes: string[]): string | undefined {
-  const prefix = prefixes.find((candidate) => line.startsWith(candidate))
-  return prefix ? line.slice(prefix.length) : undefined
-}
+const DISCORD_THREAD_ID_LINE_PREFIX = 'Your current Discord thread ID is: '
+const SLACK_THREAD_ID_LINE_PREFIX = 'Roadie thread: '
 
 function getParentSessionInstructions(parentSessionId: string) {
   return `${PARENT_SESSION_ID_LINE_PREFIX}${parentSessionId}\nYou can send a message back to the parent session with:\nroadie send --session ${parentSessionId} --prompt 'your update here' --agent <current_agent>\nMessage the parent session only when the user explicitly asks you to.`
-}
-
-/** True when the pinned system prompt already names this parent session. */
-export function systemPromptHasParentSession({
-  system,
-  parentSessionId,
-}: {
-  system: string
-  parentSessionId: string
-}) {
-  return system.split('\n').some((line) => sessionIdFromLine(line, PARENT_SESSION_ID_LINE_PREFIXES) === parentSessionId)
-}
-
-/** False when a fork reuses the source session's pinned system prompt. */
-export function isSystemPromptForSession({
-  system,
-  sessionId,
-}: {
-  system: string
-  sessionId: string
-}) {
-  return system.split('\n').some((line) => sessionIdFromLine(line, SESSION_ID_LINE_PREFIXES) === sessionId)
-}
-
-/**
- * True when the pinned system prompt names a session ID other than this one.
- * Prompts without a session line (managed prompt configs) name no session.
- */
-export function systemPromptNamesOtherSession({
-  system,
-  sessionId,
-}: {
-  system: string
-  sessionId: string
-}) {
-  return system.split('\n').some((line) => {
-    const named = sessionIdFromLine(line, SESSION_ID_LINE_PREFIXES)
-    return named !== undefined && named !== sessionId
-  })
 }
 
 /** Where a forked session came from, persisted when the fork is created. */
@@ -425,7 +380,7 @@ function formatQueuedFor(sentAt: string | undefined, now: number): string | unde
 export function getPromptContext({
   platform = 'discord',
   sessionId,
-  backend,
+  systemPrompt = '',
   threadId,
   username,
   userId,
@@ -438,7 +393,6 @@ export function getPromptContext({
   workingDirectory,
   currentAgent,
   workingDirectoryChanged,
-  systemPromptFromSourceSession,
   parentSessionId,
   forkOrigin,
   personMcpScope,
@@ -447,19 +401,16 @@ export function getPromptContext({
 }: {
   platform?: string
   sessionId?: string
-  /** Person-scoped MCP scope usable this turn ('' = none, undefined = say nothing). */
+  /** The speaker's person-scoped MCP scope registered this turn, if any. */
   personMcpScope?: string
   /** The speaker's person-scoped MCP servers whose connection expired. */
   personMcpReconnect?: readonly string[]
   /** The speaker's person-scoped MCP servers with no stored credential (none registered). */
   personMcpMissing?: readonly string[]
-  /** Display name of the agent backend running this session (e.g. "Pi"). */
-  backend?: string
+  /** The session's pinned system prompt; IDs it already names are not repeated. */
+  systemPrompt?: string
   threadId?: string
-  /** Set only when the pinned system prompt does not name this parent yet. */
   parentSessionId?: string
-  /** The pinned system prompt names a different session, so its IDs are stale. */
-  systemPromptFromSourceSession?: boolean
   /** Persisted origin of a forked session; shown on every turn. */
   forkOrigin?: ForkOrigin
   username?: string
@@ -496,23 +447,35 @@ export function getPromptContext({
       ? [` thread-name="${escapePromptAttribute(threadName)}"`]
       : []),
   ].join('')
+  const pinnedLines = systemPrompt.split('\n')
+  const namesSession = pinnedLines.includes(`${SESSION_ID_LINE_PREFIX}${sessionId}`)
+  // A fork reuses the source session's prompt. Managed prompts may name no session.
+  const namesOtherSession = !namesSession && pinnedLines.some((line) => line.startsWith(SESSION_ID_LINE_PREFIX))
+  const namesThread = [DISCORD_THREAD_ID_LINE_PREFIX, SLACK_THREAD_ID_LINE_PREFIX]
+    .some((prefix) => pinnedLines.includes(`${prefix}${threadId}`))
   const identityLines = [
-    ...(sessionId
-      ? [`${SESSION_ID_LINE_PREFIX}${sessionId}`]
-      : []),
-    ...(backend ? [`Your agent backend is: ${backend}`] : []),
-    ...(threadId
-      ? [`Your current ${platform === 'discord' ? 'Discord' : 'Slack'} thread ID is: ${threadId}`]
+    ...(sessionId && !namesSession ? [`${SESSION_ID_LINE_PREFIX}${sessionId}`] : []),
+    ...(threadId && !namesThread
+      ? [`${platform === 'discord' ? DISCORD_THREAD_ID_LINE_PREFIX : 'Your current Slack thread ID is: '}${threadId}`]
       : []),
     ...(forkOrigin ? [getForkOriginNotice(forkOrigin)] : []),
-    ...(systemPromptFromSourceSession && (sessionId || threadId)
+    ...(namesOtherSession && sessionId
       ? [
           `${forkOrigin ? '' : 'This session was forked. '}The session ID and thread ID in the system prompt belong to the source session. Use only the current IDs shown above in every roadie command (--session, --parent-session, --thread, session archive).`,
         ]
       : []),
-    ...(parentSessionId ? [getParentSessionInstructions(parentSessionId)] : []),
-    ...(personMcpScope === undefined ? [] : [getPersonMcpScopeLine(personMcpScope, personMcpMissing)]),
-    ...(personMcpReconnect?.length ? [getPersonMcpReconnectLine(personMcpReconnect)] : []),
+    ...(parentSessionId && !pinnedLines.includes(`${PARENT_SESSION_ID_LINE_PREFIX}${parentSessionId}`)
+      ? [getParentSessionInstructions(parentSessionId)]
+      : []),
+    ...(personMcpScope
+      ? [`For person-scoped MCP tools this turn, use only mcp__${personMcpScope}_* (the current speaker's own accounts).`]
+      : []),
+    ...(personMcpMissing?.length
+      ? [`If the request needs ${personMcpMissing.join(', ')}, ask the current speaker to run /connect first.`]
+      : []),
+    ...(personMcpReconnect?.length
+      ? [`The current speaker's ${personMcpReconnect.join(', ')} connection has expired. If the request needs it, ask them to run /connect and reconnect first.`]
+      : []),
   ]
   const identityReminder = identityLines.length > 0
     ? `<system-reminder>\n${identityLines.join('\n')}\n</system-reminder>`
@@ -544,33 +507,6 @@ ${escapePromptText(repliedMessage.text)}
   return `${sections.join('\n\n')}\n`
 }
 
-/**
- * Per-turn note on person-scoped MCP tools (`mcp__rpm_<hash>_<server>__…`).
- * Each belongs to the person who connected it and is denied on anyone else's
- * turn, so name the speaker's own scope (issue #458). The scope is only named
- * when one of its servers was registered this turn (issue #525); `missing`
- * lists the speaker's servers skipped for lack of a stored credential.
- */
-export function getPersonMcpScopeLine(scope: string, missing: readonly string[] = []): string {
-  if (!scope) {
-    const none = `Use tools outside the person-scoped MCP namespace (mcp__${PERSON_MCP_PREFIX}*) this turn, or ask the account owner to send the request. Person-scoped MCP tools require an account connected by the current speaker.`
-    if (missing.length === 0) return none
-    const list = missing.join(', ')
-    return `${none} If the request needs ${list}, tell the current speaker to run /connect and connect ${list}, then ask again.`
-  }
-  return `For person-scoped MCP tools (mcp__${PERSON_MCP_PREFIX}*) this turn, use only mcp__${scope}_* (the current speaker's own connected accounts).`
-}
-
-/**
- * Per-turn note when the speaker's connection to a person-scoped MCP server
- * expired (the server refused the stored credential). Its tools only answer
- * with this, so the agent should tell the person instead of guessing.
- */
-export function getPersonMcpReconnectLine(servers: readonly string[]): string {
-  const list = servers.join(', ')
-  return `The current speaker's ${list} connection has expired. Use those tools once the speaker reconnects. If the request needs ${servers.length === 1 ? 'it' : 'them'}, tell the speaker plainly to run /connect and reconnect ${list}, then ask again.`
-}
-
 type SystemPromptSection = PromptSection
 
 export function getSystemMessage({
@@ -585,6 +521,7 @@ export function getSystemMessage({
   parentSessionId,
   scheduledTask,
   modelCatalog,
+  backend,
 }: {
   platform?: string
   sessionId: string
@@ -610,7 +547,10 @@ export function getSystemMessage({
    */
   scheduledTask?: ScheduledTaskSystemContext
   modelCatalog?: PoolCatalog
+  /** Display name of the agent backend running this session (e.g. "Pi"). */
+  backend?: string
 }) {
+  const sessionLines = `${SESSION_ID_LINE_PREFIX}${sessionId}${backend ? `\nYour agent backend is: ${backend}` : ''}`
   // Session start reads the live catalog (local or remote) through sessionPoolCatalog().
   const rotationsSection: SystemPromptSection = { id: 'model-rotations', text: renderModelRotations(modelCatalog) }
   const commandsSection: SystemPromptSection = { id: 'commands', text: `
@@ -646,7 +586,7 @@ Agent shells supply the current session and platform through the environment. Re
   if (platform === 'slack') {
     const sections: SystemPromptSection[] = [
       { id: 'chat-output', text: 'The user is reading your messages in Slack through Roadie. Use concise Markdown; Roadie converts it to native Slack formatting. Include original source links in your answers. Write times for the user as chat timestamps: `<t:UNIX_SECONDS:f>` (date and time), `<t:UNIX_SECONDS:t>` (time) or `<t:UNIX_SECONDS:R>` (relative). Chat renders them in each reader\'s own timezone. Keep UTC ISO for tool arguments.' },
-      { id: 'session', text: `${SESSION_ID_LINE_PREFIX}${sessionId}\nSlack workspace: ${guildId ?? ''}\nSlack channel: ${channelId ?? ''}\nRoadie thread: ${threadId ?? ''}${parentSessionId ? `\n${getParentSessionInstructions(parentSessionId)}` : ''}` },
+      { id: 'session', text: `\n${sessionLines}\nSlack workspace: ${guildId ?? ''}\nSlack channel: ${channelId ?? ''}\n${SLACK_THREAD_ID_LINE_PREFIX}${threadId ?? ''}${parentSessionId ? `\n${getParentSessionInstructions(parentSessionId)}` : ''}\n` },
       { id: 'identity', text: 'The current speaker is supplied in <chat-user platform="slack" ... /> metadata. Mention Slack users by <@USER_ID>. Tool processes receive ROADIE_ACTOR_PLATFORM, ROADIE_ACTOR_ID and ROADIE_PERSON_ID; authority comes from the host identity and permission policy.' },
       { id: 'interaction', text: 'For questions use question. For quick choices use roadie_action_buttons. Put the complete user-visible explanation in the required message argument for roadie_action_buttons and call that tool last. Roadie renders native Slack selects, buttons and modals.' },
       commandsSection,
@@ -689,7 +629,7 @@ Write times for the user as chat timestamps: \`<t:UNIX_SECONDS:f>\` (date and ti
     { id: 'session', text: `
 ## session
 
-${SESSION_ID_LINE_PREFIX}${sessionId}${channelId ? `\nYour current Discord channel ID is: ${channelId}` : ''}${threadId ? `\nYour current Discord thread ID is: ${threadId}` : ''}${guildId ? `\nYour current Discord guild ID is: ${guildId}` : ''}${parentSessionContext}
+${sessionLines}${channelId ? `\nYour current Discord channel ID is: ${channelId}` : ''}${threadId ? `\n${DISCORD_THREAD_ID_LINE_PREFIX}${threadId}` : ''}${guildId ? `\nYour current Discord guild ID is: ${guildId}` : ''}${parentSessionContext}
 
 Per-turn Discord metadata like the current user, current agent, and Discord thread title is delivered in synthetic user message parts.
 ` },

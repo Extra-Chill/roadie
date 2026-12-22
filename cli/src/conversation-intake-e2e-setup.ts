@@ -354,6 +354,10 @@ export function setupConversationIntakeSuite(platform: Platform) {
         ),
       ),
     )
+    // The pinned prompt already names this session and thread.
+    const recorded = JSON.stringify((await history()).find((entry) => JSON.stringify(entry.parts).includes('CONTEXT_COMMAND_NOTE')))
+    expect(recorded).toContain('charlie')
+    expect(recorded).not.toContain('<system-reminder>')
     expect((await threadMessages()).filter(answer)).toHaveLength(before)
     await sendThread(actors.outsider, `<@${botId}> INTAKE_ANSWER outsider`) // Audience/eligibility gate.
     await new Promise((resolve) => setTimeout(resolve, 200))
