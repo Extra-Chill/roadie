@@ -34,7 +34,7 @@ import * as threadState from './thread-runtime-state.js'
 import type { QueuedMessage } from './thread-runtime-state.js'
 import type { AgentBackend, AgentBackendEvent, AgentBackendGetter } from '../agent-backend/types.js'
 import type { AgentFormRequest } from '../agent-backend/events.js'
-import { agentBackendLabel, getAgentBackendProvider, isRetiredSession } from '../agent-backend/registry.js'
+import { getAgentBackendProvider, isRetiredSession } from '../agent-backend/registry.js'
 import { seedFromRetiredSession } from './retired-session-seed.js'
 import { registerSpeakerMcpServers, speakerMcpTurn } from '../person-mcp.js'
 import { applicationDirectory } from '../channel-policy.js'
@@ -131,13 +131,13 @@ import {
 } from './model-utils.js'
 import {
   getPromptContext,
-  systemPromptNamesOtherSession,
-  systemPromptHasParentSession,
+  readSessionSystemPrompt,
   type AgentInfo,
   type WorkingDirectoryInfo,
   type ScheduledTaskSystemContext,
 } from '../system-message.js'
 import { countSystemPromptDiffLines } from '../cache-rewrite.js'
+import { getDataDir } from '../config.js'
 import { store } from '../store.js'
 import { resolveValidatedAgentPreference } from './agent-utils.js'
 import {
@@ -2908,14 +2908,12 @@ export class ThreadSessionRuntime {
             return
           }
           const previous = history.findLast((entry) => entry.message.role === 'user')?.message
-          const context = getPromptContext({
-            platform: this.chat.platform, sessionId: existingSessionId, backend: agentBackendLabel(), threadId: this.threadId,
-            username: input.username, userId: input.userId, sourceMessageId: input.sourceMessageId,
-            sourceMessageTimestamp: input.sourceMessageTimestamp,
-            sourceThreadId: input.sourceThreadId, threadName: this.chat.name || undefined,
-            repliedMessage: input.repliedMessage,
-            personMcpScope: input.personMcpScope,
+          const system = await readSessionSystemPrompt({ sessionId: existingSessionId, dataDir: getDataDir() }).catch((error) => {
+            logger.warn(`[CONTEXT] Cannot read pinned system prompt: ${error instanceof Error ? error.message : String(error)}`)
+            return null
           })
+          // No turn runs, so no speaker MCP server is registered or named.
+          const context = await this.buildPromptContext({ sessionId: existingSessionId, system: system ?? undefined, input })
           const parts: AgentPromptPart[] = [
             { kind: 'text', text: input.prompt }, { kind: 'text', text: context, synthetic: true },
             ...(input.images ?? []).map((file): AgentPromptPart => ({ kind: 'file', mime: file.mime, url: file.url, filename: file.filename })),
@@ -3130,27 +3128,9 @@ export class ThreadSessionRuntime {
         return
       }
       const workingDirectoryChanged = this.consumeWorkingDirectoryPromptChange(workingDirectory)
-      const syntheticContext = getPromptContext({
-        platform: this.chat.platform,
-        sessionId: session.id,
-        backend: agentBackendLabel(),
-        threadId: this.thread.id,
-        username: input.username,
-        userId: input.userId,
-        sourceMessageId: input.sourceMessageId,
-        sourceMessageTimestamp: input.sourceMessageTimestamp,
-        sourceThreadId: input.sourceThreadId || this.thread.id,
-        threadName: this.chat.name || undefined,
-        repliedMessage: input.repliedMessage,
-        personMcpScope: speakerMcp.personMcpScope,
-        personMcpReconnect: speakerMcp.personMcpReconnect,
-        personMcpMissing: speakerMcp.personMcpMissing,
-        workingDirectory,
-        currentAgent: resolvedAgent,
-        workingDirectoryChanged,
-        systemPromptFromSourceSession: systemPromptNamesOtherSession({ system, sessionId: session.id }),
-        forkOrigin: await getSessionForkOrigin(session.id),
-        parentSessionId: this.getParentSessionIdMissingFromSystem({ system, input }),
+      const syntheticContext = await this.buildPromptContext({
+        sessionId: session.id, system, input, speakerMcp,
+        turn: { currentAgent: resolvedAgent, workingDirectory, workingDirectoryChanged },
       })
       const turnContext = await this.resolveTurnContext({
         sessionId: session.id,
@@ -3882,30 +3862,11 @@ export class ThreadSessionRuntime {
       await this.sendStatusMessage(`✗ Failed to prepare system prompt: ${system.message}`, { notify: true })
       return false
     }
-    const systemPromptFromSourceSession = systemPromptNamesOtherSession({ system, sessionId: session.id })
-    const forkOrigin = await getSessionForkOrigin(session.id)
     const workingDirectoryChanged = this.consumeWorkingDirectoryPromptChange(workingDirectory)
-    const syntheticContext = getPromptContext({
-      platform: this.chat.platform,
-      sessionId: session.id,
-      backend: agentBackendLabel(),
-      threadId: this.thread.id,
-      username: input.username,
-      userId: input.userId,
-      sourceMessageId: input.sourceMessageId,
-      sourceMessageTimestamp: input.sourceMessageTimestamp,
-      sourceThreadId: input.sourceThreadId || this.thread.id,
-      threadName: this.chat.name || undefined,
-      repliedMessage: input.repliedMessage,
-      personMcpScope: speakerMcp.personMcpScope,
-      personMcpReconnect: speakerMcp.personMcpReconnect,
-      personMcpMissing: speakerMcp.personMcpMissing,
-      workingDirectory,
-      currentAgent: earlyAgentPreference,
-      workingDirectoryChanged,
-      systemPromptFromSourceSession,
-      forkOrigin,
-      parentSessionId: this.getParentSessionIdMissingFromSystem({ system, input }),
+    const syntheticContext = await this.buildPromptContext({
+      sessionId: session.id, system, input, speakerMcp,
+      // A command carries only who sent it, not the agent or working directory.
+      turn: input.command ? undefined : { currentAgent: earlyAgentPreference, workingDirectory, workingDirectoryChanged },
     })
     const turnContext = await this.resolveTurnContext({
       sessionId: session.id,
@@ -3927,27 +3888,8 @@ export class ThreadSessionRuntime {
       const queuedCommand = input.command
       const commandSignal = AbortSignal.timeout(30_000)
       // session.command() only accepts FilePart in parts, not text parts.
-      // Append the <discord-user /> tag to the arguments, same as promptAsync,
-      // so the model sees who sent the command.
-      const discordTag = getPromptContext({
-        platform: this.chat.platform,
-        sessionId: session.id,
-        backend: agentBackendLabel(),
-        threadId: this.thread.id,
-        username: input.username,
-        userId: input.userId,
-        sourceMessageId: input.sourceMessageId,
-        sourceMessageTimestamp: input.sourceMessageTimestamp,
-        sourceThreadId: input.sourceThreadId || this.thread.id,
-        threadName: this.chat.name || undefined,
-        repliedMessage: input.repliedMessage,
-        personMcpScope: speakerMcp.personMcpScope,
-        personMcpReconnect: speakerMcp.personMcpReconnect,
-        personMcpMissing: speakerMcp.personMcpMissing,
-        systemPromptFromSourceSession,
-        forkOrigin,
-        parentSessionId: this.getParentSessionIdMissingFromSystem({ system, input }),
-      })
+      // Append the prompt context (<discord-user /> tag) to the arguments, same
+      // as promptAsync, so the model sees who sent the command.
       await this.recordTurnAttribution({ sessionId: session.id, input })
       if (this.disposed) {
         logger.log(`[DISPATCH] Runtime disposed before command was sent sessionId=${session.id}`)
@@ -3958,7 +3900,7 @@ export class ThreadSessionRuntime {
           sessionId: session.id,
           directory: this.sdkDirectory,
           command: queuedCommand.name,
-          arguments: queuedCommand.arguments + (discordTag ? `\n${discordTag}` : ''),
+          arguments: `${queuedCommand.arguments}\n${syntheticContext}`,
           system,
           agent: earlyAgentPreference,
           model: { providerId: earlyModelParam.providerID, modelId: earlyModelParam.modelID },
@@ -4111,18 +4053,30 @@ export class ThreadSessionRuntime {
     })
   }
 
-  /** Parent set after the first turn is not in the pinned prompt; send it per turn. */
-  private getParentSessionIdMissingFromSystem({
-    system,
-    input,
-  }: {
-    system: string
-    input: { parentSessionId?: string }
+  private async buildPromptContext({ sessionId, system, input, speakerMcp, turn }: {
+    sessionId: string
+    system: string | undefined
+    input: IngressInput | QueuedMessage
+    speakerMcp?: Pick<Parameters<typeof getPromptContext>[0], 'personMcpScope' | 'personMcpReconnect' | 'personMcpMissing'>
+    turn?: Pick<Parameters<typeof getPromptContext>[0], 'currentAgent' | 'workingDirectory' | 'workingDirectoryChanged'>
   }) {
-    const parentSessionId = this.state?.parentSessionId || input.parentSessionId
-    if (!parentSessionId) return undefined
-    if (systemPromptHasParentSession({ system, parentSessionId })) return undefined
-    return parentSessionId
+    return getPromptContext({
+      platform: this.chat.platform,
+      sessionId,
+      systemPrompt: system,
+      threadId: this.thread.id,
+      username: input.username,
+      userId: input.userId,
+      sourceMessageId: input.sourceMessageId,
+      sourceMessageTimestamp: input.sourceMessageTimestamp,
+      sourceThreadId: input.sourceThreadId || this.thread.id,
+      threadName: this.chat.name || undefined,
+      repliedMessage: input.repliedMessage,
+      forkOrigin: await getSessionForkOrigin(sessionId),
+      parentSessionId: this.state?.parentSessionId || input.parentSessionId,
+      ...speakerMcp,
+      ...turn,
+    })
   }
 
   /**

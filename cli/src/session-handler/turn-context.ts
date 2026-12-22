@@ -4,6 +4,7 @@
 // speaker changes. Plain functions over explicit inputs; the runtime owns the
 // caches and passes them in.
 
+import { agentBackendLabel } from '../agent-backend/registry.js'
 import type { ChatThread } from '../chat-platform/types.js'
 import { channelContextBinding } from '../channel-policy.js'
 import {
@@ -190,6 +191,7 @@ export async function resolveTurnSystemPrompt({
       const base = getSystemMessage({
         modelCatalog: await sessionPoolCatalog(),
         platform: chat.platform,
+        backend: agentBackendLabel(),
         sessionId,
         channelId,
         guildId: chat.spaceId ?? undefined,

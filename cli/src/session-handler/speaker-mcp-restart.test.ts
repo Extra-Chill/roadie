@@ -114,7 +114,6 @@ test('a scope with no registered server is not advertised or allowed', async () 
 
   expect(addRemote).not.toHaveBeenCalled()
   expect(turn.context).not.toContain(`mcp__${scope}_*`)
-  expect(turn.context).toContain('Use tools outside the person-scoped MCP namespace (mcp__rpm_*) this turn')
-  expect(turn.context).toContain('run /connect and connect extrachill')
+  expect(turn.context).toContain('If the request needs extrachill, ask the current speaker to run /connect')
   expect(turn.permissions).toEqual(['rpm_*:deny'])
 })
