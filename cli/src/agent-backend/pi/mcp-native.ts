@@ -51,6 +51,12 @@ export function buildRequestHeaders({ method, toolName }: { method: string; tool
   }
 }
 
+export class NativeMcpHttpError extends Error {
+  constructor(method: string, readonly status: number) {
+    super(`${method} failed with HTTP ${status}`)
+  }
+}
+
 /** One JSON-RPC request over stateless HTTP POST; resolves the result or an Error carrying the server's code. */
 export async function nativeMcpRequest({
   url,
@@ -96,7 +102,7 @@ export async function nativeMcpRequest({
     signal?.removeEventListener('abort', abort)
   }
   if (!response.ok) {
-    return new Error(`${method} failed with HTTP ${response.status}`)
+    return new NativeMcpHttpError(method, response.status)
   }
   let parsed: unknown
   try {

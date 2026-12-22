@@ -5,9 +5,13 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { AgentRequestError } from '../types.js'
 import { PiBackendProvider, writePiShellPath } from './backend.js'
+import { MCP_REFRESH_TITLE } from './roadie-extension.js'
+import { personMcpAccessFingerprint, personMcpServerName } from '../../person-mcp-name.js'
+import { readPersonMcpToken, setPersonMcpToken } from '../../credentials/person-mcp-store.js'
+import { registerPersonMcpServers } from '../../person-mcp.js'
 import type { IsolatedShellAccount } from '../../isolated-shell.js'
 
 const account: IsolatedShellAccount = {
@@ -201,6 +205,42 @@ describe('Pi session state survives a restart', () => {
     expect(got).toBeUndefined()
     provider.dispose()
   })
+})
+
+test('person MCP refresh UI RPC publishes headers to the running session before acknowledging', async () => {
+  const directory = tempDir('pi-mcp-refresh-')
+  const provider = new PiBackendProvider({ bin: 'pi', sessionDir: directory })
+  const internals = provider as unknown as { sessions: Map<string, unknown>; onUiRequest(s: unknown, r: unknown): void }
+  const mcpFile = path.join(directory, 'mcp.json')
+  const ref = { dataDir: directory, personKey: 'wp:1', credential: 'extrachill' }
+  const server = personMcpServerName({ personKey: ref.personKey, name: ref.credential })
+  const rejectedAccessFingerprint = personMcpAccessFingerprint('old-token')
+  const refresh = vi.fn(async () => new Response(JSON.stringify({ access_token: 'rotated', refresh_token: 'refresh-2' })))
+  vi.stubGlobal('fetch', refresh)
+  let receive!: (response: unknown) => void
+  const reply = new Promise((resolve) => { receive = resolve })
+  const session = { directory, mcpFile, process: { running: true, send: receive, kill() {} } }
+  internals.sessions.set('mcp-refresh', session)
+  try {
+    await setPersonMcpToken({ ...ref, token: { access: 'old-token', refresh: 'refresh-1', tokenEndpoint: 'https://example.com/token' } })
+    expect(await registerPersonMcpServers({ ...ref, directory, backend: provider.getBackend(), servers: [
+      { name: ref.credential, credential: ref.credential, url: 'https://example.com/mcp' },
+    ] })).toEqual([server])
+    internals.onUiRequest(session, {
+      type: 'extension_ui_request', id: 'retry', method: 'input', title: MCP_REFRESH_TITLE,
+      placeholder: JSON.stringify({ server, rejectedAccessFingerprint }),
+    })
+    expect(await reply).toEqual({ type: 'extension_ui_response', id: 'retry', value: 'ready' })
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(readPersonMcpToken(ref)).toMatchObject({ access: 'rotated', refresh: 'refresh-2' })
+    const config = JSON.parse(fs.readFileSync(mcpFile, 'utf8'))
+    expect(config[server].headers).toEqual({ Authorization: 'Bearer rotated' })
+  } finally {
+    vi.unstubAllGlobals()
+    internals.sessions.clear()
+    await provider.dispose()
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 describe('Pi model catalog TTL', () => {

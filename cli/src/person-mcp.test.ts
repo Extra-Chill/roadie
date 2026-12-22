@@ -4,7 +4,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest'
 import { addFilter } from './hooks.js'
 import type { AgentBackend } from './agent-backend/types.js'
 import { evaluatePermission, parsePermissionRules } from './permission-policy.js'
@@ -25,7 +25,9 @@ import {
   personMcpScope,
   personMcpServerName,
   registerPersonMcpServers,
+  registerSpeakerMcpServers,
 } from './person-mcp.js'
+import { getDataDir } from './config.js'
 import { personMcpConnectionStates } from './person-connect.js'
 import { getPromptContext } from './system-message.js'
 import { applyPersonToIngress, type IngressInput } from './session-handler/ingress-input.js'
@@ -279,6 +281,36 @@ describe('refresh failures', () => {
     expect(await getPersonMcpAccessToken({ dataDir, personKey, credential: 'extrachill', now, fetchImpl, sleep: noSleep })).toBe('reconnected')
     expect(personMcpConnectionStates({ dataDir, personKey, servers })).toEqual([{ server: servers[0], connected: true }])
   })
+})
+
+test('speaker registration refreshes at turn start and again before queued input', async () => {
+  const { backend, calls } = fakeBackend()
+  const issuedAt = Date.now()
+  const ref = { dataDir: getDataDir(), personKey: 'wp:1', credential: 'extrachill' }
+  const refresh = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'turn-token', refresh_token: 'turn-refresh', expires_in: 900 })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'queued-token', refresh_token: 'queued-refresh', expires_in: 900 })))
+  vi.spyOn(Date, 'now').mockReturnValue(issuedAt + 11 * 60_000)
+  vi.stubGlobal('fetch', refresh)
+  try {
+    await setPersonMcpToken({ ...ref, now: new Date(issuedAt), token: {
+      access: 'old-token', expires: issuedAt + 15 * 60_000, refresh: 'old-refresh', tokenEndpoint: 'https://auth.example.com/token',
+    } })
+    // The runtime uses this same speaker registration before a turn and before a steer.
+    const register = () => registerSpeakerMcpServers(backend, 'discord', '/proj', { userId: 'alice' })
+    const name = personMcpServerName({ personKey: ref.personKey, name: ref.credential })
+    expect((await register())?.registered).toEqual([name])
+    vi.mocked(Date.now).mockReturnValue(issuedAt + 22 * 60_000)
+    expect((await register())?.registered).toEqual([name])
+    expect((await register())?.registered).toEqual([name])
+    expect(calls.map(({ headers }) => headers.Authorization)).toEqual(['Bearer turn-token', 'Bearer queued-token'])
+    expect(refresh).toHaveBeenCalledTimes(2)
+    expect(readPersonMcpToken(ref)?.refresh).toBe('queued-refresh')
+  } finally {
+    vi.mocked(Date.now).mockRestore()
+    vi.unstubAllGlobals()
+    await removePersonMcpToken(ref)
+  }
 })
 
 describe('expired connections', () => {

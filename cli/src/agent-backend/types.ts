@@ -257,8 +257,14 @@ export type AgentMcpOperations = {
     headers: Record<string, string>
     owner?: string
     unavailable?: string
+    refreshAuth?: AgentMcpRefresh
   }): Promise<void | Error>
 }
+
+/** Recover a person server's authentication after a rejected bearer. */
+export type AgentMcpRefresh = (rejectedAccessFingerprint: string) => Promise<
+  { headers: Record<string, string> } | { unavailable: string } | undefined
+>
 
 export type AgentBackend = AgentCatalog & {
   sessions: AgentSessionOperations

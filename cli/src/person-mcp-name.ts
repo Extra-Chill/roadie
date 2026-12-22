@@ -18,6 +18,11 @@ export const MAX_TOOL_NAME_LENGTH = 64
 
 const SCOPE_PATTERN = new RegExp(`^${PERSON_MCP_PREFIX}[0-9a-f]{${SCOPE_HASH_LENGTH}}_`)
 
+/** Identify the rejected access token across Pi's UI channel without sending the bearer. */
+export function personMcpAccessFingerprint(access: string): string {
+  return crypto.createHash('sha256').update(access).digest('hex')
+}
+
 /** Scope prefix unique to a person key. Fixed length, so no scope prefixes another. */
 export function personMcpScope(personKey: string): string {
   const hash = crypto.createHash('sha256').update(personKey).digest('hex').slice(0, SCOPE_HASH_LENGTH)

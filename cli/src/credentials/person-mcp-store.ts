@@ -30,6 +30,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import * as errore from 'errore'
+import { personMcpAccessFingerprint } from '../person-mcp-name.js'
 import { poolIdForPersonKey } from './person-pool.js'
 import { atomicWriteFileSync, withPoolLock } from './store.js'
 
@@ -37,6 +38,8 @@ import { atomicWriteFileSync, withPoolLock } from './store.js'
 export const MCP_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/
 
 const REFRESH_SKEW_MS = 60_000
+const TURN_REFRESH_MARGIN_MS = 10 * 60_000
+
 // A loaded authorization server can take well over 15s to answer. Giving up
 // early is worse than waiting: a server that completed the rotation after the
 // client hung up has already superseded the refresh token the client still holds.
@@ -332,6 +335,13 @@ async function refreshToken({
   return attempt.outcome
 }
 
+/** Reserve time for long turns, but let short-lived tokens use at least half their lifetime. */
+function refreshMargin(token: PersonMcpToken, expires: number): number {
+  const lifetime = expires - Date.parse(token.updatedAt)
+  if (!token.refresh || !token.tokenEndpoint || !(lifetime > 0)) return REFRESH_SKEW_MS
+  return Math.min(TURN_REFRESH_MARGIN_MS, lifetime / 2)
+}
+
 /**
  * The person's current access token for one credential, refreshing it under
  * the record's lock when it is expired or about to be. Returns null when the
@@ -344,6 +354,7 @@ export async function getPersonMcpAccessToken({
   now = Date.now(),
   fetchImpl = fetch as FetchLike,
   sleep = defaultSleep,
+  rejectedAccessFingerprint,
 }: {
   dataDir: string
   personKey: string
@@ -351,23 +362,35 @@ export async function getPersonMcpAccessToken({
   now?: number
   fetchImpl?: FetchLike
   sleep?: Sleep
+  /** After HTTP 401, rotate only if the rejected access token is still current. */
+  rejectedAccessFingerprint?: string
 }): Promise<string | null | PersonMcpReconnectRequiredError | Error> {
   const invalid = validateRef({ personKey, credential })
   if (invalid) return invalid
   const filePath = tokenPath({ dataDir, personKey, credential })
-  const fresh = (token: PersonMcpToken) => token.expires === undefined || token.expires - REFRESH_SKEW_MS > now
-  // Lock-free fast path: the common case is a valid token.
-  const quick = readTokenFile(filePath)
-  if (!quick) return null
-  if (quick.reconnectRequired) return reconnectError(quick)
-  if (fresh(quick)) return quick.access
+  const fresh = (token: PersonMcpToken) => token.expires === undefined || token.expires - refreshMargin(token, token.expires) > now
+  // Normal reads can return early. Forced refreshes always re-read under the lock.
+  if (rejectedAccessFingerprint === undefined) {
+    const quick = readTokenFile(filePath)
+    if (!quick) return null
+    if (quick.reconnectRequired) return reconnectError(quick)
+    if (fresh(quick)) return quick.access
+  }
 
   return await withPoolLock(lockKey({ dataDir, personKey, credential }), async () => {
     // Re-read under the lock: another turn may have refreshed already.
     const current = readTokenFile(filePath)
     if (!current) return null
     if (current.reconnectRequired) return reconnectError(current)
-    if (fresh(current)) return current.access
+    if (rejectedAccessFingerprint === undefined) {
+      if (fresh(current)) return current.access
+    } else {
+      if (personMcpAccessFingerprint(current.access) !== rejectedAccessFingerprint) return current.access
+      // A plain 401 on an otherwise valid token is not evidence of permanent refusal.
+      if ((!current.refresh || !current.tokenEndpoint) && (current.expires === undefined || current.expires > now)) {
+        return new Error('MCP access token was rejected and has no refresh path')
+      }
+    }
     const refreshed = await refreshToken({ token: current, now, fetchImpl, sleep })
     if (refreshed instanceof PersonMcpReconnectRequiredError) {
       // Remember it: retrying a refused token every turn only burns requests

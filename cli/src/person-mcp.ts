@@ -307,7 +307,14 @@ export async function registerPersonMcpServers({
     if (previous !== current) {
       // `owner` records whose server this is, so MCP forms raised through it
       // can only be answered by this person (form-requests.ts).
-      const added = await backend.mcp.addRemote({ directory, name, url: server.url, headers, owner: personKey })
+      const added = await backend.mcp.addRemote({
+        directory, name, url: server.url, headers, owner: personKey,
+        refreshAuth: async (rejectedAccessFingerprint) => {
+          const refreshed = await getPersonMcpAccessToken({ dataDir, personKey, credential: server.credential, rejectedAccessFingerprint })
+          if (isPersonMcpReconnectRequired(refreshed)) return { unavailable: personMcpReconnectMessage(server.name) }
+          if (typeof refreshed === 'string') return { headers: { Authorization: `Bearer ${refreshed}` } }
+        },
+      })
       if (added instanceof Error) {
         logger.warn(`[PERSON-MCP] could not add server ${server.name}: ${added.message}`)
         continue
