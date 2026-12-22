@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.109.1] - 2026-12-22
+
+### Changed
+- send only what the turn adds in the system reminder
+
 ## [0.109.0] - 2026-12-22
 
 ### Added
