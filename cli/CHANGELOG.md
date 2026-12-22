@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.109.0] - 2026-12-22
+
+### Added
+- limit the tools a turn may run
+
 ## [0.108.1] - 2026-12-22
 
 ### Fixed
