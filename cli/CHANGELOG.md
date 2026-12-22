@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.108.1] - 2026-12-22
+
+### Fixed
+- add columns schema.sql gained to tables in existing databases
+
 ## [0.108.0] - 2026-12-21
 
 ### Added
