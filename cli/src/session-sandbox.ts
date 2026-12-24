@@ -17,7 +17,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { resolveSandboxPolicy, type SandboxPolicy } from './channel-policy.js'
 import { resolveAgentAccount, type IsolatedShellAccount } from './isolated-shell.js'
 import { getDataDir } from './config.js'
@@ -185,7 +185,7 @@ table ${table} {
 }
 
 /** The full argv before the command's own `bash -c <command>`. Host paths are read, nothing is changed. */
-export function sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }: {
+export function sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses, canExpand }: {
   sandbox: Pick<SessionSandbox, 'policy' | 'workspace' | 'writable' | 'account'>
   unit: string
   outbox: string
@@ -193,6 +193,8 @@ export function sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }
   identity: string
   bins: { 'systemd-run': string; setpriv: string; bwrap: string }
   addresses: string[]
+  /** systemd-run may replace `${...}` and `$$` in the command, and must be told not to. */
+  canExpand: boolean
 }): string[] {
   const { policy, workspace, writable, account } = sandbox
   const isPublic = policy.network === 'public'
@@ -218,6 +220,7 @@ export function sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }
   }
   return [
     bins['systemd-run'], '--scope', '--quiet', '--collect', '--slice=system.slice', `--unit=${unit}`,
+    ...(canExpand ? ['--expand-environment=no'] : []),
     ...(isPublic ? ['-p', `IPAddressAllow=${DNS_STUB}/32`, '-p', `IPAddressDeny=${[...PRIVATE_CIDRS, ...addresses].join(' ')}`] : []),
     '--',
     bins.setpriv, `--reuid=${account.uid}`, `--regid=${account.gid}`, '--clear-groups', '--no-new-privs', '--inh-caps=-all', '--',
@@ -239,6 +242,15 @@ export function sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }
 function findBinary(name: string): string | Error {
   const found = BIN_DIRS.map((dir) => path.join(dir, name)).find((file) => fs.existsSync(file))
   return found ?? refusal(`${name} is not installed`)
+}
+
+/**
+ * Newer systemd-run versions expand variables in a scope's arguments, which
+ * would change the agent's command before bash sees it. Versions before 254
+ * never do, and refuse the option that turns it off.
+ */
+function canExpandEnvironment(systemdRun: string): boolean {
+  return execFileSync(systemdRun, ['--help'], { encoding: 'utf8', timeout: 10_000 }).includes('--expand-environment')
 }
 
 async function limitDnsStub(uid: number): Promise<void | Error> {
@@ -297,7 +309,7 @@ export async function prepareSandboxCommand(sandbox: SessionSandbox): Promise<Sa
     outbox = fs.mkdtempSync('/var/tmp/roadie-outbox-')
     fs.chownSync(outbox, sandbox.account.uid, sandbox.account.gid)
     const unit = `roadie-sandbox-${crypto.randomUUID()}`
-    return { argv: sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }), unit, outbox }
+    return { argv: sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses, canExpand: canExpandEnvironment(bins['systemd-run']) }), unit, outbox }
   } catch (cause) {
     if (outbox) fs.rmSync(outbox, { recursive: true, force: true })
     return refusal(cause instanceof Error ? cause.message : String(cause))

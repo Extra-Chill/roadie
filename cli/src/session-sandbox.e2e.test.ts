@@ -82,6 +82,11 @@ describe.skipIf(!canRunSandbox)('real sandbox', () => {
     expect(exitCode).not.toBe(0)
   })
 
+  test('bash gets the command exactly as written', async () => {
+    const { output } = await run("X=hi; echo \"${X} ${NOPE:-default}\"; [ $$ -gt 0 ] && echo pid; echo '`${foo}` ${bar.baz} $HOME $$'")
+    expect(output).toBe('hi default\npid\n`${foo}` ${bar.baz} $HOME $$\n')
+  })
+
   test('hides the host, workspace symlinks to it, .pi and /usr/local', async () => {
     const { output } = await run(`ls /; ls ${root}; cat link; ls -A .pi /usr/local; ls /etc; ls /home /root /var /run /opt; ls ${os.homedir()}`)
     expect(output).not.toContain('HOST-SECRET')
