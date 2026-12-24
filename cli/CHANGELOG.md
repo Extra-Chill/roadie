@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.110.0] - 2026-12-24
+
+### Added
+- run a channel's agent shell in a per-channel sandbox
+
 ## [0.109.1] - 2026-12-22
 
 ### Changed
