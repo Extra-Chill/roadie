@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { setContextProviderCommand } from '../context-provider.js'
-import { compactionDroppedSpeakerContext, resolveTurnContext } from './turn-context.js'
+import { compactionDroppedSpeakerContext, resolveTurnContext, turnToolRequest } from './turn-context.js'
 
 let dir: string
 beforeAll(() => {
@@ -74,5 +74,24 @@ describe('resolveTurnContext', () => {
     session.backendEvent({ type: 'compaction_end', reason: 'threshold' })
     expect(await session.turn()).toContain('Dee works on jam bands.')
     expect(await session.turn()).toBe('')
+  })
+})
+
+describe('turnToolRequest', () => {
+  const request = (input: Parameters<typeof turnToolRequest>[0]['input']) => turnToolRequest({
+    sessionId: 'ses_1', input, chat: { platform: 'discord', spaceId: 'g1' }, threadId: 't1', runtimeThreadId: 't1', channelId: 'c1', directory: '/srv/site',
+  })
+  const conversation = { sessionId: 'ses_1', spaceId: 'g1', threadId: 't1', channelId: 'c1', directory: '/srv/site' }
+
+  test('names an authenticated chat speaker', () => {
+    expect(request({ userId: '42', username: 'Dee', personId: 'host:42' })).toEqual({
+      ...conversation, actor: { platform: 'discord', id: '42', name: 'Dee' }, personId: 'host:42',
+    })
+  })
+
+  test('has no actor or person without one', () => {
+    expect(request({})).toEqual(conversation)
+    expect(request({ personId: 'host:42' })).toEqual(conversation)
+    expect(request({ userId: '42', personId: 'host:42', actorVia: 'cli' })).toEqual(conversation)
   })
 })

@@ -5,6 +5,7 @@
 // caches and passes them in.
 
 import { agentBackendLabel } from '../agent-backend/registry.js'
+import type { AgentToolRequest } from '../agent-tools.js'
 import type { ChatThread } from '../chat-platform/types.js'
 import { channelContextBinding, channelSandbox } from '../channel-policy.js'
 import {
@@ -84,6 +85,32 @@ function contextSpeaker({
       ...(input.username ? { name: input.username } : {}),
     },
     ...(input.personId ? { personId: input.personId } : {}),
+  }
+}
+
+/**
+ * The turn as plugin tools see it: the same conversation fields and speaker as
+ * `context_sections`. Without an authenticated chat speaker there is no actor
+ * or person ID.
+ */
+export function turnToolRequest({ sessionId, input, chat, threadId, runtimeThreadId, channelId, directory }: {
+  sessionId: string
+  input: Parameters<typeof contextSpeaker>[0]['input']
+  chat: Pick<ChatThread, 'platform' | 'spaceId'>
+  threadId: string
+  /** Id the runtime is registered under; fallback for the channel binding. */
+  runtimeThreadId: string
+  channelId: string | undefined
+  directory: string
+}): AgentToolRequest {
+  return {
+    sessionId,
+    ...(chat.spaceId ? { spaceId: chat.spaceId } : {}),
+    threadId,
+    ...(channelId ? { channelId } : {}),
+    directory,
+    ...channelContextBinding(channelId || runtimeThreadId),
+    ...contextSpeaker({ platform: chat.platform, input }),
   }
 }
 

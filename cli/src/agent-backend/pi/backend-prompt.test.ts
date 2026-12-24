@@ -10,6 +10,7 @@ import path from 'node:path'
 import { describe, expect, test, vi } from 'vitest'
 import { personMcpPermissions, personMcpScope } from '../../person-mcp.js'
 import { parsePermissionRules } from '../../permission-policy.js'
+import { addFilter } from '../../hooks.js'
 import { AgentRequestError } from '../types.js'
 import type { AgentEvent } from '../events.js'
 import { PiBackendProvider } from './backend.js'
@@ -85,6 +86,7 @@ describe('PiBackend sessions.prompt over a stubbed rpc process', () => {
       systemFile: path.join(root, 'system.md'),
       mcpFile: path.join(root, 'mcp.json'),
       shellEnvFile: path.join(root, 'shell-env.json'),
+      agentToolsFile: path.join(root, 'agent-tools.json'),
       process,
       translator: new PiEventTranslator('ses-pi'),
       title: '',
@@ -103,6 +105,61 @@ describe('PiBackend sessions.prompt over a stubbed rpc process', () => {
     fs.mkdirSync(path.join(directory, '.opencode', 'agents'), { recursive: true })
     fs.writeFileSync(path.join(directory, '.opencode', 'agents', `${name}.md`), [`---`, ...frontmatter, `---`, ...body, ''].join('\n'))
   }
+
+  test('plugin tools run for the speaker of the executing turn, under their own permission name', async () => {
+    const stub = { disposition: 'started' }
+    const { session, process, directory } = stubSession()
+    const request = process.request
+    process.request = async (command) => command.type === 'prompt' ? { disposition: stub.disposition } : request(command)
+    const remove = addFilter('agent_tools', (tools, turn) => turn.personId === 'guest' ? tools : [...tools, {
+      name: 'remember',
+      description: 'Save a note',
+      inputSchema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] },
+      execute: (args, context) => `${args.note} for ${context.personId ?? 'nobody'} in ${context.sessionId}`,
+    }])
+    const ops = provider.getBackend().sessions
+    const prompt = (personId?: string) => ops.prompt({
+      sessionId: session.id, directory, parts: [{ kind: 'text', text: 'work' }],
+      ...(personId && { toolRequest: { sessionId: 'spoofed', directory, personId } }),
+    })
+    const listed = () => (JSON.parse(fs.readFileSync(path.join(root, 'agent-tools.json'), 'utf8')) as Array<{ name: string }>).map((tool) => tool.name)
+    const ask = (method: string, title: string, payload: Recorded) => {
+      internalsOf(provider).onUiRequest(session, { type: 'extension_ui_request', id: 'ui', method, title, [method === 'confirm' ? 'message' : 'placeholder']: JSON.stringify(payload) })
+    }
+    const call = async () => {
+      const before = process.sent.length
+      ask('input', 'roadie:tool', { tool: 'remember', callId: 'c', args: { note: 'hi' } })
+      await vi.waitFor(() => expect(process.sent.length).toBeGreaterThan(before))
+      return JSON.parse(String(process.sent.at(-1)?.value)) as Recorded
+    }
+    const allowed = () => {
+      ask('confirm', 'roadie:permission', { tool: 'remember', input: { note: 'hi' }, cwd: directory })
+      return process.sent.at(-1)?.confirmed
+    }
+    try {
+      await ops.setPermissions({ sessionId: session.id, permission: parsePermissionRules(['*:deny', 'remember:allow']) })
+      await prompt('dee')
+      expect(listed()).toEqual(['remember'])
+      expect(allowed()).toBe(true)
+      expect(await call()).toEqual({ output: 'hi for dee in ses-pi' })
+      // Steered in: the running turn keeps its speaker.
+      stub.disposition = 'queued'
+      await prompt()
+      expect(await call()).toEqual({ output: 'hi for dee in ses-pi' })
+      internalsOf(provider).onRecord(session, { type: 'agent_settled' })
+      expect(await call()).toEqual({ error: 'Unknown Roadie tool remember' })
+      stub.disposition = 'started'
+      await ops.setPermissions({ sessionId: session.id, permission: parsePermissionRules(['*:deny']) })
+      await prompt()
+      expect(allowed()).toBe(false)
+      expect(await call()).toEqual({ output: 'hi for nobody in ses-pi' })
+      await prompt('guest')
+      expect(listed()).toEqual([])
+      expect(await call()).toEqual({ error: 'Unknown Roadie tool remember' })
+    } finally {
+      remove()
+    }
+  })
 
   test('speaker rules and person-MCP scope stay bound to the executing turn (#340)', async () => {
     const { session, process, directory } = stubSession()

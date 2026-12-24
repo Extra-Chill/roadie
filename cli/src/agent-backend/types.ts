@@ -8,6 +8,7 @@
 // runtime starts using it.
 
 import * as errore from 'errore'
+import type { AgentToolRequest } from '../agent-tools.js'
 import type { AgentEvent, AgentMessage, AgentPart, AgentSession, AgentStatus } from './events.js'
 
 /**
@@ -76,6 +77,8 @@ export type AgentSessionOperations = {
     agent?: string
     model?: AgentModelSelection
     variant?: string
+    /** The turn as the bot knows it, for plugin tools (`agent_tools`). */
+    toolRequest?: AgentToolRequest
     /** Record the message without starting a turn. */
     noReply?: boolean
   }): Promise<void | Error>
@@ -91,6 +94,8 @@ export type AgentSessionOperations = {
       agent?: string
       model?: AgentModelSelection
       variant?: string
+      /** As for `prompt`. */
+      toolRequest?: AgentToolRequest
     },
     options?: { signal?: AbortSignal },
   ): Promise<void | Error>

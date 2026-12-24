@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import type { AgentEvent } from '../events.js'
 import { PiBackendProvider } from './backend.js'
 import { fakeModelsJson, startFakeModelServer } from './fake-model-server.js'
+import { addFilter } from '../../hooks.js'
 import { loadFileEditEvents } from '../../file-edit-log.js'
 import { findPi } from './find-pi.js'
 
@@ -198,6 +199,35 @@ describe.skipIf(!bin)('Pi backend over real pi processes', () => {
     expect(tool?.type === 'part' && tool.part.kind === 'tool' && tool.part.status).toBe('completed')
     expect(tool?.type === 'part' && tool.part.kind === 'tool' && tool.part.output).toContain('allowed-output')
   })
+
+  test('a plugin tool is offered per turn and runs in the bot process', async () => {
+    const remove = addFilter('agent_tools', (tools, request) => request.personId !== 'dee' ? tools : [...tools, {
+      name: 'remember',
+      description: 'Save a note',
+      inputSchema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] },
+      execute: (args, context) => `${args.note} for ${context.personId}`,
+    }])
+    try {
+      const session = await provider.getBackend().sessions.create({ directory: project })
+      if (session instanceof Error) throw session
+      const run = async (personId: string) => {
+        const before = idleCount(session.id)
+        const result = await provider.getBackend().sessions.prompt({
+          sessionId: session.id, directory: project, toolRequest: { sessionId: session.id, directory: project, personId },
+          parts: [{ kind: 'text', text: 'CALL_TOOL remember {"note":"tea"}' }],
+        })
+        expect(result).toBeUndefined()
+        await until(() => (idleCount(session.id) > before ? true : undefined))
+        const part = events.findLast((e) => e.type === 'part' && e.part.kind === 'tool' && e.part.sessionId === session.id)
+        return part?.type === 'part' && part.part.kind === 'tool' ? part.part : undefined
+      }
+      expect(await run('dee')).toMatchObject({ tool: 'remember', status: 'completed', output: 'tea for dee' })
+      expect(await run('guest')).toMatchObject({ tool: 'remember', status: 'error' })
+      expect(await run('dee')).toMatchObject({ tool: 'remember', status: 'completed', output: 'tea for dee' })
+    } finally {
+      remove()
+    }
+  }, 60_000)
 
   test('an ask rule surfaces permission.asked and waits for the reply', async () => {
     await provider.getBackend().sessions.setPermissions({ sessionId, permission: [{ permission: 'bash', pattern: '*', action: 'ask' }] })

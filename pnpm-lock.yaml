@@ -62,6 +62,9 @@ importers:
       '@subrouter/cli':
         specifier: 0.6.1
         version: 0.6.1
+      ajv:
+        specifier: ^8.20.0
+        version: 8.20.0
       cron-parser:
         specifier: ^5.5.0
         version: 5.5.0
@@ -5342,7 +5345,6 @@ snapshots:
       fast-uri: 3.1.7
       json-schema-traverse: 1.0.0
       require-from-string: 2.0.2
-    optional: true
 
   assertion-error@2.0.1: {}
 
@@ -5832,8 +5834,7 @@ snapshots:
     dependencies:
       fast-string-truncated-width: 3.0.3
 
-  fast-uri@3.1.7:
-    optional: true
+  fast-uri@3.1.7: {}
 
   fast-wrap-ansi@0.2.2:
     dependencies:
@@ -6131,8 +6132,7 @@ snapshots:
       '@babel/runtime': 7.29.10
       ts-algebra: 2.0.0
 
-  json-schema-traverse@1.0.0:
-    optional: true
+  json-schema-traverse@1.0.0: {}
 
   json-schema-typed@8.0.2:
     optional: true
@@ -6657,8 +6657,7 @@ snapshots:
 
   remeda@2.33.4: {}
 
-  require-from-string@2.0.2:
-    optional: true
+  require-from-string@2.0.2: {}
 
   resolve-pkg-maps@1.0.0: {}
 

@@ -193,6 +193,15 @@ describe('final tool enforcement', () => {
     expect(decide('read', 'allow', false)).toBe('allow')
   })
 
+  test('a plugin tool runs only when it is sandbox-safe, and rules can still deny it', () => {
+    const plugin = (action: 'allow' | 'deny', sandboxSafe: boolean) => decidePermission({
+      rules: [{ permission: 'remember', pattern: '*', action }], tool: 'remember', input: {}, cwd: '/w', sandboxed: true, sandboxSafe,
+    }).action
+    expect(plugin('allow', false)).toBe('deny')
+    expect(plugin('allow', true)).toBe('allow')
+    expect(plugin('deny', true)).toBe('deny')
+  })
+
   test('other rules can still deny bash, and the external_directory scan does not apply to it', () => {
     expect(decide('bash', 'deny')).toBe('deny')
     const rules = [{ permission: '*', pattern: '*', action: 'allow' as const }, { permission: 'external_directory', pattern: '*', action: 'deny' as const }]

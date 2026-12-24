@@ -68,6 +68,7 @@ import {
 import { PiEventTranslator, finalAssistantText, finalTextBlock, toAgentHistory, type PiMessage } from './events.js'
 import { PiProcess, type PiRecord } from './rpc.js'
 import { readPiSessionMessages } from './session-file.js'
+import { agentToolSchemas, isAgentToolSandboxSafe, resolveAgentTools, runAgentTool, type AgentToolRequest, type TurnAgentTools } from '../../agent-tools.js'
 import { roadieToolSchemas, runRoadieTool } from '../../roadie-tools.js'
 import { ROADIE_PI_BASE_PROMPT } from './prompt.js'
 import { agentFor, piAgents } from './agents.js'
@@ -274,6 +275,12 @@ type RunningSession = {
   systemFile: string
   mcpFile: string
   shellEnvFile: string
+  /** This session's plugin tools, read by the extension before each run. */
+  agentToolsFile: string
+  /** What `agentToolsFile` holds; unset while it is empty. */
+  agentToolsJson?: string
+  /** Plugin tools of the executing run, with the speaker they run for. */
+  turnTools?: TurnAgentTools
   process: PiProcess
   translator: PiEventTranslator
   title: string
@@ -355,16 +362,18 @@ export function permissionForToolCall({ tool, input, cwd }: { tool: string; inpu
   return checks
 }
 
-export function decidePermission({ rules, tool, input, cwd, sandboxed = false }: {
+export function decidePermission({ rules, tool, input, cwd, sandboxed = false, sandboxSafe = false }: {
   rules: AgentPermissionRule[]
   tool: string
   input: Record<string, unknown>
   cwd: string
   /** The session's channel is sandboxed: tools that run in the Pi process are denied whatever the rules say. */
   sandboxed?: boolean
+  /** A plugin tool of this turn whose definition says `sandboxSafe: true`. */
+  sandboxSafe?: boolean
 }): { action: 'allow' | 'deny' | 'ask'; permission: string; patterns: string[] } {
   const all = permissionForToolCall({ tool, input, cwd })
-  if (sandboxed && !sandboxAllowsTool(tool)) return { action: 'deny', permission: all[0]!.permission, patterns: all[0]!.targets }
+  if (sandboxed && !sandboxSafe && !sandboxAllowsTool(tool)) return { action: 'deny', permission: all[0]!.permission, patterns: all[0]!.targets }
   // The path scan of a bash command is advisory; the sandbox is the real boundary.
   const checks = sandboxed ? all.filter((check) => check.permission !== 'external_directory') : all
   let asked: { permission: string; patterns: string[] } | undefined
@@ -789,6 +798,7 @@ export class PiBackendProvider implements AgentBackendProvider {
     const poolKey = this.options.pool?.issueKey(() => ownSessionId)
     const shellEnvFile = path.join(this.options.sessionDir, `shell-env-${processId}.json`)
     fs.writeFileSync(shellEnvFile, '{}', { mode: 0o600 })
+    const agentToolsFile = path.join(this.options.sessionDir, `agent-tools-${processId}.json`)
     const child = PiProcess.spawn({
       bin: this.options.bin,
       args: this.spawnArgs(extra, directory, sandbox),
@@ -801,6 +811,7 @@ export class PiBackendProvider implements AgentBackendProvider {
         ROADIE_PI_SHELL_ENV_FILE: shellEnvFile,
         ROADIE_PI_SYSTEM_FILE: systemFile,
         ROADIE_PI_TOOLS_FILE: this.toolsFile,
+        ROADIE_PI_AGENT_TOOLS_FILE: agentToolsFile,
         ROADIE_PI_MCP_FILE: mcpFile,
         ...(sandbox && { ROADIE_PI_SANDBOX: '1' }),
         // The extension's native MCP client names Roadie in clientInfo.
@@ -846,6 +857,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       systemFile,
       mcpFile,
       shellEnvFile,
+      agentToolsFile,
       process: child,
       translator: new PiEventTranslator(state.sessionId),
       title: sessionTitle,
@@ -871,6 +883,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       fs.rmSync(systemFile, { force: true })
       fs.rmSync(mcpFile, { force: true })
       fs.rmSync(shellEnvFile, { force: true })
+      fs.rmSync(agentToolsFile, { force: true })
       if (session.busy) {
         session.busy = false
         this.emit([
@@ -992,6 +1005,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       // Pi's run stays active past agent_end while it retries, auto-compacts
       // or runs queued continuations, so idle starts when it settles (#327).
       session.busy = false
+      session.turnTools = undefined
       for (const resolve of session.idleWaiters.splice(0)) resolve()
       this.touch(session)
       this.options.pool?.endTurn?.(session.id)
@@ -1062,6 +1076,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       input: call.input,
       cwd: call.cwd || session.directory,
       sandboxed: Boolean(session.sandbox),
+      sandboxSafe: isAgentToolSandboxSafe(session.turnTools, call.tool),
     })
     if (decision.action !== 'allow') {
       const rules = [...(this.turnAgentRules.get(session.id) ?? []), ...(session.turnPermissions?.rules ?? this.rulesFor(session.id))]
@@ -1181,7 +1196,24 @@ export class PiBackendProvider implements AgentBackendProvider {
     }
   }
 
-  /** Run a forwarded Roadie tool in the bot process, with the backend's session identity. */
+  /**
+   * Resolve the plugin tools for a prompt and list them for the extension,
+   * which registers them when the prompt starts a run. A prompt without a
+   * request (a bare resume) names no speaker.
+   */
+  private async prepareAgentTools(session: RunningSession, request?: AgentToolRequest): Promise<TurnAgentTools> {
+    const turn = await resolveAgentTools({ directory: session.directory, ...request, sessionId: session.id })
+    const json = JSON.stringify(agentToolSchemas(turn))
+    if (json !== (session.agentToolsJson ?? '[]')) {
+      const temp = `${session.agentToolsFile}.${process.pid}.tmp`
+      fs.writeFileSync(temp, json, { mode: 0o600 })
+      fs.renameSync(temp, session.agentToolsFile)
+      session.agentToolsJson = json
+    }
+    return turn
+  }
+
+  /** Run a forwarded Roadie or plugin tool in the bot process, with the backend's session identity. */
   private async runTool(session: RunningSession, uiId: string, request: string) {
     let call: { tool: string; args: unknown }
     try {
@@ -1190,7 +1222,10 @@ export class PiBackendProvider implements AgentBackendProvider {
       session.process.send({ type: 'extension_ui_response', id: uiId, value: JSON.stringify({ error: 'Malformed Roadie tool request' }) })
       return
     }
-    const result = await runRoadieTool({ name: call.tool, args: call.args, context: { sessionId: session.id, directory: session.directory } })
+    const turn = session.turnTools
+    const result = turn?.tools.has(call.tool)
+      ? await runAgentTool({ turn, name: call.tool, args: call.args })
+      : await runRoadieTool({ name: call.tool, args: call.args, context: { sessionId: session.id, directory: session.directory } })
     // Forward structured results intact, including image content for the Pi extension.
     const answer = result instanceof Error
       ? { error: result.message }
@@ -1221,6 +1256,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       respond({ error: 'Malformed Roadie task request' })
       return
     }
+    const parentRequest = session.turnTools?.request
     const args = call.args ?? {}
     const prompt = typeof args.prompt === 'string' ? args.prompt : ''
     const agent = typeof args.subagent_type === 'string' && args.subagent_type.trim() ? args.subagent_type.trim() : 'general'
@@ -1256,6 +1292,8 @@ export class PiBackendProvider implements AgentBackendProvider {
       this.persistSessionState(child.id, { title })
       void child.process.request({ type: 'set_session_name', name: title })
     }
+    // The child works for the parent turn's speaker.
+    child.turnTools = await this.prepareAgentTools(child, parentRequest)
     const idle = new Promise<void>((resolve) => child.idleWaiters.push(resolve))
     const accepted = await child.process.request({ type: 'prompt', message: prompt })
     if (accepted instanceof Error) {
@@ -1587,7 +1625,7 @@ export class PiBackendProvider implements AgentBackendProvider {
         const history = toAgentHistory({ messages, sessionId })
         return limit !== undefined ? history.slice(-limit) : history
       },
-      prompt: async ({ sessionId, directory, parts, system, agent, model, variant, noReply }) => {
+      prompt: async ({ sessionId, directory, parts, system, agent, model, variant, toolRequest, noReply }) => {
         const session = await this.ensure(sessionId, directory)
         if (session instanceof Error) return session
         // Context-only ingress must not alter an executing speaker's policy,
@@ -1657,17 +1695,20 @@ export class PiBackendProvider implements AgentBackendProvider {
         // and Pi lands a steer after the current turn's tool calls, before
         // the next LLM call, while a followUp holds the message until the
         // whole run stops (#334).
-        const accepted = await session.process.request({
+        const turnTools = await this.prepareAgentTools(session, toolRequest)
+        const accepted = await session.process.request<{ disposition?: string }>({
           type: 'prompt',
           message,
           ...(images.length > 0 && { images }),
           streamingBehavior: 'steer',
         })
         if (accepted instanceof Error) return new AgentRequestError({ detail: accepted.message })
+        // A steered prompt joins the running turn, which keeps its own tools and speaker.
+        if (accepted?.disposition === 'started') session.turnTools = turnTools
         this.touch(session)
         return undefined
       },
-      command: async ({ sessionId, directory, command, arguments: args, system, agent, model, variant }) => {
+      command: async ({ sessionId, directory, command, arguments: args, system, agent, model, variant, toolRequest }) => {
         const session = await this.ensure(sessionId, directory)
         if (session instanceof Error) return session
         const listed = await session.process.request<{ commands: PiCommand[] }>({ type: 'get_commands' })
@@ -1682,6 +1723,7 @@ export class PiBackendProvider implements AgentBackendProvider {
           ...(agent && { agent }),
           ...(model && { model }),
           ...(variant && { variant }),
+          ...(toolRequest && { toolRequest }),
         })
       },
       abort: async ({ sessionId }) => {
