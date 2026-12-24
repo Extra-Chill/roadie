@@ -25,7 +25,7 @@ Before a session's process starts, Roadie runs a test command in the sandbox. If
 
 ## What the agent gets
 
-- **bash** runs as `user` without capabilities, in its own user, mount, PID, IPC and UTS namespaces and with a cleared environment. It sees read-only system directories (`/usr/local` is empty), certificates and DNS settings, a private `/tmp` for each command, the user's home (which persists) and the workspace. The workspace is read-only except for the `writable` paths, and its `.pi` directory is hidden.
+- **bash** runs as `user` without capabilities, in its own user, mount, PID, IPC and UTS namespaces and with a cleared environment. It sees read-only system directories (`/usr/local` is empty), certificates and DNS settings, a user list with only `user`, a private `/tmp` for each command, the user's home (which persists) and the workspace. The workspace is read-only except for the `writable` paths, and its `.pi` directory is hidden.
 - **Network**: `none` has no network. `public` reaches the internet and the systemd-resolved DNS stub, but not loopback, link-local, private, CGNAT/tailnet and ULA ranges or any address of the host.
 - **Tools**: the file tools, MCP tools and every unknown tool are denied, over any other permission rule, because they run in the agent process outside the sandbox. `bash`, `task`, questions and the `roadie_*` tools work, unless another rule denies them.
 - **Files**: regular files a command leaves in `$ROADIE_OUTBOX` are posted in the thread when it ends, up to 10 files and 25 MB together. Files people upload are readable under `uploads/`.

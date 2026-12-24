@@ -185,10 +185,12 @@ table ${table} {
 }
 
 /** The full argv before the command's own `bash -c <command>`. Host paths are read, nothing is changed. */
-export function sandboxArgv({ sandbox, unit, outbox, bins, addresses }: {
+export function sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }: {
   sandbox: Pick<SessionSandbox, 'policy' | 'workspace' | 'writable' | 'account'>
   unit: string
   outbox: string
+  /** Directory with the sandbox's own `passwd` and `group`. */
+  identity: string
   bins: { 'systemd-run': string; setpriv: string; bwrap: string }
   addresses: string[]
 }): string[] {
@@ -225,6 +227,7 @@ export function sandboxArgv({ sandbox, unit, outbox, bins, addresses }: {
     ...Object.entries(env).flatMap(([name, value]) => ['--setenv', name, value]),
     '--ro-bind', '/usr', '/usr', '--tmpfs', '/usr/local', ...system,
     '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', ...etc,
+    ...['passwd', 'group'].flatMap((name) => ['--ro-bind', path.join(identity, name), `/etc/${name}`]),
     '--bind', account.home, account.home,
     '--ro-bind', workspace, workspace, ...hiddenPi,
     ...writable.flatMap((dir) => ['--bind', dir, dir]),
@@ -252,6 +255,28 @@ async function limitDnsStub(uid: number): Promise<void | Error> {
   })
 }
 
+/**
+ * A passwd and group with only the sandbox user. Programs such as ssh refuse to
+ * run for a uid without a name, and the host's own files would list its accounts.
+ * Under /run, not the data directory: bwrap reads them as the sandbox user.
+ */
+function writeIdentity({ uid, gid, username, home }: IsolatedShellAccount): string {
+  const dir = `/run/roadie-sandbox/${uid}`
+  fs.mkdirSync(dir, { recursive: true, mode: 0o755 })
+  const files = {
+    passwd: `${username}:x:${uid}:${gid}::${home}:/bin/bash\n`,
+    group: `${username}:x:${gid}:\n`,
+  }
+  for (const [name, content] of Object.entries(files)) {
+    // Renamed into place, so a command starting now never reads half a file.
+    const temporary = path.join(dir, `.${name}-${crypto.randomUUID()}`)
+    fs.writeFileSync(temporary, content, { mode: 0o644 })
+    fs.chmodSync(temporary, 0o644)
+    fs.renameSync(temporary, path.join(dir, name))
+  }
+  return dir
+}
+
 /** Set up one command: its fresh outbox, the network filter, and the wrapper argv. */
 export async function prepareSandboxCommand(sandbox: SessionSandbox): Promise<SandboxCommand | Error> {
   const bins = { 'systemd-run': '', setpriv: '', bwrap: '' }
@@ -267,11 +292,12 @@ export async function prepareSandboxCommand(sandbox: SessionSandbox): Promise<Sa
       if (limited instanceof Error) return limited
     }
     const addresses = sandbox.policy.network === 'public' ? currentHostAddresses() : []
+    const identity = writeIdentity(sandbox.account)
     // Not os.tmpdir(): the sandbox user must be able to reach it.
     outbox = fs.mkdtempSync('/var/tmp/roadie-outbox-')
     fs.chownSync(outbox, sandbox.account.uid, sandbox.account.gid)
     const unit = `roadie-sandbox-${crypto.randomUUID()}`
-    return { argv: sandboxArgv({ sandbox, unit, outbox, bins, addresses }), unit, outbox }
+    return { argv: sandboxArgv({ sandbox, unit, outbox, identity, bins, addresses }), unit, outbox }
   } catch (cause) {
     if (outbox) fs.rmSync(outbox, { recursive: true, force: true })
     return refusal(cause instanceof Error ? cause.message : String(cause))

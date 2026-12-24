@@ -76,13 +76,19 @@ describe.skipIf(!canRunSandbox)('real sandbox', () => {
     expect(output).not.toContain('VITEST')
   })
 
+  test('has a user list with only its own user, which ssh needs', async () => {
+    const { output, exitCode } = await run('whoami; wc -l < /etc/passwd; wc -l < /etc/group; echo x >> /etc/passwd')
+    expect(output).toMatch(/^nobody\n1\n1\n/)
+    expect(exitCode).not.toBe(0)
+  })
+
   test('hides the host, workspace symlinks to it, .pi and /usr/local', async () => {
     const { output } = await run(`ls /; ls ${root}; cat link; ls -A .pi /usr/local; ls /etc; ls /home /root /var /run /opt; ls ${os.homedir()}`)
     expect(output).not.toContain('HOST-SECRET')
     expect(output).not.toContain('host-secret\n')
     expect(output).not.toContain('settings.json')
     for (const dir of ['/home', '/root', '/run', '/opt']) expect(output).toContain(`cannot access '${dir}'`)
-    expect(output).not.toMatch(/^(shadow|passwd|roadie.*)$/m)
+    expect(output).not.toMatch(/^(shadow|roadie.*)$/m)
   })
 
   test('writes only below writable paths, home and /tmp; home persists and /tmp does not', async () => {

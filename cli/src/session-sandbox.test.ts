@@ -145,7 +145,7 @@ describe('paths', () => {
 describe('wrapper', () => {
   const argv = (network: 'none' | 'public') => sandboxArgv({
     sandbox: { ...fakeSandbox(), policy: { ...fakeSandbox().policy, network } },
-    unit: 'u', outbox: '/var/tmp/o', addresses: ['203.0.113.7/32'],
+    unit: 'u', outbox: '/var/tmp/o', identity: '/run/i', addresses: ['203.0.113.7/32'],
     bins: { 'systemd-run': '/usr/bin/systemd-run', setpriv: '/usr/bin/setpriv', bwrap: '/usr/bin/bwrap' },
   })
 
