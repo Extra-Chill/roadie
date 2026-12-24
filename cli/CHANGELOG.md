@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.111.0] - 2026-12-24
+
+### Added
+- let host plugins give the agent tools with an agent_tools filter
+
 ## [0.110.0] - 2026-12-24
 
 ### Added
