@@ -223,6 +223,7 @@ function withProviderFilters(provider: AgentBackendProvider): AgentBackendProvid
   // spread would drop.
   return {
     id: provider.id,
+    ...(provider.enforcesSandbox && { enforcesSandbox: true }),
     owns: (sessionId) => provider.owns(sessionId),
     getBackend(directory) {
       const backend = provider.getBackend(directory)

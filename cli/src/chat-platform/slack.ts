@@ -323,6 +323,17 @@ export class SlackChatThread implements ChatThread {
     )
     return result instanceof Error ? result : undefined
   }
+  async sendFiles(files: Array<{ name: string; data: Buffer }>) {
+    for (const file of files) {
+      const sent = await this.options.api.uploadFile({
+        channel: this.parentId,
+        threadTs: this.options.threadTs,
+        filePath: file.name,
+        data: file.data,
+      })
+      if (sent instanceof Error) return sent
+    }
+  }
   async sendTyping() {}
   async rename() {}
   async syncTitle(title: string) {

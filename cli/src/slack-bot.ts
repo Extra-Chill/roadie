@@ -36,6 +36,7 @@ import {
   applicationDirectory,
   resolveSendChannel,
   validateApplicationDirectory,
+  validateSandboxCwd,
 } from './channel-policy.js'
 import { personHas, resolvePerson } from './identity.js'
 import {
@@ -484,6 +485,8 @@ export class NativeSlackBot {
       return new SlackApiError({ operation: 'send', detail: 'thread belongs to another workspace' })
     const channelId = resolveSendChannel(target?.channelId ?? options.channel)
     if (channelId instanceof Error) return channelId
+    const sandboxError = validateSandboxCwd([channelId], options.cwd)
+    if (sandboxError) return new SlackApiError({ operation: 'send', detail: sandboxError.message })
     if (options.channel && target && options.channel !== target.channelId)
       return new SlackApiError({ operation: 'send', detail: 'channel and thread targets disagree' })
     const policy = resolveChannelPolicy(channelId)

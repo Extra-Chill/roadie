@@ -96,7 +96,7 @@ import {
   reserveThreadIngress,
   runInThreadIngressSlot,
 } from './session-handler/thread-ingress.js'
-import { runShellCommand } from './commands/run-command.js'
+import { rawShellRefusal, runShellCommand } from './commands/run-command.js'
 import { getRoadieMetadata } from './discord-utils.js'
 import { registerInteractionHandler } from './interaction-handler.js'
 import { reportInterruptedOperatorRequests, subscribeToOperatorRequests } from './commands/operator-request.js'
@@ -171,6 +171,7 @@ import {
   resolveChannelPolicy,
   responseForPolicy,
   setChannelParentResolver,
+  validateSandboxCwd,
   applicationDirectory,
 } from './channel-policy.js'
 import { createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
@@ -1006,6 +1007,11 @@ export async function startDiscordBot({
             if (!(await allowShellCommand({ message, isCliInjectedPrompt }))) {
               return
             }
+            const refusal = rawShellRefusal(thread.id, thread.parentId)
+            if (refusal) {
+              await message.reply({ content: refusal })
+              return
+            }
             const shellDir = threadDir?.workingDirectory ?? projectDirectory
             const loadingReply = await message.reply({
               content: `Running \`${shellCmd.slice(0, 1900)}\`...`,
@@ -1228,6 +1234,11 @@ export async function startDiscordBot({
           if (shellCmd) {
             threadIngressSlot?.release()
             if (!(await allowShellCommand({ message, isCliInjectedPrompt }))) {
+              return
+            }
+            const refusal = rawShellRefusal(channel.id)
+            if (refusal) {
+              await message.reply({ content: refusal })
               return
             }
             const loadingReply = await message.reply({
@@ -1600,7 +1611,8 @@ export async function startDiscordBot({
       // project root itself is the default and needs no binding.
       let cwdDirectory: string | undefined
       if (marker.cwd) {
-        const cwdResult = await resolveSessionWorkingDirectory({
+        const sandboxError = validateSandboxCwd([thread.id, thread.parentId], marker.cwd)
+        const cwdResult = sandboxError ?? await resolveSessionWorkingDirectory({
           projectDirectory,
           candidatePath: marker.cwd,
         })

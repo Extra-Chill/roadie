@@ -41,8 +41,8 @@ test.each([
 test('uses the cached platform identity and checkout, not the ingress person hint', async () => {
   const addRemote = vi.fn(async () => undefined)
   const client = { mcp: { addRemote } } as unknown as AgentBackend
-  await registerSpeakerMcpServers(client, 'slack', '/checkout', { userId: 'speaker', personId: 'untrusted' })
-  expect(getKnownPerson).toHaveBeenCalledWith({ platform: 'slack', id: 'speaker' })
+  await registerSpeakerMcpServers(client, 'slack', '/checkout', { userId: 'speaker', personId: 'untrusted' }, { channelId: 'c' })
+  expect(getKnownPerson).toHaveBeenCalledWith({ platform: 'slack', id: 'speaker' }, 'c')
   expect(addRemote).toHaveBeenCalledWith({
     directory: '/checkout', name: personMcpServerName({ personKey: 'person', name: 'tools' }),
     url: servers[0]!.url, headers: { Authorization: 'Bearer token' }, owner: 'person',

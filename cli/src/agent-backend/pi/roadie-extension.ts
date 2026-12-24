@@ -29,6 +29,11 @@
 //   Its call goes to Roadie as an `input` UI request titled ROADIE_TASK_TITLE;
 //   Roadie spawns a child Pi session, prompts it, and answers with the child's
 //   final assistant text.
+// - Channel sandbox: with ROADIE_PI_SANDBOX set, replaces the bash tool with one
+//   that asks Roadie for a wrapper per command (SANDBOX_PREPARE_TITLE), runs
+//   the command in it, and reports its end (SANDBOX_FINISH_TITLE) so Roadie
+//   posts the outbox. Without a wrapper bash is denied; it never falls back to
+//   a normal shell.
 // - Injection guard: tool results whose tool
 //   and arguments match the session's `--injection-guard` patterns are scanned
 //   by an LLM judge (a plain, tool-less model call through Pi's own model
@@ -39,6 +44,7 @@
 //   sequences stripped from the text, so CLIs can hand images to the model.
 
 import type { ExtensionContext, SessionBeforeCompactEvent, SessionBeforeCompactResult } from '@earendil-works/pi-coding-agent'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { extractKittyGraphics } from 'kitty-graphics-agent/parser'
@@ -66,6 +72,9 @@ export const ROADIE_APPEND_COMMAND = 'roadie:append'
 /** customType marking the messages that command records (./events.ts maps them to user messages). */
 export const ROADIE_CONTEXT_TYPE = 'roadie:context'
 export const ROADIE_TASK_TITLE = 'roadie:task'
+/** Ask for the wrapper of one sandboxed bash command / report that it ended. */
+export const SANDBOX_PREPARE_TITLE = 'roadie:sandbox-prepare'
+export const SANDBOX_FINISH_TITLE = 'roadie:sandbox-finish'
 
 // Question tool contract shared by prompts and the chat UI.
 const QUESTION_DESCRIPTION = `Use this tool when you need to ask the user questions during execution. This allows you to:
@@ -1190,7 +1199,71 @@ function syncAgentTools(pi: ExtensionApi, registered: Map<string, string | undef
   }
 }
 
-export default function roadieExtension(pi: ExtensionApi) {
+type SandboxExecOptions = { onData: (data: Buffer) => void; signal?: AbortSignal; timeout?: number }
+
+/** Run one command in the wrapper Roadie gives for it. Throws, running nothing, without one. */
+export async function runSandboxed({ command, options, ui }: {
+  command: string
+  options: SandboxExecOptions
+  ui: Pick<Context['ui'], 'input'>
+}): Promise<{ exitCode: number | null }> {
+  const answer = await ui.input(SANDBOX_PREPARE_TITLE)
+  const wrapper = (answer ? JSON.parse(answer) : {}) as { argv?: string[]; unit?: string; error?: string }
+  if (!wrapper.argv?.length || !wrapper.unit) throw new Error(wrapper.error ?? 'The sandbox is unavailable, so bash is denied')
+  const [bin, ...args] = wrapper.argv
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let stop: (() => void) | undefined
+  try {
+    if (options.signal?.aborted) throw new Error('aborted')
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      // An empty environment but for PATH: the wrapper's own is readable inside.
+      const child = spawn(bin!, [...args, '/usr/bin/bash', '-c', command], {
+        cwd: '/', env: { PATH: '/usr/bin:/usr/sbin:/bin:/sbin' }, stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      // bwrap dies with its whole PID namespace.
+      stop = () => { child.kill('SIGKILL') }
+      options.signal?.addEventListener('abort', stop, { once: true })
+      if (options.timeout) timer = setTimeout(() => { timedOut = true; stop?.() }, options.timeout * 1000)
+      child.stdout.on('data', options.onData)
+      child.stderr.on('data', options.onData)
+      child.on('error', reject)
+      child.on('close', resolve)
+    })
+    if (options.signal?.aborted) throw new Error('aborted')
+    if (timedOut) throw new Error(`timeout:${options.timeout}`)
+    return { exitCode }
+  } finally {
+    clearTimeout(timer)
+    if (stop) options.signal?.removeEventListener('abort', stop)
+    const finished = await ui.input(SANDBOX_FINISH_TITLE, wrapper.unit)
+    const { output } = (finished ? JSON.parse(finished) : {}) as { output?: string }
+    if (output) options.onData(Buffer.from(`\n${output}\n`))
+  }
+}
+
+/**
+ * Replace Pi's bash tool with the sandboxed one, keeping its schema, output
+ * limits and streaming. Until this resolves true, every bash call is blocked.
+ */
+async function registerSandboxedBash(pi: ExtensionApi): Promise<boolean> {
+  const { createBashToolDefinition } = await import('@earendil-works/pi-coding-agent')
+  const base = createBashToolDefinition(process.cwd())
+  pi.registerTool({
+    ...(base as unknown as Parameters<ExtensionApi['registerTool']>[0]),
+    execute(callId, params, signal, onUpdate, ctx) {
+      const tool = createBashToolDefinition(ctx.cwd, {
+        operations: { exec: (command, _cwd, options) => runSandboxed({ command, options, ui: ctx.ui }) },
+      }) as unknown as Parameters<ExtensionApi['registerTool']>[0]
+      return tool.execute(callId, params, signal, onUpdate, ctx)
+    },
+  })
+  return true
+}
+
+export default async function roadieExtension(pi: ExtensionApi) {
+  const sandboxed = Boolean(process.env['ROADIE_PI_SANDBOX'])
+  const sandboxReady = sandboxed && await registerSandboxedBash(pi).catch(() => false)
   pi.on('session_before_compact', boundedCompaction)
   const toolNames = () => pi.getAllTools().map((tool) => tool.name)
   const pendingCorrections = new Map<number | undefined, string[]>()
@@ -1309,6 +1382,10 @@ export default function roadieExtension(pi: ExtensionApi) {
       JSON.stringify({ tool: event.toolName, callId: event.toolCallId, input: event.input, cwd: ctx.cwd }),
     )
     if (!allowed) return { block: true, reason: deniedToolReason(event.toolName) }
+    if (sandboxed) {
+      // The session's shell env carries its agent token: it stays out of the sandbox.
+      return event.toolName === 'bash' && !sandboxReady ? { block: true, reason: 'The sandbox is unavailable, so bash is denied' } : undefined
+    }
     if (event.toolName === 'bash' && typeof event.input.command === 'string') {
       const env = {
         ...readShellEnv(),

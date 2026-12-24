@@ -37,7 +37,7 @@ import type { AgentFormRequest } from '../agent-backend/events.js'
 import { getAgentBackendProvider, isRetiredSession } from '../agent-backend/registry.js'
 import { seedFromRetiredSession } from './retired-session-seed.js'
 import { registerSpeakerMcpServers, speakerMcpTurn } from '../person-mcp.js'
-import { applicationDirectory } from '../channel-policy.js'
+import { applicationDirectory, channelSandbox } from '../channel-policy.js'
 import { writeInjectionGuardConfig } from '../injection-guard-config.js'
 import { isAbortError } from '../utils.js'
 import {
@@ -3259,8 +3259,9 @@ export class ThreadSessionRuntime {
     if (input.contextOnly) input = { ...input, noReply: true }
     // Classify before person and channel rules add permissions to the input.
     if (isHostNotice(input, this.chat.botUserId)) input = { ...input, hostNotice: true }
-    input = applyPersonToIngress({ ...input, actorPlatform: this.chat.platform })
-    input = applyChannelPolicyToIngress({ input: { ...input, actorPlatform: this.chat.platform }, channelId: this.channelId || this.chat.parentId || this.threadId })
+    const policyChannelId = this.channelId || this.chat.parentId || this.threadId
+    input = applyPersonToIngress({ ...input, actorPlatform: this.chat.platform }, policyChannelId)
+    input = applyChannelPolicyToIngress({ input: { ...input, actorPlatform: this.chat.platform }, channelId: policyChannelId })
     if (!input.contextOnly) threadState.setSessionUsername(this.threadId, input.username)
     const botUserId = this.chat.botUserId
     if (!input.contextOnly && input.userId && input.userId !== botUserId) {
@@ -4180,6 +4181,9 @@ export class ThreadSessionRuntime {
       ? threadDir.projectDirectory
       : undefined
 
+    if (!getAgentBackendProvider().enforcesSandbox && (channelSandbox(this.thread.id) ?? channelSandbox(this.channelId))) {
+      return new Error('This channel is sandboxed, and the configured agent backend cannot enforce the sandbox')
+    }
     const getClientResult = await getAgentBackendProvider().initializeForDirectory(directory, {
       originalRepoDirectory,
       channelId: this.channelId,
@@ -4235,6 +4239,7 @@ export class ThreadSessionRuntime {
       const createResult = await getClient().sessions.create({
         directory: this.sdkDirectory,
         permission: sessionPermissions,
+        channelIds: [this.thread.id, ...(this.channelId ? [this.channelId] : [])],
       })
       if (createResult instanceof Error) {
         logger.error(

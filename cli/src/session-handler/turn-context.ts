@@ -7,7 +7,7 @@
 import { agentBackendLabel } from '../agent-backend/registry.js'
 import type { AgentToolRequest } from '../agent-tools.js'
 import type { ChatThread } from '../chat-platform/types.js'
-import { channelContextBinding } from '../channel-policy.js'
+import { channelContextBinding, channelSandbox } from '../channel-policy.js'
 import {
   isContextProviderConfigured,
   renderContextSections,
@@ -158,10 +158,12 @@ export async function resolveTurnContext({
 }): Promise<string> {
   if (input.contextOnly || !isContextProviderConfigured()) return ''
   const speaker = contextSpeaker({ platform: chat.platform, input })
-  const key = speakerKey(speaker)
+  // Host sections may describe what the session can do, so a sandbox change asks again.
+  const sandbox = channelSandbox(threadId) ?? channelSandbox(channelId)
+  const key = `${speakerKey(speaker)}${sandbox ? ` ${JSON.stringify(sandbox)}` : ''}`
   const previous = lastSpeakerKey
   if (previous === key) return ''
-  if (key === 'none') {
+  if (speakerKey(speaker) === 'none') {
     setLastSpeakerKey(key)
     return ''
   }

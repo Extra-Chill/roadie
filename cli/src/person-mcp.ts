@@ -79,7 +79,7 @@ export async function registerSpeakerMcpServers(
   // cache entry has expired. Fall back to the last known lookup (issue #412),
   // and after a restart, when neither survives, look the speaker up again
   // (deduplicated and bounded by the identity timeout, issue #525).
-  const person = getKnownPerson(actor) ?? await resolveSpeaker(actor, context)
+  const person = getKnownPerson(actor, context?.channelId) ?? await resolveSpeaker(actor, context)
   if (!person?.allowed) {
     sessionLogger.warn(`[PERSON-MCP] no known identity for ${platform}:${input.userId}; person MCP servers not refreshed for this turn`)
     return { ...NO_SPEAKER_MCP }
