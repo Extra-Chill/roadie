@@ -113,6 +113,8 @@ export type ChatThread = {
   sendNotice(content: string, options?: { replyTo?: string }): Promise<Error | ChatMessage>
   /** Formatted content (markdown, tables). Long content is split. Silent unless `notify`. */
   sendMessage(content: string, options?: { notify?: boolean }): Promise<ChatMessage>
+  /** Post files, silently. Optional: platforms without it report files as not posted. */
+  sendFiles?(files: Array<{ name: string; data: Buffer }>): Promise<Error | void>
   /** One rendered session part (assistant text, tool line). Silent unless `notify`. */
   sendPart(
     content: string,

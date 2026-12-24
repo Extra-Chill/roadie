@@ -40,6 +40,12 @@
 // deny, so delegation is one level deep, and aborting a parent aborts its
 // running children.
 //
+// Channel sandbox (channel policy `sandbox`, ../../session-sandbox.ts): resolved
+// from the current policy whenever a session's process is needed. A process
+// started under another sandbox (or none) is stopped and restarted. In a
+// sandboxed session the extension owns the bash tool and asks here for each
+// command's wrapper; every other local tool is denied last, over all rules.
+//
 // Gap: no OAuth through Roadie (sign in with `pi` itself).
 
 import fs from 'node:fs'
@@ -65,7 +71,7 @@ import { readPiSessionMessages } from './session-file.js'
 import { roadieToolSchemas, runRoadieTool } from '../../roadie-tools.js'
 import { ROADIE_PI_BASE_PROMPT } from './prompt.js'
 import { agentFor, piAgents } from './agents.js'
-import { FORM_TITLE, ROADIE_APPEND_COMMAND } from './roadie-extension.js'
+import { FORM_TITLE, ROADIE_APPEND_COMMAND, SANDBOX_FINISH_TITLE, SANDBOX_PREPARE_TITLE } from './roadie-extension.js'
 import { McpFormRequests } from './form-requests.js'
 import { permissionToolName, projectMcpServers, writeMcpFile, type PiMcpServer } from './mcp.js'
 import { appendFileEditEvents, isFileEditTool } from '../../file-edit-log.js'
@@ -82,7 +88,20 @@ import {
   applyTurnAttributionEnv,
   resolveTurnAttribution,
 } from '../../turn-attribution-env.js'
+import { isChannelPolicyConfigured, isSandboxedDirectory } from '../../channel-policy.js'
+import {
+  contextFileIsSafe,
+  finishSandboxCommand,
+  prepareSandboxCommand,
+  probeSandbox,
+  resolveSessionSandbox,
+  sandboxAllowsTool,
+  sandboxPrompt,
+  type SandboxCommand,
+  type SessionSandbox,
+} from '../../session-sandbox.js'
 import { ensureIsolatedShellWrapper } from '../../isolated-shell.js'
+import { getThreadIdBySessionId } from '../../database.js'
 import { PI_KEY_ENV } from './pool.js'
 import { getCurrentVersion } from '../../upgrade.js'
 import { createLogger } from '../../logger.js'
@@ -237,6 +256,9 @@ export type PiBackendOptions = {
   isolateShells?: { username: string; dataDir: string; agentDir: string | null }
   /** Injectable for tests: how the isolation wrapper is ensured. Defaults to the real setup. */
   ensureIsolatedShell?: typeof ensureIsolatedShellWrapper
+  /** Injectable for tests: channel sandbox resolution and its start probe. */
+  resolveSandbox?: typeof resolveSessionSandbox
+  probeSandbox?: typeof probeSandbox
 }
 
 type PiCommand = { name: string; description?: string; source: 'extension' | 'prompt' | 'skill' }
@@ -270,6 +292,10 @@ type RunningSession = {
   defaultThinking?: string
   /** Set when this session was spawned by a parent's task tool. */
   childOf?: string
+  /** The channel sandbox this process was started for. */
+  sandbox?: SessionSandbox
+  /** Sandboxed bash commands in progress, by unit. */
+  sandboxCommands: Map<string, SandboxCommand>
   /** Resolved when the session's current turn ends (task children wait on it). */
   idleWaiters: Array<() => void>
 }
@@ -329,13 +355,18 @@ export function permissionForToolCall({ tool, input, cwd }: { tool: string; inpu
   return checks
 }
 
-export function decidePermission({ rules, tool, input, cwd }: {
+export function decidePermission({ rules, tool, input, cwd, sandboxed = false }: {
   rules: AgentPermissionRule[]
   tool: string
   input: Record<string, unknown>
   cwd: string
+  /** The session's channel is sandboxed: tools that run in the Pi process are denied whatever the rules say. */
+  sandboxed?: boolean
 }): { action: 'allow' | 'deny' | 'ask'; permission: string; patterns: string[] } {
-  const checks = permissionForToolCall({ tool, input, cwd })
+  const all = permissionForToolCall({ tool, input, cwd })
+  if (sandboxed && !sandboxAllowsTool(tool)) return { action: 'deny', permission: all[0]!.permission, patterns: all[0]!.targets }
+  // The path scan of a bash command is advisory; the sandbox is the real boundary.
+  const checks = sandboxed ? all.filter((check) => check.permission !== 'external_directory') : all
   let asked: { permission: string; patterns: string[] } | undefined
   for (const check of checks) {
     // Per-person MCP tools are denied unless the session's own rules allow
@@ -392,6 +423,7 @@ function readSessionHeader(file: string): { id: string; cwd: string; createdAt: 
 
 export class PiBackendProvider implements AgentBackendProvider {
   readonly id = 'pi'
+  readonly enforcesSandbox = true
   private sessions = new Map<string, RunningSession>()
   /**
    * Pool keys for tool shells, one per session. A Pi process's own key is
@@ -499,7 +531,7 @@ export class PiBackendProvider implements AgentBackendProvider {
     const running = [...this.sessions.values()].find((session) => session.directory === directory && session.process.running)
     const probe = running?.process ?? PiProcess.spawn({
       bin: this.options.bin,
-      args: [...this.spawnArgs([], directory).filter((arg, i, all) => arg !== '--session-dir' && all[i - 1] !== '--session-dir'), '--no-session'],
+      args: [...this.spawnArgs([], directory, undefined, !isSandboxedDirectory(directory)).filter((arg, i, all) => arg !== '--session-dir' && all[i - 1] !== '--session-dir'), '--no-session'],
       cwd: directory,
       env: { ...process.env, ...this.options.env },
     })
@@ -546,6 +578,7 @@ export class PiBackendProvider implements AgentBackendProvider {
         '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-context-files',
         ...(this.options.model ? ['--model', this.options.model] : []),
         ...(entryId ? ['--session', file] : ['--fork', file]),
+        ...(isSandboxedDirectory(header.cwd) ? ['--no-approve'] : []),
       ],
       cwd: header.cwd,
       env: { ...process.env, ...this.options.env },
@@ -581,7 +614,8 @@ export class PiBackendProvider implements AgentBackendProvider {
       bin: this.options.bin,
       args: ['--no-session', '--no-tools', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-context-files',
         // `minimal`, not `off`: adaptive-thinking models reject disabled thinking.
-        '--system-prompt', TITLE_REQUEST_SYSTEM, '--model', model, '--thinking', 'minimal'],
+        '--system-prompt', TITLE_REQUEST_SYSTEM, '--model', model, '--thinking', 'minimal',
+        ...(isSandboxedDirectory(directory) ? ['--no-approve'] : [])],
       cwd: directory,
       env: { ...scrubbedProcessEnv(), ...this.options.env, ...(poolKey && { [PI_KEY_ENV]: poolKey }) },
     })
@@ -684,14 +718,16 @@ export class PiBackendProvider implements AgentBackendProvider {
     return name ? path.join(this.options.sessionDir, name) : undefined
   }
 
-  private spawnArgs(extra: string[], directory: string): string[] {
+  private spawnArgs(extra: string[], directory: string, sandbox?: SessionSandbox, approve = !sandbox): string[] {
     return [
       '--session-dir', this.options.sessionDir,
       '--system-prompt', this.options.systemPrompt ?? ROADIE_PI_BASE_PROMPT,
       // Projects bound to Roadie channels are operator-approved: Pi loads
       // their skills, prompt templates and `.pi` resources.
-      '--approve',
-      ...(this.options.contextFiles === false ? ['--no-context-files'] : []),
+      // A sandboxed channel's workspace is not trusted with code in this process.
+      approve ? '--approve' : '--no-approve',
+      ...(sandbox ? ['--exclude-tools', 'read,edit,write,grep,find,ls,powershell'] : []),
+      ...(this.options.contextFiles === false || (sandbox && !contextFileIsSafe(sandbox)) ? ['--no-context-files'] : []),
       '-e', extensionPath(),
       ...(this.options.model ? ['--model', this.options.model] : []),
       ...extra,
@@ -730,25 +766,32 @@ export class PiBackendProvider implements AgentBackendProvider {
   }
 
   /** Start a Pi process and wire it to the event stream. */
-  private async start({ directory, extra, title }: { directory: string; extra: string[]; title?: string }): Promise<RunningSession | Error> {
+  private async start({ directory: requested, extra, title, sandbox }: { directory: string; extra: string[]; title?: string; sandbox: SessionSandbox | undefined }): Promise<RunningSession | Error> {
+    // A sandboxed session always works in the channel's workspace, whatever
+    // directory it was bound to before.
+    const directory = sandbox?.directory ?? requested
     // Fail closed: under --isolate-shells a session whose bash tool would run
-    // unisolated must not start at all.
-    if (this.options.isolateShells) {
+    // unisolated must not start at all. A sandboxed bash never uses Pi's shell.
+    if (sandbox) {
+      const probed = await (this.options.probeSandbox ?? probeSandbox)(sandbox)
+      if (probed instanceof Error) return new AgentRequestError({ detail: probed.message })
+    } else if (this.options.isolateShells) {
       const prepared = await this.prepareShellIsolation()
       if (prepared instanceof Error) return new AgentRequestError({ detail: prepared.message })
     }
     const processId = crypto.randomUUID()
     const systemFile = path.join(this.options.sessionDir, `system-${processId}.md`)
-    fs.writeFileSync(systemFile, '')
+    fs.writeFileSync(systemFile, sandbox ? sandboxPrompt(sandbox) : '')
     const mcpFile = path.join(this.options.sessionDir, `mcp-${processId}.json`)
-    writeMcpFile(mcpFile, this.mcpServersFor(directory))
+    // MCP tools are denied in a sandbox, so their servers never start either.
+    writeMcpFile(mcpFile, sandbox ? {} : this.mcpServersFor(directory))
     let ownSessionId: string | undefined
     const poolKey = this.options.pool?.issueKey(() => ownSessionId)
     const shellEnvFile = path.join(this.options.sessionDir, `shell-env-${processId}.json`)
     fs.writeFileSync(shellEnvFile, '{}', { mode: 0o600 })
     const child = PiProcess.spawn({
       bin: this.options.bin,
-      args: this.spawnArgs(extra, directory),
+      args: this.spawnArgs(extra, directory, sandbox),
       cwd: directory,
       env: {
         // Pi's tool shells inherit Pi's environment, so the bot's database
@@ -759,6 +802,7 @@ export class PiBackendProvider implements AgentBackendProvider {
         ROADIE_PI_SYSTEM_FILE: systemFile,
         ROADIE_PI_TOOLS_FILE: this.toolsFile,
         ROADIE_PI_MCP_FILE: mcpFile,
+        ...(sandbox && { ROADIE_PI_SANDBOX: '1' }),
         // The extension's native MCP client names Roadie in clientInfo.
         ROADIE_VERSION,
         // The extension's injection guard reads per-session scan patterns
@@ -809,6 +853,8 @@ export class PiBackendProvider implements AgentBackendProvider {
       updatedAt: Date.now(),
       busy: false,
       idleWaiters: [],
+      sandboxCommands: new Map(),
+      ...(sandbox && { sandbox }),
       ...(state.model && { model: { provider: state.model.provider, id: state.model.id } }),
       ...(state.thinkingLevel && { thinking: state.thinkingLevel, defaultThinking: state.thinkingLevel }),
     }
@@ -818,6 +864,8 @@ export class PiBackendProvider implements AgentBackendProvider {
     child.onExit(() => {
       clearTimeout(session.idleTimer)
       for (const resolve of session.idleWaiters.splice(0)) resolve()
+      for (const command of session.sandboxCommands.values()) void finishSandboxCommand({ command })
+      session.sandboxCommands.clear()
       if (poolKey) this.options.pool?.revokeKey(poolKey)
       if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
       fs.rmSync(systemFile, { force: true })
@@ -837,22 +885,95 @@ export class PiBackendProvider implements AgentBackendProvider {
 
   /** The running process for a session, resuming it from its file if needed. */
   private async ensure(sessionId: string, directory?: string): Promise<RunningSession | Error> {
+    const file = this.findSessionFile(sessionId)
+    const header = file ? readSessionHeader(file) : undefined
+    const sandbox = await this.sandboxFor(sessionId, header?.cwd ?? this.sessions.get(sessionId)?.directory ?? directory ?? '')
+    if (sandbox instanceof Error) return new AgentRequestError({ detail: sandbox.message })
     const running = this.sessions.get(sessionId)
-    if (running?.process.running) return running
+    if (running?.process.running) {
+      if (running.sandbox?.key === sandbox?.key) return running
+      // Started under another sandbox, or none: never reuse it.
+      logger.log(`Restarting Pi session ${sessionId}: the channel's sandbox changed`)
+      this.cancelQuestions(sessionId, { permissions: true })
+      await running.process.kill()
+    }
     // A process being stopped (idle stop, finished subagent) cannot take new
     // requests; let it exit, then resume the session from its file.
     if (running && !running.process.exited) await running.process.kill()
     const inFlight = this.starting.get(sessionId)
-    if (inFlight) return inFlight
-    const file = this.findSessionFile(sessionId)
-    if (!file) return new AgentRequestError({ detail: `Pi session ${sessionId} not found` })
-    const cwd = readSessionHeader(file)?.cwd ?? directory
+    if (inFlight) {
+      const session = await inFlight
+      return session instanceof Error || session.sandbox?.key === sandbox?.key ? session : this.ensure(sessionId, directory)
+    }
+    if (!file || !fs.existsSync(file)) return new AgentRequestError({ detail: `Pi session ${sessionId} not found` })
+    const cwd = header?.cwd ?? directory
     if (!cwd) return new AgentRequestError({ detail: `Pi session ${sessionId} has no working directory` })
-    const started = this.start({ directory: cwd, extra: ['--session', file] })
+    if (sandbox && header && header.cwd !== sandbox.directory) setSessionHeaderCwd(file, sandbox.directory)
+    const started = this.start({ directory: cwd, extra: ['--session', file], sandbox })
     this.starting.set(sessionId, started)
     const result = await started
     this.starting.delete(sessionId)
     return result
+  }
+
+  /**
+   * The sandbox the session's channel has now. The thread binding names the
+   * channel; the last turn's channel id covers threads whose parent the
+   * platform has not cached.
+   */
+  private async sandboxFor(sessionId: string, directory: string): Promise<SessionSandbox | undefined | Error> {
+    if (!isChannelPolicyConfigured() && !this.options.resolveSandbox) return undefined
+    const ids = await Promise.all([
+      getThreadIdBySessionId(sessionId),
+      resolveTurnAttribution(sessionId).then((turn) => [turn?.threadId, turn?.channelId] as const),
+    ]).catch((cause) => new Error('Could not read the session\'s channel, so its sandbox cannot be determined', { cause }))
+    if (ids instanceof Error) return ids
+    const [threadId, [turnThreadId, turnChannelId]] = ids
+    const channelIds = [threadId, ...(!threadId || threadId === turnThreadId ? [turnChannelId] : [])].filter((id): id is string => Boolean(id))
+    return (this.options.resolveSandbox ?? resolveSessionSandbox)({ channelIds, directory })
+  }
+
+  /** Give the extension the wrapper for one bash command, under the current policy. */
+  private async prepareSandbox(session: RunningSession, uiId: string) {
+    const answer = async (): Promise<{ argv: string[]; unit: string; outbox: string } | Error> => {
+      if (!session.sandbox) return new Error('This session is not sandboxed')
+      const current = await this.sandboxFor(session.childOf ?? session.id, session.directory)
+      if (current instanceof Error) return current
+      if (current?.key !== session.sandbox.key) return new Error('The sandbox settings of this channel changed. They apply from the next message.')
+      const command = await prepareSandboxCommand(current)
+      if (command instanceof Error) return command
+      if (session.process.exited) {
+        await finishSandboxCommand({ command })
+        return new Error('The session ended')
+      }
+      session.sandboxCommands.set(command.unit, command)
+      return command
+    }
+    const result = await answer().catch((error: unknown) => error instanceof Error ? error : new Error(String(error)))
+    session.process.send({
+      type: 'extension_ui_response',
+      id: uiId,
+      value: JSON.stringify(result instanceof Error ? { error: result.message } : { argv: result.argv, unit: result.unit }),
+    })
+  }
+
+  /** A sandboxed command ended: kill its leftovers and post its outbox to the session's thread. */
+  private async finishSandbox(session: RunningSession, uiId: string, unit: string) {
+    const command = session.sandboxCommands.get(unit)
+    session.sandboxCommands.delete(unit)
+    const output = command
+      ? await finishSandboxCommand({ command, post: (files) => this.postFiles(session.childOf ?? session.id, files) })
+      : ''
+    session.process.send({ type: 'extension_ui_response', id: uiId, value: JSON.stringify({ output }) })
+  }
+
+  private async postFiles(sessionId: string, files: Array<{ name: string; data: Buffer }>): Promise<void | Error> {
+    const threadId = await getThreadIdBySessionId(sessionId)
+    // Imported here: the session runtime imports the backend.
+    const { getRuntime } = await import('../../session-handler/runtime-registry.js')
+    const chat = threadId ? getRuntime(threadId)?.chat : undefined
+    if (!chat?.sendFiles) return new Error('this chat cannot receive files')
+    return chat.sendFiles(files)
   }
 
   private onRecord(session: RunningSession, record: PiRecord) {
@@ -907,6 +1028,14 @@ export class PiBackendProvider implements AgentBackendProvider {
       void this.runTool(session, uiId, String(record.placeholder ?? ''))
       return
     }
+    if (record.method === 'input' && record.title === SANDBOX_PREPARE_TITLE) {
+      void this.prepareSandbox(session, uiId)
+      return
+    }
+    if (record.method === 'input' && record.title === SANDBOX_FINISH_TITLE) {
+      void this.finishSandbox(session, uiId, String(record.placeholder ?? ''))
+      return
+    }
     if (record.method === 'input' && record.title === TASK_TITLE) {
       void this.runTask(session, uiId, String(record.placeholder ?? ''))
       return
@@ -932,6 +1061,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       tool: call.tool,
       input: call.input,
       cwd: call.cwd || session.directory,
+      sandboxed: Boolean(session.sandbox),
     })
     if (decision.action !== 'allow') {
       const rules = [...(this.turnAgentRules.get(session.id) ?? []), ...(session.turnPermissions?.rules ?? this.rulesFor(session.id))]
@@ -1103,7 +1233,12 @@ export class PiBackendProvider implements AgentBackendProvider {
       respond({ error: 'Subagent depth limit reached (1); subagents cannot delegate further' })
       return
     }
-    const child = await this.start({ directory: session.directory, extra: [] })
+    const sandbox = await this.sandboxFor(session.id, session.directory)
+    if (sandbox instanceof Error) {
+      respond({ error: sandbox.message })
+      return
+    }
+    const child = await this.start({ directory: session.directory, extra: [], sandbox })
     if (child instanceof Error) {
       respond({ error: `Could not start the subagent session: ${child.message}` })
       return
@@ -1162,7 +1297,7 @@ export class PiBackendProvider implements AgentBackendProvider {
   private refreshMcp(directory: string) {
     const servers = this.mcpServersFor(directory)
     for (const session of this.sessions.values()) {
-      if (session.directory === directory && session.process.running) writeMcpFile(session.mcpFile, servers)
+      if (session.directory === directory && session.process.running && !session.sandbox) writeMcpFile(session.mcpFile, servers)
     }
   }
 
@@ -1409,8 +1544,10 @@ export class PiBackendProvider implements AgentBackendProvider {
   private sessionOperations(): AgentSessionOperations {
     return {
       generateTitle: async (input) => this.generateTitle(input),
-      create: async ({ directory, permission, title }) => {
-        const session = await this.start({ directory, extra: [], ...(title && { title }) })
+      create: async ({ directory, permission, title, channelIds }) => {
+        const sandbox = await (this.options.resolveSandbox ?? resolveSessionSandbox)({ channelIds: channelIds ?? [], directory })
+        if (sandbox instanceof Error) return new AgentRequestError({ detail: sandbox.message })
+        const session = await this.start({ directory, extra: [], sandbox, ...(title && { title }) })
         if (session instanceof Error) return session
         if (permission) {
           this.permissionRules.set(session.id, permission)
@@ -1479,7 +1616,10 @@ export class PiBackendProvider implements AgentBackendProvider {
         }
         // Pi messages carry no agent; the turn's is stamped on its replies.
         if (!noReply) session.translator.setTurnAgent(agent)
-        if (turnSystem !== undefined) fs.writeFileSync(session.systemFile, turnSystem)
+        if (turnSystem !== undefined) {
+          // Here rather than in the pinned prompt, which may predate the sandbox.
+          fs.writeFileSync(session.systemFile, session.sandbox ? `${turnSystem}\n\n${sandboxPrompt(session.sandbox)}` : turnSystem)
+        }
         await this.writeShellEnv(session.shellEnvFile, sessionId)
         if (model && (model.providerId !== session.model?.provider || model.modelId !== session.model?.id)) {
           const set = await session.process.request<PiModel>({ type: 'set_model', provider: model.providerId, modelId: model.modelId })

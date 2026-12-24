@@ -43,7 +43,8 @@ export type AgentSessionOperations = {
    * Omit `directory` to let the backend resolve the session by id alone.
    */
   setTitle?(input: { sessionId: string; directory?: string; title: string }): Promise<void | Error>
-  create(input: { directory: string; permission?: AgentPermissionRule[]; title?: string }): Promise<AgentSession | Error>
+  /** `channelIds`: the thread the session is for and its channel, whose policy decides the sandbox. */
+  create(input: { directory: string; permission?: AgentPermissionRule[]; title?: string; channelIds?: string[] }): Promise<AgentSession | Error>
   /**
    * Undefined when the backend has no such session. Omit `directory` to let
    * the backend resolve the session by id alone.
@@ -299,6 +300,11 @@ export type AgentBackendInitializeOptions = {
 export type AgentBackendProvider = {
   /** Name used in logs. */
   readonly id: string
+  /**
+   * The provider enforces the channel policy's `sandbox`. Without it, sessions
+   * of a sandboxed channel are refused.
+   */
+  readonly enforcesSandbox?: boolean
   /**
    * Whether this provider runs or can resume `sessionId`. A thread bound to a
    * session no provider owns (e.g. one from a retired backend,

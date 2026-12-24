@@ -42,10 +42,12 @@ export type PreprocessResult = {
  * is never treated as that person. Explicit agent/model on the input win;
  * person permission rules are added to any explicit ones.
  */
-export function applyPersonToIngress(input: IngressInput): IngressInput {
+export function applyPersonToIngress(input: IngressInput, channelId?: string): IngressInput {
   if (!isIdentityConfigured()) return input
   if (!input.userId || (input.actorVia ?? 'chat') !== 'chat') return input
-  const person = getCachedPerson({ platform: input.actorPlatform ?? 'discord', id: input.userId })
+  const actor = { platform: input.actorPlatform ?? 'discord', id: input.userId }
+  // Any answer beats none: without a person their restrictions would be dropped.
+  const person = getCachedPerson(actor, channelId) ?? getCachedPerson(actor)
   if (!person?.allowed) return input
   // Every person turn resets the session's person-scoped MCP access to the
   // speaker's own servers (none when they have no config).

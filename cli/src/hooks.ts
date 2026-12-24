@@ -16,7 +16,7 @@ import { createLogger, LogPrefix } from './logger.js'
 import type { AgentBackendProvider, AgentDefinition, AgentPermissionRule, AgentProviderCatalog } from './agent-backend/types.js'
 import type { AgentChildSessionStatus } from './agent-backend/events.js'
 import type { PermissionRulesContext } from './permission-policy.js'
-import type { ChannelPolicy } from './channel-policy.js'
+import type { ChannelPolicy, SandboxPolicy } from './channel-policy.js'
 import type { ContextRequest, ContextSection } from './context-provider.js'
 import type { IdentityActor, IdentityContext, PersonLookup } from './identity.js'
 import type { PromptSection } from './prompt-config.js'
@@ -40,7 +40,7 @@ export interface RoadieFilters {
    * null (nobody vouches for the actor) denies. `ttlSeconds` sets the cache
    * lifetime (default 300, max 3600, 0 = no caching).
    */
-  person: [PersonLookup | null, { actor: IdentityActor; context: IdentityContext }]
+  person: [PersonLookup | null, { actor: IdentityActor; context: IdentityContext; sandbox?: SandboxPolicy }]
   /**
    * Text of the private welcome sent to a newly admitted person (and shown by
    * /start). The value starts as Roadie's generic default; null or '' disables it.

@@ -21,6 +21,7 @@
 //
 // The filter starts from null; returning null (nobody vouches for the actor)
 // denies. `actor` is { platform, id, name? }; `context` is { guildId?, channelId? }.
+// `sandbox` is { user, writable, network } in a sandboxed channel (channel policy).
 //
 // Caching: an answer is reused for ttlSeconds (default 300, max 3600). After
 // that, an allowed person is still answered from the last lookup (up to an
@@ -39,6 +40,7 @@
 // `lookupFailed` denies access (fail closed) and logs why.
 
 import { applyFiltersAsync, hasFilter } from './hooks.js'
+import { channelSandbox, type SandboxPolicy } from './channel-policy.js'
 import { createLogger, LogPrefix } from './logger.js'
 import { isValidPoolId } from './credentials/store.js'
 import { MCP_NAME_PATTERN, isAllowedMcpUrl } from './credentials/person-mcp-store.js'
@@ -141,15 +143,29 @@ function cacheKey(actor: IdentityActor): string {
 }
 
 /**
+ * The filter sees the channel's sandbox and may answer differently for it, so
+ * a sandboxed answer is cached beside the actor's plain one.
+ */
+function lookupKey(actor: IdentityActor, sandbox: SandboxPolicy | undefined): string {
+  return sandbox ? `${cacheKey(actor)}\0${JSON.stringify(sandbox)}` : cacheKey(actor)
+}
+
+/** Every key an actor has in a map, the most recently written first. */
+function actorKeys(map: Map<string, unknown>, actor: IdentityActor): string[] {
+  const key = cacheKey(actor)
+  return [...map.keys()].filter((entry) => entry === key || entry.startsWith(`${key}\0`)).reverse()
+}
+
+/**
  * Drop cached people (all, or one actor). For one actor this also forgets an
  * in-flight lookup, so the next resolvePerson asks the host again (used after
  * the host links the actor's identity).
  */
 export function clearIdentityCache(actor?: IdentityActor) {
   if (actor) {
-    cache.delete(cacheKey(actor))
-    lastKnown.delete(cacheKey(actor))
-    inflight.delete(cacheKey(actor))
+    for (const map of [cache, lastKnown, inflight]) {
+      for (const key of actorKeys(map, actor)) map.delete(key)
+    }
     generations.set(cacheKey(actor), (generations.get(cacheKey(actor)) ?? 0) + 1)
     return
   }
@@ -159,16 +175,32 @@ export function clearIdentityCache(actor?: IdentityActor) {
 
 /**
  * Cached person for an actor, without running the lookup. Used by synchronous
- * permission checks after an entry point has called resolvePerson.
+ * permission checks after an entry point has called resolvePerson. With a
+ * channel, only an answer for that channel's sandbox; otherwise the latest.
  */
-export function getCachedPerson(actor: IdentityActor): Person | undefined {
-  const entry = cache.get(cacheKey(actor))
+export function getCachedPerson(actor: IdentityActor, channelId?: string): Person | undefined {
+  if (channelId) return cachedPerson(lookupKey(actor, channelSandbox(channelId)))
+  for (const key of actorKeys(cache, actor)) {
+    const person = cachedPerson(key)
+    if (person) return person
+  }
+  return undefined
+}
+
+function cachedPerson(key: string): Person | undefined {
+  const entry = cache.get(key)
   if (!entry) return undefined
   if (entry.expiresAt <= Date.now()) {
-    cache.delete(cacheKey(actor))
+    cache.delete(key)
     return undefined
   }
   return entry.person
+}
+
+function cachePerson(key: string, entry: CacheEntry) {
+  // Deleted first, so the map stays in write order (actorKeys).
+  cache.delete(key)
+  cache.set(key, entry)
 }
 
 /**
@@ -177,10 +209,10 @@ export function getCachedPerson(actor: IdentityActor): Person | undefined {
  * runs after its entry point resolved the person but may outlive the cache
  * TTL (queued turns), where no guild/channel context exists to look up again.
  */
-export function getKnownPerson(actor: IdentityActor): Person | undefined {
-  const cached = getCachedPerson(actor)
+export function getKnownPerson(actor: IdentityActor, channelId?: string): Person | undefined {
+  const cached = getCachedPerson(actor, channelId)
   if (cached) return cached
-  const known = lastKnown.get(cacheKey(actor))
+  const known = lastKnown.get(lookupKey(actor, channelSandbox(channelId)))
   if (!known?.person.allowed) return undefined
   if (Date.now() - known.resolvedAt > STALE_WINDOW_SECONDS * 1000) return undefined
   return known.person
@@ -205,12 +237,13 @@ export async function resolvePerson({
 }): Promise<Person | null> {
   if (!isIdentityConfigured()) return null
 
-  const cached = getCachedPerson(actor)
+  const sandbox = channelSandbox(context.channelId)
+  const key = lookupKey(actor, sandbox)
+  const cached = cachedPerson(key)
   if (cached) return cached
 
-  const key = cacheKey(actor)
   const pending = inflight.get(key)
-  const lookup = pending ?? startLookup({ key, actor, context })
+  const lookup = pending ?? startLookup({ key, actor, context, sandbox })
   const known = lastKnown.get(key)
   const now = Date.now()
   if (!known?.person.allowed || now - known.resolvedAt > STALE_WINDOW_SECONDS * 1000) return lookup
@@ -220,7 +253,7 @@ export async function resolvePerson({
       logger.warn(`[IDENTITY] background refresh failed for ${key}: ${error instanceof Error ? error.message : String(error)}`)
     })
   }
-  cache.set(key, { person: known.person, expiresAt: now + FAILURE_TTL_SECONDS * 1000 })
+  cachePerson(key, { person: known.person, expiresAt: now + FAILURE_TTL_SECONDS * 1000 })
   return known.person
 }
 
@@ -228,13 +261,15 @@ function startLookup({
   key,
   actor,
   context,
+  sandbox,
 }: {
   key: string
   actor: IdentityActor
   context: IdentityContext
+  sandbox?: SandboxPolicy
 }): Promise<Person> {
-  const generation = generations.get(key) ?? 0
-  const promise = lookupPerson({ key, actor, context, generation }).finally(() => {
+  const generation = generations.get(cacheKey(actor)) ?? 0
+  const promise = lookupPerson({ key, actor, context, sandbox, generation }).finally(() => {
     if (inflight.get(key) === promise) inflight.delete(key)
   })
   inflight.set(key, promise)
@@ -245,11 +280,13 @@ async function lookupPerson({
   key,
   actor,
   context,
+  sandbox,
   generation,
 }: {
   key: string
   actor: IdentityActor
   context: IdentityContext
+  sandbox?: SandboxPolicy
   generation: number
 }): Promise<Person> {
   // The filter supplies the person. An actor nobody vouches for is denied
@@ -257,8 +294,8 @@ async function lookupPerson({
   // fall back to the last successful lookup, else deny as a lookup failure.
   // Either way only for the short failure TTL, so the next message retries.
   let failed = false
-  const current = () => (generations.get(key) ?? 0) === generation
-  const result = await applyFiltersAsync('person', null, { actor, context }, {
+  const current = () => (generations.get(cacheKey(actor)) ?? 0) === generation
+  const result = await applyFiltersAsync('person', null, { actor, context, ...(sandbox && { sandbox }) }, {
     onError: () => { failed = true },
   })
   // Leave `inflight` in the same step the answer is cached, so a call right
@@ -271,14 +308,14 @@ async function lookupPerson({
     const stale = known && now - known.resolvedAt <= STALE_WINDOW_SECONDS * 1000 ? known.person : undefined
     if (stale) logger.warn(`[IDENTITY] lookup failed for ${key}; using the last successful lookup`)
     const resolved = stale ?? LOOKUP_FAILED
-    if (current()) cache.set(key, { person: resolved, expiresAt: now + FAILURE_TTL_SECONDS * 1000 })
+    if (current()) cachePerson(key, { person: resolved, expiresAt: now + FAILURE_TTL_SECONDS * 1000 })
     return resolved
   }
   const { person, ttlSeconds } = result ? normalizeLookup(result) : { person: DENIED, ttlSeconds: DEFAULT_TTL_SECONDS }
   // A lookup that disables caching (ttlSeconds 0) gets no stale answers.
   if (current()) {
     if (ttlSeconds > 0) {
-      cache.set(key, { person, expiresAt: now + ttlSeconds * 1000 })
+      cachePerson(key, { person, expiresAt: now + ttlSeconds * 1000 })
       lastKnown.set(key, { person, resolvedAt: now })
     } else {
       cache.delete(key)

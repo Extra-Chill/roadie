@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { spawn, execSync } from 'node:child_process'
 import { createLogger, LogPrefix, initLogFile } from '../logger.js'
 import { initDatabase, getChannelDirectory } from '../discord-bot.js'
-import { applicationDirectory, resolveSendChannel, validateApplicationDirectory } from '../channel-policy.js'
+import { applicationDirectory, resolveSendChannel, validateApplicationDirectory, validateSandboxCwd } from '../channel-policy.js'
 import { getBotToken, getThreadSession, getThreadIdBySessionId, getSessionEventSnapshot, getDb, createScheduledTask, listScheduledTasks, cancelScheduledTask, getScheduledTask, updateScheduledTask, getSessionStartSourcesBySessionIds, deleteChannelDirectoryById, findChannelsByDirectory } from '../database.js'
 import { ShareMarkdown } from '../markdown.js'
 import { parseSessionSearchPattern, findFirstSessionSearchHit, buildSessionSearchSnippet, getPartSearchTexts } from '../session-search.js'
@@ -335,6 +335,11 @@ async function sendToChannel(ctx: SendContext): Promise<void> {
 
   // Validate --cwd is inside the project or an existing git worktree.
   let resolvedCwd: string | undefined
+  const sandboxError = validateSandboxCwd([channelId], options.cwd)
+  if (sandboxError) {
+    cliLogger.error(sandboxError.message)
+    process.exit(EXIT_NO_RESTART)
+  }
   if (options.cwd) {
     // projectDirectory is guaranteed here: needsProjectDirectory check above
     // already threw if channelConfig is missing when --cwd is used.

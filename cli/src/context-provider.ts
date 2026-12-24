@@ -25,6 +25,7 @@
 import { applyFiltersAsync, hasFilter } from './hooks.js'
 import { execProvider } from './provider-command.js'
 import { z } from 'zod'
+import { channelSandbox, type SandboxPolicy } from './channel-policy.js'
 import { getRoadieEnv } from './config.js'
 import { createLogger, LogPrefix } from './logger.js'
 
@@ -48,6 +49,8 @@ export type ContextRequest = {
   contextId?: string
   actor?: { platform: string; id: string; name?: string }
   personId?: string
+  /** Set by requestContext when the channel's sessions are sandboxed (channel policy). */
+  sandbox?: SandboxPolicy
 }
 
 export type ContextSection = { id: string; title?: string; content: string }
@@ -84,7 +87,8 @@ export function isContextProviderConfigured(): boolean {
 /** Ask the host for context. Returns [] when unconfigured or on any failure. */
 export async function requestContext(request: ContextRequest): Promise<ContextSection[]> {
   const fromCommand = await requestCommandContext(request)
-  const sections = await applyFiltersAsync('context_sections', fromCommand, request)
+  const sandbox = channelSandbox(request.threadId) ?? channelSandbox(request.channelId)
+  const sections = await applyFiltersAsync('context_sections', fromCommand, { ...request, ...(sandbox && { sandbox }) })
   return boundSections(sections)
 }
 

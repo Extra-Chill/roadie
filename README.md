@@ -216,7 +216,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 | Filter | Value | Context |
 |---|---|---|
 | `agent_backend` | the agent backend provider (default: Pi) | — |
-| `person` | the person behind a chat user, or `null` | `{ actor, context }` |
+| `person` | the person behind a chat user, or `null` | `{ actor, context, sandbox? }`; `sandbox` is `{ user, writable, network }` in a [sandboxed channel](docs/channel-sandbox.md) |
 | `channel_policy` | a channel's policy (`undefined` = built-in, `null` = don't answer) | `{ channelId }` |
 | `conversation_intake` | response/admission decision for eligible actors: `{ outcome, admit }` | `{ request, admission, policy }`; see [Conversation intake](docs/conversation-intake.md) |
 | `fork_workspace` | host workspace provider, `Error`, or `null` (ordinary conversation fork) | the [fork workspace request](docs/fork-workspaces.md) |
@@ -224,7 +224,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 | `identity_link_provider` | async. Self-serve identity linking: `{ url, name?, credential? }` or `null` (default; linking not offered). `url` is an OAuth-protected resource, typically a person MCP server URL; Roadie discovers its authorization server like `/connect` does | `{ actor, context }` |
 | `link_identity` | async. Starts as `null` (not linked). Verify the sign-in token and record the link; return `{ linked: true }` or `{ linked: false, reason }`. The token is a secret: never log or store it | `{ actor, context, token: { access, refresh?, expires?, tokenEndpoint?, clientId?, revocationEndpoint? } }` |
 | `system_prompt_sections` | system prompt sections, in order | `{ sessionId }` |
-| `context_sections` | host context sections for a session start or turn | the context request |
+| `context_sections` | host context sections for a session start or turn | the context request, with `sandbox` (`{ user, writable, network }`) in a [sandboxed channel](docs/channel-sandbox.md) |
 | `agent_providers` | providers and models offered to users (hide, rename, reorder) | `{ directory }` |
 | `agent_definitions` | agents offered to users and validated against | `{ directory }` |
 | `permission_rules` | a session's permission rules (`{ permission, pattern, action }`, last match wins) | `{ directory, phase }` |
@@ -247,7 +247,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 
 Plugins can also register a whole chat platform with `roadie.registerChatPlatform({ id, start })` — the same registry Discord and Slack go through — and run it with `--platform <id>`, alone or alongside the built-in platforms. See [docs/chat-platforms.md](docs/chat-platforms.md).
 
-Hosts that prefer external commands to code can use the flags `--channels-config`, `--prompt-config`, `--context-provider`, and [`--policy-provider`](docs/policy-provider.md). They supply the starting value that filters then refine.
+Hosts that prefer external commands to code can use the flags `--channels-config`, `--prompt-config`, `--context-provider`, and [`--policy-provider`](docs/policy-provider.md). They supply the starting value that filters then refine. A channel in `--channels-config` can run the agent's shell isolated from the host: see [Channel sandbox](docs/channel-sandbox.md).
 
 #### Discord channel topics
 
@@ -258,8 +258,9 @@ For per-channel context, set a Discord text, forum or announcement channel topic
 The `person` filter is Roadie's only identity input. It starts as `null` and returns the person behind a chat actor, or `null` to deny (nobody vouches for them). With no `person` filter registered, Roadie keeps its built-in Discord role checks.
 
 ```js
-roadie.addFilter('person', async (person, { actor, context }) => {
+roadie.addFilter('person', async (person, { actor, context, sandbox }) => {
   // actor: { platform, id, name? }   context: { guildId?, channelId? }
+  // sandbox: { user, writable, network } in a sandboxed channel, else undefined
   const account = await lookupAccount(actor)
   if (!account) return { allowed: false, capabilities: new Set(), permissions: [] }
   return {
