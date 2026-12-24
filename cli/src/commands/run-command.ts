@@ -17,6 +17,7 @@ import {
 import { createLogger, LogPrefix } from '../logger.js'
 import { CommandTimeoutError, execAsync } from '../exec-async.js'
 import { stripAnsi } from '../utils.js'
+import { channelSandbox } from '../channel-policy.js'
 
 const logger = createLogger(LogPrefix.INTERACTION)
 
@@ -26,6 +27,13 @@ const MAX_OUTPUT_CHARS = 1900
  * editing a deferred interaction reply, so the result can always be posted.
  */
 export const RUN_COMMAND_TIMEOUT_MS = 10 * 60_000
+
+/** Why raw shell commands are refused in this channel or thread, if they are. */
+export function rawShellRefusal(...channelIds: Array<string | null | undefined>): string | undefined {
+  return channelIds.some((id) => id && channelSandbox(id))
+    ? '✗ Raw shell commands are off in this channel because it is sandboxed. Ask the agent to run it instead.'
+    : undefined
+}
 
 export async function runShellCommand({
   command,
@@ -96,6 +104,12 @@ export async function handleRunCommand({
       content: 'This command can only be used in a text channel or thread.',
       flags: MessageFlags.Ephemeral | SILENT_MESSAGE_FLAGS,
     })
+    return
+  }
+
+  const refusal = rawShellRefusal(channel.id, 'parentId' in channel ? channel.parentId : undefined)
+  if (refusal) {
+    await command.reply({ content: refusal, flags: MessageFlags.Ephemeral | SILENT_MESSAGE_FLAGS })
     return
   }
 

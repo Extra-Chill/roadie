@@ -15,6 +15,10 @@
 //       verbosity: text_and_essential_tools
 //       capabilities: [sessions, shell, admin]
 //       permissions: ["bash:deny"]
+//       sandbox:                      # run the agent's bash isolated (session-sandbox.ts)
+//         user: shared-agent
+//         writable: [project]         # below directory
+//         network: public             # none | public
 //     "*":
 //       respond: never
 //
@@ -46,6 +50,24 @@ const RELOAD_CHECK_MS = 2_000
 
 const whoEntrySchema = z.union([z.literal('owner'), z.string().regex(/^(role|user|person):.+$/)])
 
+/**
+ * A workspace path the sandbox may write to. `.pi`, `.git` and `uploads` stay
+ * out: Roadie itself (as root) loads, runs or writes through them.
+ */
+const writablePathSchema = z.string().min(1).refine((value) => {
+  if (path.isAbsolute(value) || value.includes('\0')) return false
+  const parts = value.split('/').filter((part) => part && part !== '.')
+  return parts.length > 0 && parts[0] !== 'uploads' && !parts.some((part) => ['..', '.pi', '.git'].includes(part))
+}, 'Use a path below directory: not absolute, not ".", no "..", and not .pi, .git or uploads')
+
+const sandboxSchema = z
+  .object({
+    user: z.string().regex(/^[a-z_][a-z0-9_-]*$/i, 'Use a system user name'),
+    writable: z.array(writablePathSchema).default([]),
+    network: z.enum(['none', 'public']).default('none'),
+  })
+  .strict()
+
 const policySchema = z
   .object({
     /** Voice channel only: the text channel whose new thread orchestrates the voice session. */
@@ -72,6 +94,7 @@ const policySchema = z
     verbosity: z.enum(VERBOSITY_LEVELS).optional(),
     capabilities: z.array(z.enum(['sessions', 'shell', 'admin'])).optional(),
     permissions: z.array(z.string().min(1)).optional(),
+    sandbox: sandboxSchema.optional(),
   })
   .strict()
 
@@ -90,6 +113,7 @@ const configSchema = z
 export type ChannelPolicy = z.infer<typeof policySchema>
 export type ChannelsConfig = z.infer<typeof configSchema>
 export type WhoEntry = z.infer<typeof whoEntrySchema>
+export type SandboxPolicy = z.infer<typeof sandboxSchema>
 
 export const channelBehaviors = ['always', 'mention', 'listen', 'off'] as const
 export type ChannelBehavior = typeof channelBehaviors[number]
@@ -189,6 +213,16 @@ export function parseChannelsConfig(text: string): ChannelsConfig | Error {
   if (parsed.data.dm?.project && !parsed.data.projects?.[parsed.data.dm.project]) {
     return new Error(`dm.project: unknown project "${parsed.data.dm.project}"`)
   }
+  for (const [name, policy] of [
+    ...Object.entries(parsed.data.projects ?? {}).map(([id, entry]) => [`projects.${id}`, entry] as const),
+    ...Object.entries(parsed.data.channels).map(([id, entry]) => [`channels.${id}`, entry] as const),
+    ...(parsed.data.dm ? [['dm', parsed.data.dm] as const] : []),
+  ]) {
+    const project = 'project' in policy && policy.project ? parsed.data.projects?.[policy.project] : undefined
+    if (policy.sandbox && !policy.directory && !project?.directory && !parsed.data.application) {
+      return new Error(`${name}.sandbox: requires directory`)
+    }
+  }
   if (parsed.data.application && !parsed.data.channels[parsed.data.application.channel]) {
     return new Error('application.channel must name an explicitly configured channel')
   }
@@ -283,6 +317,55 @@ export function resolveChannelPolicy(channelId: string): ChannelPolicy | null | 
   const policy = applyFilters('channel_policy', configuredChannelPolicy(channelId), { channelId })
   if (policy && config?.application) return { ...policy, directory: config.application.directory }
   return policy
+}
+
+/** The channel's sandbox as host filters see it; undefined when it has none. */
+export function channelSandbox(channelId: string | undefined): SandboxPolicy | undefined {
+  return (channelId && resolveChannelPolicy(channelId)?.sandbox) || undefined
+}
+
+/** `roadie send --cwd` would move the session out of the sandboxed workspace. */
+export function validateSandboxCwd(channelIds: Array<string | null | undefined>, cwd: string | undefined): Error | undefined {
+  if (!cwd || !channelIds.some((id) => id && channelSandbox(id))) return undefined
+  return new Error('--cwd is not available in a sandboxed channel: its sessions always work in the channel directory')
+}
+
+/**
+ * The sandbox and workspace of a session, from the current policy of the
+ * channels it is known by (its thread and that thread's channel). A session
+ * whose channel cannot be told is refused when it works in the directory of a
+ * sandboxed channel, instead of running there without the sandbox.
+ */
+export function resolveSandboxPolicy({ channelIds, directory }: {
+  channelIds: string[]
+  directory: string
+}): { sandbox: SandboxPolicy; directory: string } | undefined | Error {
+  if (!isChannelPolicyConfigured()) return undefined
+  const config = currentConfig()
+  if (config === null) return new Error('The channel policy file is invalid, so the session sandbox cannot be determined')
+  for (const channelId of channelIds) {
+    const policy = resolveChannelPolicy(channelId)
+    if (!policy?.sandbox) continue
+    // A channel_policy filter can supply a sandbox the file schema never saw.
+    const parsed = sandboxSchema.safeParse(policy.sandbox)
+    if (!parsed.success) return new Error(`Invalid channel sandbox: ${parsed.error.issues[0]?.message}`)
+    if (!policy.directory) return new Error('The channel sandbox requires a directory')
+    return { sandbox: parsed.data, directory: policy.directory }
+  }
+  const known = channelIds.some((id) => config?.channels[id] || discordDmChannels.has(id) || resolveChannelParent(id) != null)
+  if (!known && isSandboxedDirectory(directory)) {
+    return new Error(`Cannot tell which channel this session belongs to, and ${directory} is a sandboxed channel's workspace`)
+  }
+  return undefined
+}
+
+/** Whether any configured channel is sandboxed in this directory. */
+export function isSandboxedDirectory(directory: string): boolean {
+  const config = currentConfig()
+  if (!config) return false
+  const target = path.resolve(directory)
+  return [...Object.keys(config.channels).map(configuredChannelPolicy), resolveDmPolicy()].some((policy) =>
+    policy?.sandbox && [policy.directory, config.application?.directory].some((dir) => dir && path.resolve(dir) === target))
 }
 
 /** Application routing is explicit configuration, never a caller-directory lookup. */

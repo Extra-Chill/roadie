@@ -106,6 +106,14 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
       return collectParts((onSent) => sendThreadMessage(thread, content, { flags: flagsFor(options?.notify), onSent }))
     },
 
+    async sendFiles(files) {
+      const sent = await thread.send({
+        files: files.map((file) => ({ attachment: file.data, name: file.name })),
+        flags: SILENT_MESSAGE_FLAGS,
+      }).catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+      return sent instanceof Error ? sent : undefined
+    },
+
     async sendPart(content, options) {
       // Agent text: turn plain @name into a real <@id> ping when the name is
       // a known participant (in-memory lookup only).
@@ -250,6 +258,7 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
       return channel.type === ChannelType.DM ? undefined : channel.topic?.trim() || undefined
     },
     sendNotice: base.sendNotice,
+    sendFiles: base.sendFiles,
     readMessageText: base.readMessageText,
     editMessageText: base.editMessageText,
     setPendingMarker: base.setPendingMarker,

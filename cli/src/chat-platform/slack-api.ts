@@ -238,8 +238,9 @@ export class SlackApi {
     return { ...info.file, bytes: Buffer.concat(chunks) }
   }
 
-  async uploadFile(input: { channel: string; threadTs: string; filePath: string }) {
-    const bytes = await fs
+  async uploadFile(input: { channel: string; threadTs: string; filePath: string; data?: Buffer }) {
+    // With `data`, filePath is only the name.
+    const bytes = input.data ?? await fs
       .readFile(input.filePath)
       .catch(
         (cause) =>
