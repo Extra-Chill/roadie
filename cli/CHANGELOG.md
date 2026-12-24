@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.111.1] - 2026-12-24
+
+### Fixed
+- pass commands to bash exactly as written
+
 ## [0.111.0] - 2026-12-24
 
 ### Added
