@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.111.2] - 2026-12-25
+
+### Fixed
+- let the released extension use Pi's SDK
+
 ## [0.111.1] - 2026-12-24
 
 ### Fixed
