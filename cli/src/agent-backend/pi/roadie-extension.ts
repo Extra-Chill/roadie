@@ -60,6 +60,7 @@ import {
   type NativeFormAnswer,
 } from './mcp-native.js'
 import { cleanMessageToolCalls } from './text-tool-calls.js'
+import { loadRunningPiSdk } from '../../session-host/pi-sdk.js'
 import { deniedToolReason, displayServerName, isPersonMcpServerName, mcpToolName } from '../../person-mcp-name.js'
 
 export const ROADIE_PERMISSION_TITLE = 'roadie:permission'
@@ -1096,7 +1097,7 @@ async function boundedCompaction(event: SessionBeforeCompactEvent, ctx: Extensio
   // Roadie's own process imports this module for shared constants. Loading
   // Pi's runtime there installs its global HTTP setup, so load it only when
   // Pi runs the hook.
-  const { convertToLlm, serializeConversation } = await import('@earendil-works/pi-coding-agent')
+  const { convertToLlm, serializeConversation } = await loadRunningPiSdk()
   const { messagesToSummarize, turnPrefixMessages, previousSummary, fileOps, firstKeptEntryId, tokensBefore } = preparation
   const messages = [...messagesToSummarize, ...(preparation.isSplitTurn ? turnPrefixMessages : [])]
   const conversation = serializeConversation(convertToLlm(messages))
@@ -1247,7 +1248,7 @@ export async function runSandboxed({ command, options, ui }: {
  * limits and streaming. Until this resolves true, every bash call is blocked.
  */
 async function registerSandboxedBash(pi: ExtensionApi): Promise<boolean> {
-  const { createBashToolDefinition } = await import('@earendil-works/pi-coding-agent')
+  const { createBashToolDefinition } = await loadRunningPiSdk()
   const base = createBashToolDefinition(process.cwd())
   pi.registerTool({
     ...(base as unknown as Parameters<ExtensionApi['registerTool']>[0]),
@@ -1263,7 +1264,10 @@ async function registerSandboxedBash(pi: ExtensionApi): Promise<boolean> {
 
 export default async function roadieExtension(pi: ExtensionApi) {
   const sandboxed = Boolean(process.env['ROADIE_PI_SANDBOX'])
-  const sandboxReady = sandboxed && await registerSandboxedBash(pi).catch(() => false)
+  const sandboxReady = sandboxed && await registerSandboxedBash(pi).catch((cause) => {
+    console.error('Roadie could not set up the sandboxed bash tool:', cause)
+    return false
+  })
   pi.on('session_before_compact', boundedCompaction)
   const toolNames = () => pi.getAllTools().map((tool) => tool.name)
   const pendingCorrections = new Map<number | undefined, string[]>()
