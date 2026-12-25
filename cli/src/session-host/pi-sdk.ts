@@ -89,3 +89,14 @@ export function resolveInstalledPi({ bin = process.env['ROADIE_PI_BIN'] || 'pi',
 export async function loadPiSdk(installed: InstalledPi): Promise<PiSdk> {
   return (await import(pathToFileURL(installed.bundleEntry).href)) as PiSdk
 }
+
+/**
+ * The SDK of the Pi process this code runs in, for Roadie's Pi extension. Pi
+ * provides the bare import to TypeScript extensions only: the compiled `.js`
+ * one that releases ship is imported by Node, which cannot find the package.
+ */
+export async function loadRunningPiSdk(): Promise<PiSdk> {
+  const installed = resolveInstalledPi({ bin: process.argv[1] })
+  if (installed instanceof Error) return import('@earendil-works/pi-coding-agent')
+  return loadPiSdk(installed)
+}
