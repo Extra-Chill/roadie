@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.112.0] - 2026-12-27
+
+### Added
+- serve OpenAI-compatible clients (/v1/models, /v1/chat/completions)
+
 ## [0.111.2] - 2026-12-25
 
 ### Fixed
