@@ -267,6 +267,23 @@ by `client add`. The generated `models.json` offers one `roadie/<rotation>`
 model per rotation. Requests authenticate with `x-roadie-key` and bill to the
 client's registered pools, not a chat session owner.
 
+### OpenAI-compatible clients
+
+Apps that only speak OpenAI Chat Completions, such as WordPress Studio's Local
+LLM provider, can use the pool too. Register a client, then give the app the
+pool host's address (`http://100.64.0.5:47120`, or with `/v1`) and the client
+key as its API key:
+
+- `GET /v1/models` lists the rotations shown in pickers, with their context
+  window and whether they read images.
+- `POST /v1/chat/completions` runs one, with the same routing, failover and
+  billing as any other request. Prompt caching and adaptive thinking are set up
+  for the client, and `reasoning_effort` picks the thinking level.
+
+Claude's signed thinking reaches the client as `reasoning_details`. A client
+that sends those back unchanged, as Pi does, keeps Claude's reasoning across
+tool calls; with any other client, Claude continues without it.
+
 #### Pool host bundle
 
 A sandbox or other runtime that only needs the pool host doesn't have to
