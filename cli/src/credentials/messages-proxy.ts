@@ -17,6 +17,9 @@
 // fails before the response starts (429, auth or quota, 5xx, network) falls
 // through to the next one; 429 also cools the account down. The session's
 // held route is tried first, and success pins the route, on every format.
+//
+// Clients that only speak OpenAI get the same pool at `GET /v1/models` and
+// `POST /v1/chat/completions` (./chat-completions.ts).
 
 import http from 'node:http'
 import crypto from 'node:crypto'
@@ -36,6 +39,7 @@ import { clearSessionRoute, setSessionRoute } from './routes.js'
 import { parsePoolListHeader } from './person-pool.js'
 import { POOL_CLIENT_SCOPE_PATTERN, poolClientSessionId, resolvePoolClient } from './pool-clients.js'
 import { adaptiveAnthropicRotations } from '../agent-backend/pi/pool.js'
+import { chatRequestToAnthropic, openAiError, openAiModelList, writeChatCompletion } from './chat-completions.js'
 import { resolveCatalog, type ModelsDevCatalog } from './provider-catalog.js'
 import {
   cooldownUntilFromRetryAfter,
@@ -326,6 +330,45 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     res.end(JSON.stringify(body))
   }
 
+  /** The OpenAI-compatible endpoints: a chat completion is this proxy's own `/v1/messages`, translated. */
+  async function handleOpenAi(req: http.IncomingMessage, res: http.ServerResponse) {
+    const authorized = await authorize(req)
+    if (!authorized || authorized.poolIds.length === 0) {
+      openAiError(res, 401, 'unknown or missing roadie key', { type: 'authentication_error' })
+      return
+    }
+    const { rotations, adaptiveRotations } = poolCatalog({ dataDir: options.dataDir, poolIds: authorized.poolIds })
+    if (req.method === 'GET') {
+      json(res, 200, openAiModelList(rotations))
+      return
+    }
+    let payload: Record<string, unknown>
+    try {
+      payload = JSON.parse((await readRawBody(req)).toString('utf8')) as Record<string, unknown>
+    } catch {
+      openAiError(res, 400, 'invalid JSON body', { type: 'invalid_request_error' })
+      return
+    }
+    // A client that goes away mid-answer cancels the turn.
+    const controller = new AbortController()
+    res.once('close', () => {
+      if (!res.writableFinished) controller.abort()
+    })
+    const scope = req.headers[PROXY_SESSION_HEADER]
+    const upstream = await fetch(`${baseUrl()}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        [PROXY_KEY_HEADER]: proxyKey(req)!,
+        ...(typeof scope === 'string' && { [PROXY_SESSION_HEADER]: scope }),
+      },
+      body: JSON.stringify(chatRequestToAnthropic(payload, { adaptive: adaptiveRotations.includes(String(payload['model'])) })),
+      signal: controller.signal,
+    })
+    await writeChatCompletion({ res, upstream, payload })
+  }
+
   async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const pathname = req.url?.split('?')[0] ?? ''
     if (options.admin && pathname.startsWith(POOL_ADMIN_PATH)) {
@@ -350,6 +393,10 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
         return
       }
       errorResponse(res, 405, 'method not allowed')
+      return
+    }
+    if ((req.method === 'GET' && pathname === '/v1/models') || (req.method === 'POST' && pathname === '/v1/chat/completions')) {
+      await handleOpenAi(req, res)
       return
     }
     if (req.method !== 'POST' || !pathname.endsWith('/v1/messages')) {
@@ -574,6 +621,10 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     })
   })
   const host = options.host ?? '127.0.0.1'
+  function baseUrl(): string {
+    const { port } = server.address() as AddressInfo
+    return `http://${host.includes(':') ? `[${host}]` : host}:${port}`
+  }
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(options.port ?? 0, host, () => {
@@ -581,9 +632,8 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       resolve()
     })
   })
-  const { port } = server.address() as AddressInfo
   return {
-    baseUrl: `http://${host.includes(':') ? `[${host}]` : host}:${port}`,
+    baseUrl: baseUrl(),
     issueKey(sessionId) {
       const key = crypto.randomBytes(24).toString('hex')
       keys.set(key, sessionId)
