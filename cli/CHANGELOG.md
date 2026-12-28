@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.112.2] - 2026-12-28
+
+### Fixed
+- show sleep wakes as collapsed prompt cards
+
 ## [0.112.1] - 2026-12-28
 
 ### Fixed
