@@ -279,6 +279,9 @@ key as its API key:
 - `POST /v1/chat/completions` runs one, with the same routing, failover and
   billing as any other request. Prompt caching and adaptive thinking are set up
   for the client, and `reasoning_effort` picks the thinking level.
+  Conversations are told apart by their system prompt and first message; a
+  client that runs identical ones side by side can name each with
+  `prompt_cache_key`.
 
 Claude's signed thinking reaches the client as `reasoning_details`. A client
 that sends those back unchanged, as Pi does, keeps Claude's reasoning across
