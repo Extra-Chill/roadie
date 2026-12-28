@@ -14,10 +14,10 @@ import {
   type RawFile,
   type REST,
 } from 'discord.js'
-import { getPromptCard, insertPromptCard, updatePromptCard } from './database.js'
+import { getPromptCard, insertPromptCard, updatePromptCard, type PromptCardRow } from './database.js'
 import { CARD_TEXT_LIMIT, cardFile, fitCardTextHead } from './discord-card-components.js'
 import { DISCORD_DEFAULT_MAX_FILE_SIZE } from './discord-utils.js'
-import { QUEUE_PREFIX, sendPromptSender } from './message-formatting.js'
+import { formatChatTime, QUEUE_PREFIX, sendPromptSender } from './message-formatting.js'
 import { parsePromptCardButton, PROMPT_CARD_BUTTON_PREFIX, promptCardLayout } from './prompt-card-layout.js'
 import type { ThreadStartMarker } from './system-message.js'
 
@@ -25,17 +25,26 @@ const PROMPT_FILENAME = 'prompt.md'
 const GIST_LIMIT = 120
 const OVERFLOW_NOTE = '-# Showing the beginning · full prompt attached'
 
-export function promptCardSummary(prompt: string, { sourceThreadId, scheduled }: {
-  sourceThreadId?: string
-  scheduled?: boolean
-} = {}): string {
+function promptGist(prompt: string): string {
   const line = prompt.split(/\r?\n/).find((part) => part.trim())?.trim() ?? ''
   const plain = line.replace(/^(?:(?:[-*+>#]+|\d+\.)\s+)+/, '')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/(\*\*|__|~~)(.+?)\1/g, '$2')
     .replace(/`+|\*([^*]+)\*|\b_([^_]+)_\b/g, '$1$2')
     .replace(/\s+/g, ' ').trim()
-  const gist = plain.length > GIST_LIMIT ? `${fitCardTextHead(plain, GIST_LIMIT - 1).trimEnd()}…` : plain
+  return plain.length > GIST_LIMIT ? `${fitCardTextHead(plain, GIST_LIMIT - 1).trimEnd()}…` : plain
+}
+
+export function sleepWakeCardSummary(wakeAt: Date, reason: string | null): string {
+  const gist = reason ? promptGist(reason) : ''
+  return `-# ⏰ Woke after sleeping until ${formatChatTime(wakeAt)}${gist ? ` · ${gist}` : ''}`
+}
+
+export function promptCardSummary(prompt: string, { sourceThreadId, scheduled }: {
+  sourceThreadId?: string
+  scheduled?: boolean
+} = {}): string {
+  const gist = promptGist(prompt)
   const origin = sourceThreadId ? `From <#${sourceThreadId}>` : scheduled ? 'Scheduled reminder' : 'roadie send'
   return `-# ↪ ${origin} · ${gist || '(no preview)'}`
 }
@@ -99,7 +108,10 @@ async function readCardUploads(paths: string[], reservePromptFile: boolean): Pro
   }))
 }
 
-export async function sendPromptCard({ rest, threadId, marker, prompt, sourceThreadId, sourceSessionId, filePaths = [] }: {
+export async function sendPromptCard({
+  rest, threadId, marker, prompt, sourceThreadId, sourceSessionId, filePaths = [],
+  summary = promptCardSummary(prompt, { sourceThreadId, scheduled: !!marker.scheduledKind }),
+}: {
   rest: Pick<REST, 'post'>
   threadId: string
   marker: ThreadStartMarker
@@ -107,20 +119,22 @@ export async function sendPromptCard({ rest, threadId, marker, prompt, sourceThr
   sourceThreadId?: string
   sourceSessionId?: string
   filePaths?: string[]
+  summary?: string
 }) {
-  const id = randomUUID()
-  const summary = promptCardSummary(prompt, { sourceThreadId, scheduled: !!marker.scheduledKind })
+  const deliveryId = marker.sleepWake ? marker.sleepId : undefined
+  const id = deliveryId ?? randomUUID()
   const files = await readCardUploads(filePaths, promptNeedsFile(summary, prompt))
   const { components } = renderPromptCard({ id, summary, prompt, expanded: false, attachments: files })
-  // Keep the existing queue sender line and leave the prompt after it untouched.
-  const prefixedPrompt = `${QUEUE_PREFIX}${sendPromptSender({ sourceThreadId, sourceSessionId })}\n${prompt}`
+  const storedPrompt = marker.sleepWake ? prompt : `${QUEUE_PREFIX}${sendPromptSender({ sourceThreadId, sourceSessionId })}\n${prompt}`
   // Commit the authoritative prompt before posting: MessageCreate can beat the REST response.
-  await insertPromptCard({ id, thread_id: threadId, marker, prompt: prefixedPrompt, summary })
+  await insertPromptCard({ id, thread_id: threadId, marker, prompt: storedPrompt, summary }, { retry: !!deliveryId })
   const posted = await rest.post(Routes.channelMessages(threadId), {
     body: {
       flags: MessageFlags.IsComponentsV2,
       components,
       allowed_mentions: { parse: [] },
+      // Discord limits nonces to 25 characters. The full ID stays in the row and button.
+      ...(deliveryId && { nonce: deliveryId.replaceAll('-', '').slice(0, 25), enforce_nonce: true }),
       ...(files.length && { attachments: files.map(({ name }, index) => ({ id: index, filename: name })) }),
     },
     ...(files.length && { files }),
@@ -128,8 +142,8 @@ export async function sendPromptCard({ rest, threadId, marker, prompt, sourceThr
   await updatePromptCard(id, { message_id: posted.id })
 }
 
-function rawPrompt(prefixedPrompt: string): string {
-  return prefixedPrompt.slice(prefixedPrompt.indexOf('\n') + 1)
+function rawPrompt({ marker, prompt }: Pick<PromptCardRow, 'marker' | 'prompt'>): string {
+  return marker.sleepWake ? prompt : prompt.slice(prompt.indexOf('\n') + 1)
 }
 
 export async function readInjectedPromptCard(message: Message) {
@@ -141,7 +155,7 @@ export async function readInjectedPromptCard(message: Message) {
     ...row,
     // An early click may have added this file before the gateway message was fetched.
     // A long card reserves the filename, so ignoring it doesn't drop a user file.
-    displayAttachmentName: promptNeedsFile(row.summary, rawPrompt(row.prompt)) ? PROMPT_FILENAME : undefined,
+    displayAttachmentName: promptNeedsFile(row.summary, rawPrompt(row)) ? PROMPT_FILENAME : undefined,
   }
 }
 
@@ -152,7 +166,7 @@ export async function handlePromptCardButton(interaction: ButtonInteraction): Pr
     await interaction.followUp({ content: 'This prompt is no longer available.', flags: MessageFlags.Ephemeral })
     return
   }
-  const prompt = rawPrompt(row.prompt)
+  const prompt = rawPrompt(row)
   const overflow = promptNeedsFile(row.summary, prompt)
   const userFiles = interaction.message.attachments.filter((file) => !overflow || file.name !== PROMPT_FILENAME)
   const { components, files } = renderPromptCard({
