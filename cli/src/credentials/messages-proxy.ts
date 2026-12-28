@@ -27,7 +27,7 @@ import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import zlib from 'node:zlib'
 import { stream as piStream } from '@earendil-works/pi-ai/compat'
-import type { Api, Model } from '@earendil-works/pi-ai'
+import type { Api, Context, Model } from '@earendil-works/pi-ai'
 import { accountServesProvider, markCooldown, parseRotationEntry, type PoolCandidate } from './router.js'
 import { isExpiredExternallyRefreshed, markUsed, needsRelogin, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount, type PoolState } from './store.js'
 import { latestCapacity, planResetAt, type AccountCapacity } from './capacity.js'
@@ -282,6 +282,16 @@ type Attempt = { served: true } | { served: false; status?: number; retryAfter?:
 type TranslatedTarget = { model: Model<Api>; apiKey: string; headers: Record<string, string> }
 
 /**
+ * The key providers file a conversation's prompt cache under: opaque, and the
+ * same on every call of one conversation. A session is one conversation. A
+ * client that names none can hold several at once, told apart by how they open.
+ */
+function promptCacheKey({ sessionId, unscoped, context }: { sessionId: string; unscoped: boolean; context: Context }): string {
+  const opening = unscoped ? [context.systemPrompt, context.messages[0]?.content] : []
+  return crypto.createHash('sha256').update(JSON.stringify([sessionId, ...opening])).digest('hex').slice(0, 32)
+}
+
+/**
  * pi-ai zstd-compresses Codex request bodies, and the ChatGPT Codex backend
  * answers `400 {"detail":"Bad Request"}` to any zstd body that decompresses
  * past 128 KiB, the size a coding session reaches within a few dozen turns.
@@ -308,13 +318,13 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
    * (Pi channels) take their pools from the session; registered client keys
    * (#171) carry their own pools and a stable `client:<name>` session id.
    */
-  async function authorize(req: http.IncomingMessage): Promise<{ sessionId: string; poolIds: string[]; client: boolean } | undefined> {
+  async function authorize(req: http.IncomingMessage): Promise<{ sessionId: string; poolIds: string[]; client: boolean; unscoped: boolean } | undefined> {
     const key = proxyKey(req)
     if (!key) return undefined
     const sessionId = keys.get(key)?.()
     if (sessionId) {
       const poolHeader = await options.resolvePools(sessionId)
-      return { sessionId, poolIds: poolHeader instanceof Error ? [] : parsePoolListHeader(poolHeader), client: false }
+      return { sessionId, poolIds: poolHeader instanceof Error ? [] : parsePoolListHeader(poolHeader), client: false, unscoped: false }
     }
     const client = resolvePoolClient({ dataDir: options.dataDir, key })
     if (!client) return undefined
@@ -322,7 +332,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     // client's shared route, never to another client's.
     const rawScope = req.headers[PROXY_SESSION_HEADER]
     const scope = typeof rawScope === 'string' && POOL_CLIENT_SCOPE_PATTERN.test(rawScope) ? rawScope : undefined
-    return { sessionId: poolClientSessionId(client.name, scope), poolIds: client.pools, client: true }
+    return { sessionId: poolClientSessionId(client.name, scope), poolIds: client.pools, client: true, unscoped: scope === undefined }
   }
 
   function json(res: http.ServerResponse, status: number, body: unknown) {
@@ -354,7 +364,9 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     res.once('close', () => {
       if (!res.writableFinished) controller.abort()
     })
-    const scope = req.headers[PROXY_SESSION_HEADER]
+    // OpenAI clients name a conversation with `prompt_cache_key`.
+    const named = payload['prompt_cache_key']
+    const scope = req.headers[PROXY_SESSION_HEADER] ?? (typeof named === 'string' && named ? crypto.createHash('sha256').update(named).digest('hex') : undefined)
     const upstream = await fetch(`${baseUrl()}/v1/messages`, {
       method: 'POST',
       headers: {
@@ -408,7 +420,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       errorResponse(res, 401, 'unknown or missing roadie key')
       return
     }
-    const { sessionId, poolIds } = authorized
+    const { sessionId, poolIds, unscoped } = authorized
     if (poolIds.length === 0) {
       errorResponse(res, 401, 'no credential pool for this session')
       return
@@ -457,13 +469,14 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       if (candidate.provider === 'anthropic') {
         attempt = await forwardAnthropic({ req, res, payload, candidate, account, pin })
       } else {
-        const target = await translatedTarget({ candidate, account, sessionId })
+        translated ??= anthropicRequestToContext(payload, timestamp)
+        const cacheKey = promptCacheKey({ sessionId, unscoped, context: translated.context })
+        const target = await translatedTarget({ candidate, account, cacheKey })
         if (target instanceof Error) {
           firstError ??= target.message
           continue
         }
-        translated ??= anthropicRequestToContext(payload, timestamp)
-        attempt = await serveTranslated({ res, request: translated, target, pin })
+        attempt = await serveTranslated({ res, request: translated, target, cacheKey, pin })
       }
       if (attempt.served) return
       const xaiExhausted = candidate.provider === 'xai' && (
@@ -526,7 +539,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
   }
 
   /** Where a non-Anthropic candidate is served: its pi-ai model, credential and headers. */
-  async function translatedTarget({ candidate, account, sessionId }: { candidate: PoolCandidate; account: PoolAccount; sessionId: string }): Promise<TranslatedTarget | Error> {
+  async function translatedTarget({ candidate, account, cacheKey }: { candidate: PoolCandidate; account: PoolAccount; cacheKey: string }): Promise<TranslatedTarget | Error> {
     if (candidate.provider === CODEX_PROVIDER) {
       if (account.type !== 'oauth') return new Error(`account ${account.id}: ChatGPT accounts must be OAuth`)
       return {
@@ -543,8 +556,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     return {
       model: piModelFor({ api: 'openai-completions', provider: candidate.provider, modelId: candidate.modelId, baseUrl: baseUrl.replace(/\/+$/, '') }),
       apiKey: account.type === 'oauth' ? account.access : account.key,
-      // OpenCode Go keys its prompt cache by session; derive a stable opaque one.
-      headers: candidate.provider === 'opencode-go' ? { 'x-opencode-session': crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 32) } : {},
+      headers: candidate.provider === 'opencode-go' ? { 'x-opencode-session': cacheKey } : {},
     }
   }
 
@@ -553,10 +565,11 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
    * Messages. Nothing reaches the client until the first content event, so a
    * failure before then is still the next candidate's to answer.
    */
-  async function serveTranslated({ res, request, target, pin }: {
+  async function serveTranslated({ res, request, target, cacheKey, pin }: {
     res: http.ServerResponse
     request: TranslatedRequest
     target: TranslatedTarget
+    cacheKey: string
     pin: () => Promise<void>
   }): Promise<Attempt> {
     // A client that goes away mid-answer cancels the upstream call.
@@ -576,6 +589,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     const events = piStream(target.model, request.context, {
       apiKey: target.apiKey,
       headers: target.headers,
+      sessionId: cacheKey,
       fetch: observedFetch as typeof fetch,
       signal: controller.signal,
       maxRetries: 0,

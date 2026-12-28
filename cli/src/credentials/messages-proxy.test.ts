@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { startMessagesProxy, type MessagesProxy } from './messages-proxy.js'
+import { addPoolClient } from './pool-clients.js'
 import { addPoolAccount, addPoolOAuthAccount, readPoolState, setPoolRotation, SHARED_POOL_ID } from './store.js'
 import { readSessionRoute } from './routes.js'
 import { CLAUDE_CODE_IDENTITY } from './adapters/anthropic-oauth.js'
@@ -353,6 +354,38 @@ describe('messages proxy: ChatGPT (Codex) candidates, translated', () => {
     expect(body.model).toBe('gpt-6-luna')
     expect(body.instructions).toBe('You are pi.')
     expect(readSessionRoute({ dataDir: ctx.dataDir, sessionId: 'ses-c1', now: Date.now() })?.provider).toBe('openai-codex')
+  })
+
+  test('every call of a conversation goes out under one prompt cache key, its own', async () => {
+    const opening = { system: 'You are Studio.', messages: [{ role: 'user', content: 'Build a site' }] }
+    const later = { ...opening, messages: [...opening.messages, { role: 'assistant', content: 'Which one?' }, { role: 'user', content: 'A shop' }] }
+    const other = { ...opening, messages: [{ role: 'user', content: 'Add an FAQ' }] }
+    const ctx = await mixedSetup(Array.from({ length: 10 }, () => codexStream('ok')), { rotation: ['openai/gpt-6-luna'], zai: [], codex: true })
+    proxy = ctx.proxy
+    const client = addPoolClient({ dataDir: ctx.dataDir, name: 'studio' })
+    if (client instanceof Error) throw client
+    const chat = async (body: Record<string, unknown>) => {
+      const messages = [{ role: 'system', content: opening.system }, ...(body['messages'] as unknown[])]
+      await (await fetch(`${ctx.proxy.baseUrl}/v1/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${client.key}` }, body: JSON.stringify({ ...body, model: 'subagent', stream: true, messages }) })).text()
+    }
+    const session = async (id: string, body: Record<string, unknown>) => (await post(ctx.proxy.baseUrl, ctx.proxy.issueKey(() => id), request(body))).text()
+    await chat(opening)
+    await chat(later)
+    await chat(other)
+    await chat({ ...opening, prompt_cache_key: 'chat-1' })
+    await chat({ ...other, prompt_cache_key: 'chat-1' })
+    await chat({ ...opening, prompt_cache_key: 'chat-2' })
+    await session('ses-1', opening)
+    await session('ses-1', other)
+    await session('ses-2', opening)
+    const keys = ctx.seen.map((call) => (JSON.parse(call.body) as { prompt_cache_key?: string }).prompt_cache_key)
+    const [one, two, three, named, sameName, otherName, first, sameSession, otherSession] = keys
+    expect(two).toBe(one)
+    expect(sameName).toBe(named)
+    expect(sameSession).toBe(first)
+    const distinct = [one, three, named, otherName, first, otherSession]
+    for (const key of distinct) expect(key).toMatch(/^[a-f0-9]{32}$/)
+    expect(new Set(distinct).size).toBe(distinct.length)
   })
 
   test('an expiring ChatGPT account is refreshed through the Codex token endpoint first', async () => {
