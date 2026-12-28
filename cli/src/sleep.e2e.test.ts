@@ -3,15 +3,17 @@
 // the task runner wake resumes the same session, and a user message cancels
 // a planned sleep so the wake never fires.
 
-import { describe, test, expect } from 'vitest'
-import { Routes } from 'discord.js'
+import { describe, test, expect, vi } from 'vitest'
+import { Events, Routes } from 'discord.js'
 import { findPi } from './agent-backend/pi/find-pi.js'
 import type { FakeMatcher } from './agent-backend/pi/fake-model-server.js'
 import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setup.js'
-import { waitForBotMessageContaining, waitForFooterMessage } from './test-utils.js'
-import { getSessionSleep, getThreadSession, upsertSessionSleep } from './database.js'
-import { buildSessionSleepWakeBody, wakeDueSessionSleeps } from './task-runner.js'
-import { prepareDiscordPromptMessage } from './discord-prompt-message.js'
+import { getMessageVisibleText, waitForBotMessageContaining, waitForFooterMessage } from './test-utils.js'
+import { getPromptCard, getSessionSleep, getThreadSession, upsertSessionSleep } from './database.js'
+import { wakeDueSessionSleeps } from './task-runner.js'
+import { sendPromptCard } from './prompt-cards.js'
+import { checkPromptCard } from './prompt-card-e2e-checks.js'
+import { readPromptCardLayout } from './prompt-card-layout.js'
 import { formatSessionSleepWakePrompt } from './task-schedule.js'
 
 const TEXT_CHANNEL_ID = '200000000000001073'
@@ -21,10 +23,11 @@ const SLEEP_UNTIL = '2030-01-01T09:00:00Z'
 const AFTER_SLEEP_UNTIL = new Date('2030-01-01T09:00:01Z')
 const SLEEP_NOTICE = '-# 💤 Sleeping until <t:1893488400:f> · waiting for the deploy'
 const oversizedReasons = [
-  { name: 'header-boundary', reason: 'boundary '.repeat(215) + 'END_BOUNDARY' },
+  { name: 'header-boundary', reason: 'boundary '.repeat(215) + 'END_BOUNDARY', gist: `${'boundary '.repeat(13)}bo…` },
   {
     name: 'unicode-large',
     reason: 'café 漢字 👩‍💻 full continuation\n'.repeat(2500) + 'END_UNICODE',
+    gist: 'café 漢字 👩‍💻 full continuation',
   },
 ]
 
@@ -206,7 +209,10 @@ function createSleepMatchers(): FakeMatcher[] {
         ...sleepWakeMatcher,
         id: `sleep-full-${name}`,
         priority: 150,
-        when: { lastMessageRole: 'user', latestUserTextIncludes: reason },
+        when: {
+          lastMessageRole: 'user',
+          latestUserTextEquals: formatSessionSleepWakePrompt({ wakeAt: new Date(SLEEP_UNTIL), reason }),
+        },
         then: {
           parts: [
             { type: 'text-delta', id: 'sleep-full-wake-text', delta: `full-wake-${name}` },
@@ -311,10 +317,7 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
         --- from: assistant (TestBot)
         -# 💤 Sleeping until <t:1893488400:f> · waiting for the deploy
         -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*
-        -# Woke after sleeping until <t:1893488400:f>
-        Reason: waiting for the deploy
-        Continue the work you were waiting for.
-        [embed]
+        -# ⏰ Woke after sleeping until <t:1893488400:f> · waiting for the deploy
         sleep-wake-done
         -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*"
       `)
@@ -402,7 +405,7 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
     for (let attempt = 0; attempt < 10; attempt++) {
       const messages = await th.getMessages()
       const woke = messages.some((message) => {
-        return message.content.includes('Woke after sleeping until')
+        return getMessageVisibleText(message).includes('Woke after sleeping until')
       })
       expect(woke).toBe(false)
       await new Promise((resolve) => {
@@ -425,81 +428,123 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
       `)
   }, 20_000)
 
+  async function armSleep(name: string, reason: string | null) {
+    const title = `SLEEP_TOOL_MARKER ${name}`
+    await ctx.discord.channel(TEXT_CHANNEL_ID).user(TEST_USER_ID).sendMessage({ content: title })
+    const thread = await ctx.discord.channel(TEXT_CHANNEL_ID).waitForThread({
+      timeout: 4_000,
+      predicate: (candidate) => candidate.name === title,
+    })
+    await waitForFooterMessage({
+      discord: ctx.discord,
+      threadId: thread.id,
+      timeout: 4_000,
+      afterMessageIncludes: SLEEP_NOTICE,
+      afterAuthorId: ctx.discord.botUserId,
+    })
+    const sessionId = await getThreadSession(thread.id)
+    if (!sessionId) throw new Error('Expected existing sleep session')
+    const wakeAt = new Date(SLEEP_UNTIL)
+    const deliveryId = await upsertSessionSleep({ sessionId, wakeAt, reason })
+    return { threadId: thread.id, sessionId, wakeAt, deliveryId }
+  }
+
   test.each(oversizedReasons)(
-    'delivers $name losslessly and deduplicates a repeated upload',
-    async ({ name, reason }) => {
-      const title = `SLEEP_TOOL_MARKER ${name}`
-      await ctx.discord.channel(TEXT_CHANNEL_ID).user(TEST_USER_ID).sendMessage({ content: title })
-      const thread = await ctx.discord.channel(TEXT_CHANNEL_ID).waitForThread({
-        timeout: 4_000,
-        predicate: (candidate) => candidate.name === title,
-      })
-      await waitForFooterMessage({
-        discord: ctx.discord,
-        threadId: thread.id,
-        timeout: 4_000,
-        afterMessageIncludes: SLEEP_NOTICE,
-        afterAuthorId: ctx.discord.botUserId,
-      })
-      const sessionId = await getThreadSession(thread.id)
-      if (!sessionId) throw new Error('Expected existing sleep session')
-      const wakeAt = new Date(SLEEP_UNTIL)
-      const deliveryId = await upsertSessionSleep({ sessionId, wakeAt, reason })
-      expect((await getSessionSleep({ sessionId }))?.reason).toBe(reason)
+    'delivers $name losslessly and deduplicates a repeated post',
+    async ({ name, reason, gist }) => {
+      const { threadId, sessionId, wakeAt, deliveryId } = await armSleep(name, reason)
       await wakeDueSessionSleeps({ rest: ctx.botClient.rest, now: AFTER_SLEEP_UNTIL })
       await waitForBotMessageContaining({
         discord: ctx.discord,
-        threadId: thread.id,
+        threadId,
         text: `full-wake-${name}`,
         timeout: 8_000,
       })
       await waitForFooterMessage({
         discord: ctx.discord,
-        threadId: thread.id,
+        threadId,
         timeout: 4_000,
         afterMessageIncludes: `full-wake-${name}`,
         afterAuthorId: ctx.discord.botUserId,
       })
-      const messages = await ctx.discord.thread(thread.id).getMessages()
-      const wake = messages.find((message) =>
-        message.content.startsWith('-# Woke after sleeping until'),
-      )
-      if (!wake) throw new Error('Expected recognizable wake header')
-      expect(wake.content.length).toBeLessThanOrEqual(2000)
-      expect(wake.attachments).toHaveLength(1)
-      const attachment = wake.attachments[0]
-      if (!attachment) throw new Error('Expected prompt.md')
-      expect(attachment.filename).toBe('prompt.md')
-      const file = await fetch(attachment.url)
-      expect(file.ok).toBe(true)
-      expect(Buffer.from(await file.arrayBuffer())).toEqual(
-        Buffer.from(formatSessionSleepWakePrompt({ wakeAt, reason }), 'utf8'),
-      )
-      expect(wake.embeds[0]?.footer?.text).toContain(deliveryId)
+      const prompt = formatSessionSleepWakePrompt({ wakeAt, reason })
+      const summary = `-# ⏰ Woke after sleeping until <t:1893488400:f> · ${gist}`
+      await checkPromptCard({ discord: ctx.discord, threadId, userId: TEST_USER_ID, summary, prompt })
+      const thread = ctx.discord.thread(threadId)
+      const messages = await thread.getMessages()
+      const wake = messages.find((message) => readPromptCardLayout(message.flags, message.components)?.id === deliveryId)
+      if (!wake) throw new Error('Expected a card with the sleep delivery ID')
+      const marker = { start: true, sleepWake: true, sleepId: deliveryId } as const
+      expect(await getPromptCard(deliveryId)).toMatchObject({ message_id: wake.id, marker, prompt, summary })
       expect(wake.nonce).toBe(deliveryId.replaceAll('-', '').slice(0, 25))
 
-      // Repeat the same upload as a client would after losing the accepted response.
-      const { content, ...metadata } = buildSessionSleepWakeBody({ deliveryId, wakeAt, reason })
-      const replay = await ctx.botClient.rest.post(
-        Routes.channelMessages(thread.id),
-        prepareDiscordPromptMessage({
-          prompt: content,
-          metadata,
-          attachmentContent: formatSessionSleepWakePrompt({ wakeAt, reason: null }),
-        }),
-      )
-      expect(replay).toMatchObject({ id: wake.id })
-      await wakeDueSessionSleeps({
-        rest: ctx.botClient.rest,
-        now: new Date(AFTER_SLEEP_UNTIL.getTime() + 31_000),
-      })
+      // Repost through the same path a retry uses, not just an already-consumed tick.
+      await sendPromptCard({ rest: ctx.botClient.rest, threadId, marker, prompt, summary })
+      expect(await getPromptCard(deliveryId)).toMatchObject({ message_id: wake.id })
       for (let attempt = 0; attempt < 10; attempt++) {
-        expect(await ctx.discord.thread(thread.id).getMessages()).toHaveLength(messages.length)
+        expect(await thread.getMessages()).toHaveLength(messages.length)
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
-      expect(await getThreadSession(thread.id)).toBe(sessionId)
+      expect(await getThreadSession(threadId)).toBe(sessionId)
       expect((await getSessionSleep({ sessionId }))?.status).toBe('consumed')
     },
     25_000,
   )
+
+  test('consumes a new message on retry even when intake beats the REST response', async () => {
+    const { threadId, sessionId, deliveryId } = await armSleep('missed wake', null)
+    const client = ctx.botClient
+    const emit = client.emit.bind(client)
+    const missedWake = vi.spyOn(client, 'emit').mockImplementation((event, ...args) => {
+      if (event === Events.MessageCreate) return false
+      return emit(event, ...args)
+    })
+    try {
+      await wakeDueSessionSleeps({ rest: client.rest, now: AFTER_SLEEP_UNTIL })
+      await vi.waitFor(() => expect(missedWake).toHaveBeenCalledWith(
+        Events.MessageCreate, expect.objectContaining({ channelId: threadId, content: '' }),
+      ), { timeout: 4_000 })
+    } finally {
+      missedWake.mockRestore()
+    }
+    const first = await getPromptCard(deliveryId)
+    if (!first?.message_id) throw new Error('Expected the missed wake to have a Discord message ID')
+    expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
+
+    // Simulate expiry of Discord's nonce window without waiting in real time.
+    await ctx.discord.prisma.message.update({
+      where: { id: first.message_id },
+      data: { timestamp: new Date(Date.now() - 6 * 60_000) },
+    })
+    const post = client.rest.post.bind(client.rest)
+    let retryMessageId: string | undefined
+    const delayedResponse = vi.spyOn(client.rest, 'post').mockImplementation(async (route, options) => {
+      const response = await post(route, options)
+      if (route === Routes.channelMessages(threadId) && (options?.body as { enforce_nonce?: boolean })?.enforce_nonce) {
+        retryMessageId = (response as { id: string }).id
+        await vi.waitFor(async () => {
+          expect((await getSessionSleep({ sessionId }))?.status).toBe('consumed')
+        }, { timeout: 4_000 })
+      }
+      return response
+    })
+    try {
+      await wakeDueSessionSleeps({ rest: client.rest, now: new Date(AFTER_SLEEP_UNTIL.getTime() + 31_000) })
+    } finally {
+      delayedResponse.mockRestore()
+    }
+    expect(retryMessageId).toBeDefined()
+    expect(retryMessageId).not.toBe(first.message_id)
+    expect(await getPromptCard(deliveryId)).toMatchObject({ message_id: retryMessageId })
+    await waitForFooterMessage({
+      discord: ctx.discord,
+      threadId,
+      timeout: 4_000,
+      afterMessageIncludes: 'sleep-wake-done',
+      afterAuthorId: ctx.discord.botUserId,
+    })
+    const retry = (await ctx.discord.thread(threadId).getMessages()).find(({ id }) => id === retryMessageId)
+    if (!retry) throw new Error('Expected the retry card')
+    expect(getMessageVisibleText(retry)).toBe('-# ⏰ Woke after sleeping until <t:1893488400:f>')
+  }, 20_000)
 })

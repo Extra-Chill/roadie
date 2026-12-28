@@ -163,6 +163,7 @@ describe('subcommand agent backend bootstrap', () => {
     }
   })
 
+  // Give the fresh CLI process time to start and honor its own 60-second timeout.
   test('the real CLI entry resolves the provider for a subcommand before its action runs', async () => {
     const tmp = fs.mkdtempSync(path.join(process.env['TMPDIR'] || os.tmpdir(), 'subcommand-wiring-'))
     const marker = path.join(tmp, 'marker.log')
@@ -199,5 +200,5 @@ describe('subcommand agent backend bootstrap', () => {
     ).catch(() => undefined)
 
     expect(fs.readFileSync(marker, 'utf8')).toContain('pi')
-  })
+  }, 65_000)
 })

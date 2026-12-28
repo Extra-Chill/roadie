@@ -1277,9 +1277,19 @@ export async function setPartMessage({ partId, messageId, threadId }: { partId: 
 
 export type PromptCardRow = typeof schema.prompt_cards.$inferSelect
 
-export async function insertPromptCard(card: typeof schema.prompt_cards.$inferInsert) {
+export async function insertPromptCard(card: typeof schema.prompt_cards.$inferInsert, { retry }: { retry: boolean }) {
   const db = await getDb()
-  await db.insert(schema.prompt_cards).values(card)
+  const insert = db.insert(schema.prompt_cards).values(card)
+  if (!retry) {
+    await insert
+    return
+  }
+  // A sleep retry can post a new message (or target a rebound thread). Clear
+  // the old binding before posting so gateway intake doesn't reject the new ID.
+  await insert.onConflictDoUpdate({
+    target: schema.prompt_cards.id,
+    set: { thread_id: card.thread_id, message_id: null },
+  })
 }
 
 export async function getPromptCard(id: string): Promise<PromptCardRow | undefined> {

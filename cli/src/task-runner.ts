@@ -3,7 +3,6 @@
 import { DiscordAPIError, type REST, Routes } from 'discord.js'
 import { createDiscordRest } from './discord-urls.js'
 import { buildThreadStartEmbeds, ensureThreadMember } from './discord-utils.js'
-import YAML from 'yaml'
 import {
   claimScheduledTaskRunning,
   createScheduledTaskRun,
@@ -27,12 +26,12 @@ import {
   markSessionSleepFailed,
 } from './database.js'
 import { execAsync } from './exec-async.js'
-import { sendPromptCard } from './prompt-cards.js'
+import { sendPromptCard, sleepWakeCardSummary } from './prompt-cards.js'
 import { prepareDiscordPromptMessage } from './discord-prompt-message.js'
 import { getAgentBackendProvider } from './agent-backend/registry.js'
 import { createLogger, formatErrorWithStack, LogPrefix } from './logger.js'
 import { notifyError } from './sentry.js'
-import { buildStartMarker, type ThreadStartMarker } from './system-message.js'
+import { buildStartMarker } from './system-message.js'
 import {
   type ScheduledTaskPayload,
   appendTaskCommandOutput,
@@ -122,30 +121,6 @@ const SLEEP_WAKE_MAX_ATTEMPTS = 5
 
 type SleepWakeFailure = { error: Error; permanent: boolean }
 
-export function buildSessionSleepWakeBody({
-  deliveryId,
-  wakeAt,
-  reason,
-}: {
-  deliveryId: string
-  wakeAt: Date
-  reason: string | null
-}) {
-  const marker: ThreadStartMarker = {
-    start: true,
-    sleepWake: true,
-    sleepId: deliveryId,
-  }
-  return {
-    content: formatSessionSleepWakePrompt({ wakeAt, reason }),
-    embeds: [{ color: 0x2b2d31, footer: { text: YAML.stringify(marker) } }],
-    // Discord limits nonces to 25 characters. The full ID stays in the marker.
-    // A stable nonce deduplicates retries when a successful response is lost.
-    nonce: deliveryId.replaceAll('-', '').slice(0, 25),
-    enforce_nonce: true,
-  }
-}
-
 async function postSessionSleepWake({
   rest,
   sleep,
@@ -155,19 +130,14 @@ async function postSessionSleepWake({
   sleep: SessionSleep
   threadId: string
 }): Promise<SleepWakeFailure | null> {
-  // `.then(() => null)` keeps the success type concrete. Returning the raw post
-  // value would widen the union to `unknown` and erase the failure shape.
-  const { content, ...metadata } = buildSessionSleepWakeBody({
-    deliveryId: sleep.delivery_id,
-    wakeAt: sleep.wake_at,
-    reason: sleep.reason,
+  const { wake_at: wakeAt, reason, delivery_id: deliveryId } = sleep
+  return await sendPromptCard({
+    rest,
+    threadId,
+    marker: { start: true, sleepWake: true, sleepId: deliveryId },
+    prompt: formatSessionSleepWakePrompt({ wakeAt, reason }),
+    summary: sleepWakeCardSummary(wakeAt, reason),
   })
-  return await rest
-    .post(Routes.channelMessages(threadId), prepareDiscordPromptMessage({
-      prompt: content,
-      metadata,
-      attachmentContent: formatSessionSleepWakePrompt({ wakeAt: sleep.wake_at, reason: null }),
-    }))
     .then((): SleepWakeFailure | null => {
       return null
     })
