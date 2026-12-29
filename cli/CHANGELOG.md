@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.0] - 2026-12-29
+
+### Added
+- route wakes and sends through registered chat platforms
+
 ## [0.112.2] - 2026-12-28
 
 ### Fixed
