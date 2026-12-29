@@ -5,17 +5,26 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
-import { ChannelType, type Client } from 'discord.js'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
+import { ChannelType, REST, type Client } from 'discord.js'
 import { DigitalDiscord } from 'discord-digital-twin/src'
 import { setDataDir } from '../config.js'
 import { setChannelsConfigPath } from '../channel-policy.js'
 import {
   closeDatabase,
+  createScheduledTask,
+  getScheduledTask,
+  getSessionSleep,
   getSessionTurnAttribution,
   getThreadSession,
   setBotToken,
   setChannelDirectory,
+  setThreadSession,
+  updateScheduledTask,
+  upsertSessionSleep,
 } from '../database.js'
 import { stopHranaServer } from '../hrana-server.js'
 import { chooseLockPort, initTestGitRepo } from '../test-utils.js'
@@ -31,6 +40,9 @@ import { startDiscordBot } from '../discord-bot.js'
 import { createTestChatPlatform } from './test-chat-platform.js'
 import { registerChatPlatform, resetChatPlatforms } from './registry.js'
 import { runChatPlatforms } from './run-platforms.js'
+import { getAgentBackendProvider } from '../agent-backend/registry.js'
+import { sendViaRunningBot } from '../remote-send.js'
+import { Writable } from 'node:stream'
 import type { FakeMatcher } from '../agent-backend/pi/fake-model-server.js'
 
 const answerMatcher = (id: string, marker: string, answer: string): FakeMatcher => ({
@@ -95,6 +107,26 @@ describe.skipIf(!findPi())('chat platform registry', () => {
       matchers: [
         answerMatcher('host-answer', 'HOST_PLATFORM', 'host platform answer'),
         answerMatcher('discord-answer', 'DISCORD_DUAL', 'discord dual answer'),
+        answerMatcher('host-wake', 'Woke after sleeping until', 'host wake answer'),
+        answerMatcher('host-send', 'HOST_SEND_NOW', 'host send answer'),
+        answerMatcher('host-schedule', 'HOST_SEND_LATER', 'host scheduled answer'),
+        {
+          id: 'host-sleep', priority: 130,
+          when: { lastMessageRole: 'user', latestUserTextIncludes: 'HOST_SLEEP' },
+          then: { parts: [
+            { type: 'stream-start', warnings: [] },
+            { type: 'tool-call', toolCallId: 'host-sleep-1', toolName: 'roadie_sleep', input: JSON.stringify({ duration: '1s', reason: 'host continuation' }) },
+            { type: 'finish', finishReason: 'tool-calls', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ] },
+        },
+        {
+          id: 'host-sleep-stop', priority: 138,
+          when: { lastMessageRole: 'tool', rawPromptIncludes: 'Sleeping until', promptTextIncludes: 'End the turn immediately.' },
+          then: { parts: [
+            { type: 'stream-start', warnings: [] },
+            { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ] },
+        },
       ],
     })
 
@@ -133,6 +165,7 @@ describe.skipIf(!findPi())('chat platform registry', () => {
           token: discord.botToken,
           appId: discord.botUserId,
           discordClient: client,
+          sharedTaskRunner: true,
         })
         return {
           stop: async () => {
@@ -232,6 +265,80 @@ describe.skipIf(!findPi())('chat platform registry', () => {
     // Both platforms share one database but never one thread namespace.
     expect(await getThreadSession('host-chat:HOSTSPACE:HOSTCH1:root-1')).not.toBe(discordSession)
   }, 30_000)
+
+  test('wakes, CLI sends and scheduled prompts stay in their platform conversation', async () => {
+    const discordGet = vi.spyOn(REST.prototype, 'get')
+    const discordPost = vi.spyOn(REST.prototype, 'post')
+    const discordPatch = vi.spyOn(REST.prototype, 'patch')
+    const token = 'host-chat-service-test'
+    vi.stubEnv('ROADIE_SERVICE_TOKEN', token)
+    const send = (...args: string[]) => promisify(execFile)(process.execPath, [
+      '--import', 'tsx', fileURLToPath(new URL('../cli.ts', import.meta.url)), 'send', ...args,
+    ], { env: { ...process.env, ROADIE_SERVICE_TOKEN: token }, timeout: 45_000 })
+    try {
+      const delivered = await platform.deliverMessage({ channelId: hostChannelId, threadKey: 'automation', text: 'HOST_SLEEP', userId: 'UHOST1' })
+      if (delivered instanceof Error) throw delivered
+      const { thread, threadId } = delivered
+      const waitFor = (text: string, kind: 'part' | 'notice' = 'part') => thread.waitForMessage({
+        predicate: (message) => message.kind === kind && message.text.includes(text),
+        timeout: 30_000,
+      })
+      await waitFor('Sleeping until')
+      const sessionId = (await getThreadSession(threadId))!
+      await waitFor('Woke after sleeping until', 'notice')
+      await waitFor('host wake answer')
+      expect((await getSessionSleep({ sessionId }))?.status).toBe('consumed')
+
+      await send('--thread', threadId, '--prompt', 'HOST_SEND_NOW')
+      await waitFor('HOST_SEND_NOW', 'notice')
+      await waitFor('host send answer')
+      const scheduled = await send('--thread', threadId, '--prompt', 'HOST_SEND_LATER', '--send-at', new Date(Date.now() + 3_600_000).toISOString())
+      const { taskId: scheduledId } = JSON.parse(scheduled.stdout) as { taskId: number }
+      const task = await getScheduledTask(scheduledId)
+      expect(task).toMatchObject({ status: 'planned', thread_id: threadId })
+      // Make it due without putting a wall-clock deadline on CLI startup.
+      await updateScheduledTask({
+        taskId: scheduledId, payloadJson: task!.payload_json, promptPreview: 'HOST_SEND_LATER', nextRunAt: new Date(),
+      })
+      await waitFor('HOST_SEND_LATER', 'notice')
+      await waitFor('host scheduled answer')
+      expect(await getThreadSession(threadId)).toBe(sessionId)
+
+      const backend = await getAgentBackendProvider().initializeForDirectory(project)
+      if (backend instanceof Error) throw backend
+      expect(await backend().sessions.setTitle!({ directory: project, sessionId, title: 'Native {conversation}' })).toBeUndefined()
+      await expect.poll(() => thread.name).toBe('Native {conversation}')
+      const missingThread = 'broken-chat:HOSTSPACE:missing'
+      let errorOutput = ''
+      const stderr = new Writable({ write(chunk, _encoding, callback) { errorOutput += String(chunk); callback() } })
+      expect(await sendViaRunningBot({
+        port: Number(new URL(hranaUrl).port), token, stderr,
+        options: { thread: missingThread, prompt: 'must not reach Discord' },
+      })).toBe(1)
+      expect(errorOutput).toContain('Chat platform "broken-chat" has no active task delivery')
+      const missingSession = 'missing-delivery-session'
+      const due = new Date(Date.now() - 1000)
+      await setThreadSession(missingThread, missingSession)
+      await upsertSessionSleep({ sessionId: missingSession, wakeAt: due })
+      const taskId = await createScheduledTask({
+        scheduleKind: 'cron', cronExpr: '* * * * *', nextRunAt: due,
+        threadId: missingThread, promptPreview: 'missing delivery',
+        payloadJson: JSON.stringify({ kind: 'thread', threadId: missingThread, prompt: 'missing delivery' }),
+      })
+      await expect.poll(() => getSessionSleep({ sessionId: missingSession }), { timeout: 10_000 })
+        .toMatchObject({ status: 'failed', attempts: 1 })
+      expect(await getScheduledTask(taskId)).toMatchObject({
+        status: 'failed', last_error: 'Chat platform "broken-chat" has no active task delivery',
+      })
+      expect([...discordGet.mock.calls, ...discordPost.mock.calls, ...discordPatch.mock.calls]
+        .filter(([route]) => /host-chat:|broken-chat:/.test(route))).toEqual([])
+    } finally {
+      discordGet.mockRestore()
+      discordPost.mockRestore()
+      discordPatch.mockRestore()
+      vi.unstubAllEnvs()
+    }
+  }, 160_000)
 
   test('/health reports every ready platform and each failed start', async () => {
     const response = await fetch(new URL('/health', hranaUrl))

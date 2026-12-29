@@ -41,12 +41,13 @@ import {
   parseScheduledTaskPayload,
 } from './task-schedule.js'
 
+import { getTaskDelivery, threadPlatformId } from './chat-platform/registry.js'
+
 const taskLogger = createLogger(LogPrefix.TASK)
 const PENDING_RUN_TIMEOUT_MS = 120_000
 
 type StartTaskRunnerOptions = {
   token?: string
-  delivery?: TaskDelivery
   pollIntervalMs?: number
   staleRunningMs?: number
   dueBatchSize?: number
@@ -54,7 +55,13 @@ type StartTaskRunnerOptions = {
 
 /** Native transports deliver automation without impersonating Discord REST. */
 export type TaskDelivery = {
-  execute(input: { task: ScheduledTask; payload: ScheduledTaskPayload; prompt: string; runId?: number }): Promise<string | null | Error>
+  execute(input: {
+    payload: ScheduledTaskPayload
+    prompt: string
+    task?: ScheduledTask
+    runId?: number
+    send?: { filePaths: string[]; wait: boolean; sourceSessionId?: string; notifyOnly: boolean }
+  }): Promise<string | { threadId?: string; sessionId?: string; text?: string } | null | Error>
   wake(input: { sleep: SessionSleep; threadId: string }): Promise<Error | void>
 }
 
@@ -160,12 +167,10 @@ async function postSessionSleepWake({
 
 export async function wakeDueSessionSleeps({
   rest,
-  delivery,
   now = new Date(),
   limit = 20,
 }: {
   rest?: REST
-  delivery?: TaskDelivery
   now?: Date
   limit?: number
 }): Promise<void> {
@@ -202,10 +207,14 @@ export async function wakeDueSessionSleeps({
 
     // A successful post changes nothing here on purpose: ingress owns the
     // transition out of `planned` when the wake actually becomes a turn.
-    const nativeResult = delivery ? await delivery.wake({ sleep: claimed, threadId }) : undefined
-    const postResult = delivery
-      ? nativeResult instanceof Error ? { error: nativeResult, permanent: false } : null
-      : rest ? await postSessionSleepWake({ rest, sleep: claimed, threadId }) : { error: new Error('No chat task delivery configured'), permanent: false }
+    const id = threadPlatformId(threadId)
+    const postResult = await (async (): Promise<SleepWakeFailure | null> => {
+      if (id === 'discord' && rest) return postSessionSleepWake({ rest, sleep: claimed, threadId })
+      const delivery = getTaskDelivery(id)
+      if (delivery instanceof Error) return { error: delivery, permanent: true }
+      const result = await Promise.resolve().then(() => delivery.wake({ sleep: claimed, threadId })).catch(asDeliveryError)
+      return result instanceof Error ? { error: result, permanent: false } : null
+    })()
     if (!postResult) continue
 
     const exhausted = claimed.attempts >= SLEEP_WAKE_MAX_ATTEMPTS
@@ -392,28 +401,27 @@ async function hasRunningSession(task: ScheduledTask): Promise<boolean | Error> 
   return active
 }
 
+function asDeliveryError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
 async function executeScheduledTask({
   rest,
   delivery,
   task,
+  payload,
   runId,
 }: {
   rest?: REST
   delivery?: TaskDelivery
   task: ScheduledTask
+  payload: ScheduledTaskPayload
   runId?: number
 }): Promise<string | null | Error | { kind: 'condition-not-met' }> {
   const claimedTask = await getScheduledTask(task.id)
   if (claimedTask?.status !== 'running') return { kind: 'condition-not-met' }
 
-  const payloadResult = parseScheduledTaskPayload(task.payload_json)
-  if (payloadResult instanceof Error) {
-    return new Error(`Task ${task.id} has invalid payload`, {
-      cause: payloadResult,
-    })
-  }
-
-  const commandResult = await runTaskCommand({ task, payload: payloadResult })
+  const commandResult = await runTaskCommand({ task, payload })
   if (commandResult instanceof Error) return commandResult
   if (commandResult.kind === 'skip') return { kind: 'condition-not-met' }
 
@@ -422,13 +430,16 @@ async function executeScheduledTask({
     return { kind: 'condition-not-met' }
   }
 
-  if (delivery) return delivery.execute({ task, payload: payloadResult, prompt: commandResult.prompt, runId })
-  if (!rest) return new Error('No chat task delivery configured')
-  if (payloadResult.kind === 'thread') {
+  if (delivery) {
+    const result = await Promise.resolve().then(() => delivery.execute({ task, payload, prompt: commandResult.prompt, runId })).catch(asDeliveryError)
+    return result && !(result instanceof Error) && typeof result === 'object' ? result.threadId ?? null : result
+  }
+  if (!rest) return new Error('No Discord task delivery configured')
+  if (payload.kind === 'thread') {
     return executeThreadScheduledTask({
       rest,
       task,
-      payload: payloadResult,
+      payload,
       prompt: commandResult.prompt,
       runId,
     })
@@ -437,7 +448,7 @@ async function executeScheduledTask({
   return executeChannelScheduledTask({
     rest,
     task,
-    payload: payloadResult,
+    payload,
     prompt: commandResult.prompt,
     runId,
   })
@@ -531,11 +542,9 @@ export type ProcessDueTaskResult =
 
 async function processDueTask({
   rest,
-  delivery,
   task,
 }: {
   rest?: REST
-  delivery?: TaskDelivery
   task: ScheduledTask
 }): Promise<ProcessDueTaskResult> {
   const startedAt = new Date()
@@ -552,6 +561,16 @@ async function processDueTask({
     await finalizeFailedTask({ task, failedAt: new Date(), error: payload })
     return { kind: 'failed', error: payload }
   }
+  const id = payload.kind === 'thread'
+    ? threadPlatformId(payload.threadId)
+    : payload.platform ?? (/^[CDG][A-Z0-9]+$/.test(payload.channelId) ? 'slack' : 'discord') // Legacy Slack channel tasks.
+  const delivery = id === 'discord' && rest ? undefined : getTaskDelivery(id)
+  if (delivery instanceof Error) {
+    await markScheduledTaskFailed({ taskId: task.id, failedAt: new Date(), errorMessage: delivery.message })
+    taskLogger.warn(`[task-runner] task ${task.id} failed: ${delivery.message}`)
+    return { kind: 'failed', error: delivery }
+  }
+
   const activeSession = payload.allowConcurrency
     ? false
     : await hasRunningSession(task)
@@ -575,7 +594,7 @@ async function processDueTask({
     ? await createScheduledTaskRun({ taskId: task.id, startedAt })
     : undefined
 
-  const executeResult = await executeScheduledTask({ rest, delivery, task, runId })
+  const executeResult = await executeScheduledTask({ rest, delivery, task, payload, runId })
   const finishedAt = new Date()
 
   if (executeResult instanceof Error) {
@@ -631,12 +650,10 @@ export async function runScheduledTaskNow({
 
 async function runTaskRunnerTick({
   rest,
-  delivery,
   staleRunningMs,
   dueBatchSize,
 }: {
   rest?: REST
-  delivery?: TaskDelivery
   staleRunningMs: number
   dueBatchSize: number
 }): Promise<void> {
@@ -657,15 +674,25 @@ async function runTaskRunnerTick({
 
   await dueTasks.reduce<Promise<void>>(async (previous, task) => {
     await previous
-    await processDueTask({ rest, delivery, task })
+    await processDueTask({ rest, task })
   }, Promise.resolve())
 
-  await wakeDueSessionSleeps({ rest, delivery })
+  await wakeDueSessionSleeps({ rest })
+}
+
+let stopSharedRunner: (() => Promise<void>) | undefined
+
+export function startSharedTaskRunner(options: StartTaskRunnerOptions): void {
+  stopSharedRunner ??= startTaskRunner(options)
+}
+
+export async function stopSharedTaskRunner(): Promise<void> {
+  await stopSharedRunner?.()
+  stopSharedRunner = undefined
 }
 
 export function startTaskRunner({
   token,
-  delivery,
   pollIntervalMs = 5_000,
   staleRunningMs = 120_000,
   dueBatchSize = 20,
@@ -683,7 +710,6 @@ export function startTaskRunner({
     ticking = true
     const currentTickPromise = runTaskRunnerTick({
       rest,
-      delivery,
       staleRunningMs,
       dueBatchSize,
     }).catch((error) => {

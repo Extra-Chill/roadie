@@ -11,7 +11,7 @@ export type ScheduledTaskPayload = SessionRun & {
   allowConcurrency: boolean
 } & (
   | { kind: 'thread'; threadId: string }
-  | { kind: 'channel'; channelId: string; name: string | null; notifyOnly: boolean; cwd: string | null })
+  | { kind: 'channel'; channelId: string; platform?: string; name: string | null; notifyOnly: boolean; cwd: string | null })
 
 export type ParsedSendAt =
   | {
@@ -391,6 +391,7 @@ export function parseScheduledTaskPayload(
       ...common,
       kind: 'channel',
       channelId,
+      ...(typeof parsed.platform === 'string' && { platform: parsed.platform }),
       name: typeof parsed.name === 'string' ? parsed.name : null,
       notifyOnly: parsed.notifyOnly === true,
       cwd: asString(parsed.cwd),

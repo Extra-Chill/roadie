@@ -21,7 +21,6 @@ import {
   setSessionAgent,
   setSessionTurnAttribution,
   recordCredentialOwner,
-  createScheduledTask,
   consumeSessionSleepWake,
 } from './database.js'
 import * as schema from './schema.js'
@@ -64,17 +63,13 @@ import { SlackChatThread, slackInteractionSchema } from './chat-platform/slack.j
 import { createLogger } from './logger.js'
 import { store } from './store.js'
 import { startIpcPolling } from './ipc-polling.js'
-import { startTaskRunner } from './task-runner.js'
+import type { TaskDelivery } from './task-runner.js'
+import type { ChatPlatformHandle } from './chat-platform/registry.js'
 import {
   formatSessionSleepWakePrompt,
-  parseSendAtValue,
-  serializeScheduledTaskPayload,
   getPromptPreview,
-  getLocalTimeZone,
-  type ScheduledTaskPayload,
 } from './task-schedule.js'
 import { waitForSessionComplete } from './wait-session.js'
-import { REMOTE_SEND_OPTIONS, setRemoteSendRunner } from './remote-send.js'
 import { prepareChatAttachments } from './chat-platform/attachments.js'
 import { markChatPlatformReady } from './hrana-server.js'
 import { doAction, type RoadieActions } from './hooks.js'
@@ -189,7 +184,6 @@ export type SlackBotOptions = {
   apiUrl?: string
   port?: number
   hostname?: string
-  taskPollIntervalMs?: number
 }
 
 const sendSchema = z.object({
@@ -207,8 +201,6 @@ const sendSchema = z.object({
   injectionGuard: z.array(z.string()).optional(),
   notifyOnly: z.boolean().default(false),
   wait: z.boolean().default(false),
-  sendAt: z.string().optional(),
-  allowConcurrency: z.boolean().default(false),
 })
 
 export class NativeSlackBot {
@@ -224,8 +216,6 @@ export class NativeSlackBot {
   private readonly threads = new Map<string, SlackChatThread>()
   private readonly runtimeBuilds = new Map<string, Promise<ThreadSessionRuntime | Error>>()
   private recoveryPromise: Promise<void> = Promise.resolve()
-  private stopTasks: (() => Promise<void>) | null = null
-  private restoreSendRunner: (() => void) | null = null
   private stopIdleSweep: (() => Promise<void>) | null = null
   private stopIpc: (() => void) | null = null
 
@@ -291,92 +281,46 @@ export class NativeSlackBot {
     this.stopIpc = await startIpcPolling({
       resolveChatThread: async (id) => (await resolveRuntime(id))?.chat,
     })
-    this.restoreSendRunner = setRemoteSendRunner(async (args, emit) => {
-      const options: Record<string, unknown> = {}
-      const filePaths: string[] = []
-      for (const arg of args.slice(1)) {
-        const separator = arg.indexOf('=')
-        const flag = separator < 0 ? arg : arg.slice(0, separator)
-        const value = separator < 0 ? true : arg.slice(separator + 1)
-        if (flag === '--file' && typeof value === 'string') {
-          filePaths.push(value)
-          continue
-        }
-        const entry = Object.entries(REMOTE_SEND_OPTIONS).find(([, spec]) => spec.flag === flag)
-        if (!entry) {
-          emit({ stream: 'stderr', data: `Unsupported Slack send option: ${flag}\n` })
-          return 1
-        }
-        const [key, spec] = entry
-        options[key] =
-          spec.kind === 'strings'
-            ? [...(Array.isArray(options[key]) ? options[key] : []), value]
-            : value
-      }
-      const result = await this.send(options, filePaths)
-      if (result instanceof Error) {
-        emit({ stream: 'stderr', data: `${result.message}\n` })
-        return 1
-      }
-      emit({
-        stream: 'stdout',
-        data: `${'text' in result && typeof result.text === 'string' ? result.text : JSON.stringify(result)}\n`,
-      })
-      return 0
-    })
-    this.stopTasks = startTaskRunner({
-      pollIntervalMs: this.options.taskPollIntervalMs,
-      delivery: {
-        execute: async ({ task, payload, prompt, runId }) => {
-          const result = await this.send(
-            {
-              ...(payload.kind === 'thread'
-                ? { thread: payload.threadId }
-                : {
-                    channel: payload.channelId,
-                    name: payload.name ?? undefined,
-                    notifyOnly: payload.notifyOnly,
-                    cwd: payload.cwd ?? undefined,
-                  }),
-              prompt,
-              user: payload.userId ?? undefined,
-              agent: payload.agent ?? undefined,
-              model: payload.model ?? undefined,
-              permission: payload.permissions ?? undefined,
-              injectionGuard: payload.injectionGuardPatterns ?? undefined,
-              parentSession: payload.parentSessionId ?? undefined,
-            },
-            [],
-            {
-              scheduleKind: task.schedule_kind,
-              scheduledTaskId: task.id,
-              scheduledTaskRunId: runId,
-            },
-          )
-          return result instanceof Error ? result : (result.threadId ?? null)
-        },
-        wake: async ({ sleep, threadId }) => {
-          if (parseSlackThreadId(threadId)?.workspaceId !== this.workspaceId)
-            return new Error('Sleep belongs to another chat workspace')
-          await this.accept(`${this.workspaceId}:wake:${sleep.delivery_id}`, {
-            kind: 'wake',
-            event: {
-              threadId,
-              sessionId: sleep.session_id,
-              deliveryId: sleep.delivery_id,
-              wakeAt: sleep.wake_at.toISOString(),
-              reason: sleep.reason,
-            },
-          })
-          this.kick()
-        },
-      },
-    })
     this.kick()
     this.stopIdleSweep = startRuntimeIdleSweeper()
     markChatPlatformReady('slack', true)
     await doAction('ready', {})
     logger.log(`Native Slack receiver ready at ${this.url}`)
+  }
+
+  readonly delivery: TaskDelivery = {
+    execute: ({ task, payload, prompt, runId, send }) => this.send({
+      ...(payload.kind === 'thread'
+        ? { thread: payload.threadId, notifyOnly: send?.notifyOnly }
+        : { channel: payload.channelId, name: payload.name ?? undefined, notifyOnly: payload.notifyOnly, cwd: payload.cwd ?? undefined }),
+      prompt,
+      user: payload.userId ?? undefined,
+      agent: payload.agent ?? undefined,
+      model: payload.model ?? undefined,
+      permission: payload.permissions ?? undefined,
+      injectionGuard: payload.injectionGuardPatterns ?? undefined,
+      parentSession: payload.parentSessionId ?? undefined,
+      wait: send?.wait,
+    }, send?.filePaths, task && {
+      scheduleKind: task.schedule_kind,
+      scheduledTaskId: task.id,
+      scheduledTaskRunId: runId,
+    }),
+    wake: async ({ sleep, threadId }) => {
+      if (parseSlackThreadId(threadId)?.workspaceId !== this.workspaceId)
+        return new Error('Sleep belongs to another chat workspace')
+      await this.accept(`${this.workspaceId}:wake:${sleep.delivery_id}`, {
+        kind: 'wake',
+        event: {
+          threadId,
+          sessionId: sleep.session_id,
+          deliveryId: sleep.delivery_id,
+          wakeAt: sleep.wake_at.toISOString(),
+          reason: sleep.reason,
+        },
+      })
+      this.kick()
+    },
   }
 
   async stop() {
@@ -385,8 +329,6 @@ export class NativeSlackBot {
     this.stopIpc?.()
     this.stopIpc = null
     await this.stopIdleSweep?.()
-    await this.stopTasks?.()
-    this.restoreSendRunner?.()
     if (this.retryTimer) clearTimeout(this.retryTimer)
     await new Promise<void>((resolve) =>
       this.server ? this.server.close(() => resolve()) : resolve(),
@@ -467,7 +409,7 @@ export class NativeSlackBot {
     input: unknown,
     filePaths: string[] = [],
     source?: IngressInput['sessionStartSource'],
-  ): Promise<{ threadId?: string; sessionId?: string; taskId?: number; text?: string } | Error> {
+  ): Promise<{ threadId?: string; sessionId?: string; text?: string } | Error> {
     const parsed = sendSchema.safeParse(input)
     if (!parsed.success)
       return new SlackApiError({ operation: 'send', detail: parsed.error.message })
@@ -507,59 +449,6 @@ export class NativeSlackBot {
         channelType: 'text',
         guildId: this.workspaceId,
       })
-    if (options.sendAt) {
-      if (!directory)
-        return new SlackApiError({
-          operation: 'schedule',
-          detail: 'configure a project directory for this channel',
-        })
-      if (filePaths.length)
-        return new SlackApiError({
-          operation: 'schedule',
-          detail: 'scheduled attachments are not supported; upload them before scheduling',
-        })
-      const schedule = parseSendAtValue({
-        value: options.sendAt,
-        now: new Date(),
-        timezone: getLocalTimeZone(),
-      })
-      if (schedule instanceof Error) return schedule
-      const common = {
-        prompt: options.prompt,
-        agent: options.agent ?? null,
-        model: options.model ?? null,
-        username: null,
-        userId: options.user ?? null,
-        permissions: options.permission ?? null,
-        injectionGuardPatterns: options.injectionGuard ?? null,
-        parentSessionId: options.parentSession ?? null,
-        preRunCommand: null,
-        allowConcurrency: options.allowConcurrency,
-      }
-      const payload: ScheduledTaskPayload = target
-        ? { ...common, kind: 'thread', threadId: options.thread ?? sessionThread! }
-        : {
-            ...common,
-            kind: 'channel',
-            channelId,
-            name: options.name ?? null,
-            notifyOnly: options.notifyOnly,
-            cwd: options.cwd ?? null,
-          }
-      const taskId = await createScheduledTask({
-        scheduleKind: schedule.scheduleKind,
-        runAt: schedule.runAt,
-        cronExpr: schedule.cronExpr,
-        timezone: schedule.timezone,
-        nextRunAt: schedule.nextRunAt,
-        payloadJson: serializeScheduledTaskPayload(payload),
-        promptPreview: getPromptPreview(options.prompt),
-        channelId,
-        threadId: target ? slackThreadId(target) : undefined,
-        projectDirectory: directory,
-      })
-      return { taskId }
-    }
     if (options.notifyOnly && !filePaths.length) {
       const sent = await this.api.post({
         channel: channelId,
@@ -1571,7 +1460,7 @@ export class NativeSlackBot {
  * reads the Slack secrets, starts the native receiver, and hands back a stop
  * handle. Hooks and configuration have already been applied.
  */
-export async function startNativeSlackPlatform(): Promise<Error | { stop(): Promise<void> }> {
+export async function startNativeSlackPlatform(): Promise<Error | ChatPlatformHandle> {
   const { readRoadieSecret } = await import('./config.js')
   const token = readRoadieSecret('ROADIE_SLACK_BOT_TOKEN')
   const signingSecret = readRoadieSecret('ROADIE_SLACK_SIGNING_SECRET')
@@ -1604,5 +1493,5 @@ export async function startNativeSlackPlatform(): Promise<Error | { stop(): Prom
   })
   const started = await bot.start()
   if (started instanceof Error) return started
-  return { stop: () => bot.stop() }
+  return { stop: () => bot.stop(), delivery: bot.delivery }
 }

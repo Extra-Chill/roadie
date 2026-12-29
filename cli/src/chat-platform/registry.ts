@@ -15,12 +15,15 @@
 // `slack:<workspace>:<channel>:<ts>`) so shared tables never collide.
 
 import { createLogger, LogPrefix } from '../logger.js'
+import type { TaskDelivery } from '../task-runner.js'
 
 const logger = createLogger(LogPrefix.CLI)
 
 /** What a running platform hands back so the process can stop it. */
 export type ChatPlatformHandle = {
   stop(): Promise<void>
+  /** Delivery bound to the running platform; takes precedence over the definition. */
+  delivery?: TaskDelivery
 }
 
 export type ChatPlatformStartContext = {
@@ -40,6 +43,8 @@ export type ChatPlatformDefinition = {
    * `--platform`, `actor.platform`, thread id namespacing and /health.
    */
   id: string
+  /** Optional transport for wakes and sends when this platform is running. */
+  delivery?: TaskDelivery
   /**
    * Connect the platform's ingress and return a stop handle. Shared services
    * (lock port, database, agent backend, hooks) are already up. A returned
@@ -97,6 +102,19 @@ export function registerChatPlatform(
 
 export function getChatPlatform(id: string): ChatPlatformDefinition | undefined {
   return platforms.get(id)
+}
+
+/** A colon reserves the prefix for its owner, even if the plugin is absent. */
+export function threadPlatformId(threadId: string): string {
+  const separator = threadId.indexOf(':')
+  return separator < 0 ? 'discord' : threadId.slice(0, separator)
+}
+
+export function getTaskDelivery(id: string): TaskDelivery | Error {
+  const definition = platforms.get(id)
+  const handle = activeHandles.get(id)
+  return (definition && handle && (handle.delivery ?? definition.delivery))
+    ?? new Error(`Chat platform "${id}" has no active task delivery`)
 }
 
 export function listChatPlatformIds(): string[] {

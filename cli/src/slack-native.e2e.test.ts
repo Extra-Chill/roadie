@@ -4,6 +4,9 @@ import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { SlackDigitalTwin, sendWebhookEvent, sendSlashCommand } from 'slack-digital-twin/src'
 import { NativeSlackBot } from './slack-bot.js'
+import { registerChatPlatform, startChatPlatforms, stopActiveChatPlatforms } from './chat-platform/registry.js'
+import { startTaskRunner } from './task-runner.js'
+import { buildRemoteSendArgs, getRemoteSendRunner, type RemoteSendEvent } from './remote-send.js'
 import { setDataDir } from './config.js'
 import { setChannelsConfigPath } from './channel-policy.js'
 import { initDatabase, closeDatabase, getThreadSession } from './database.js'
@@ -28,6 +31,12 @@ describe.skipIf(!findPi())('native Slack', () => {
   const workspaceId = 'TNATIVE1'
   let slack: SlackDigitalTwin
   let bot: NativeSlackBot
+  let stopTasks: (() => Promise<void>) | undefined
+  async function startBot() {
+    const started = await startChatPlatforms({ platformIds: ['slack'], options: {} })
+    if (started instanceof Error) throw started
+    slack.setWebhookUrl(`${bot.url}/slack/events`)
+  }
   let root: string
   let project: string
   let pi: PiTestBackend | undefined
@@ -46,11 +55,8 @@ describe.skipIf(!findPi())('native Slack', () => {
         const sent = await slack.user(speaker).sendMessage({ channel: secondChannelId, threadTs: starter.ts, text: `NATIVE_SLACK speaker ${text}` })
         await slack.channel(secondChannelId).waitForMessage({ timeout: 10_000, predicate: (message) => (message.ts ?? '') > sent.ts && message.thread_ts === starter.ts && (message.text?.includes('native Slack answer') ?? false) })
       }
-      await bot.stop()
-      bot = new NativeSlackBot({ token: slack.botToken, signingSecret: secret, apiUrl: slack.apiUrl, workspaceId, taskPollIntervalMs: 100 })
-      const started = await bot.start()
-      if (started instanceof Error) throw started
-      slack.setWebhookUrl(`${bot.url}/slack/events`)
+      await stopActiveChatPlatforms()
+      await startBot()
       const recovered = await slack.user('USECOND1').sendMessage({ channel: secondChannelId, threadTs: starter.ts, text: 'NATIVE_SLACK speaker recovered' })
       await slack.channel(secondChannelId).waitForMessage({ timeout: 10_000, predicate: (message) => (message.ts ?? '') > recovered.ts && message.thread_ts === starter.ts && (message.text?.includes('native Slack answer') ?? false) })
       const id = slackThreadId({ workspaceId, channelId: secondChannelId, threadTs: starter.ts })
@@ -378,20 +384,24 @@ describe.skipIf(!findPi())('native Slack', () => {
       webhookConfig: { signingSecret: secret },
     })
     await slack.start()
-    bot = new NativeSlackBot({
-      token: slack.botToken,
-      signingSecret: secret,
-      apiUrl: slack.apiUrl,
-      workspaceId,
-      taskPollIntervalMs: 100,
+    const registered = registerChatPlatform({
+      id: 'slack',
+      start: async () => {
+        const receiver = new NativeSlackBot({ token: slack.botToken, signingSecret: secret, apiUrl: slack.apiUrl, workspaceId })
+        const result = await receiver.start()
+        if (result instanceof Error) return result
+        bot = receiver
+        return { stop: () => receiver.stop(), delivery: receiver.delivery }
+      },
     })
-    const result = await bot.start()
-    if (result instanceof Error) throw result
-    slack.setWebhookUrl(`${bot.url}/slack/events`)
+    if (registered instanceof Error) throw registered
+    await startBot()
+    stopTasks = startTaskRunner({ pollIntervalMs: 100 })
   }, 60_000)
 
   afterAll(async () => {
-    await bot?.stop()
+    await stopTasks?.()
+    await stopActiveChatPlatforms()
     disposeGlobalEventListener()
     await pi?.dispose()
     await closeDatabase()
@@ -439,17 +449,8 @@ describe.skipIf(!findPi())('native Slack', () => {
           (message.ts ?? '') > second.ts && (message.text?.includes('native Slack answer') ?? false),
       })
     expect(await getThreadSession(threadId)).toBe(sessionId)
-    await bot.stop()
-    bot = new NativeSlackBot({
-      token: slack.botToken,
-      signingSecret: secret,
-      apiUrl: slack.apiUrl,
-      workspaceId,
-      taskPollIntervalMs: 100,
-    })
-    const result = await bot.start()
-    if (result instanceof Error) throw result
-    slack.setWebhookUrl(`${bot.url}/slack/events`)
+    await stopActiveChatPlatforms()
+    await startBot()
     const third = await slack
       .user(userId)
       .sendMessage({ channel: channelId, threadTs: starter.ts, text: 'NATIVE_SLACK after restart' })
@@ -753,13 +754,14 @@ describe.skipIf(!findPi())('native Slack', () => {
         timeout: 10_000,
         predicate: (message) => message.text?.includes('native Slack answer') ?? false,
       })
-    const scheduled = await bot.send({
+    const events: RemoteSendEvent[] = []
+    const args = buildRemoteSendArgs({ options: {
       thread: target,
       prompt: 'NATIVE_SLACK scheduled turn',
       sendAt: new Date(Date.now() + 1000).toISOString(),
-    })
-    if (scheduled instanceof Error) throw scheduled
-    expect(scheduled.taskId).toBeGreaterThan(0)
+    } }, root)
+    expect(await getRemoteSendRunner()(args, (event) => events.push(event))).toBe(0)
+    expect(events).toEqual([{ stream: 'stdout', data: expect.stringMatching(/"taskId":\d+/) }])
     await slack
       .channel(secondChannelId)
       .waitForMessage({

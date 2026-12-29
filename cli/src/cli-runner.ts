@@ -1209,7 +1209,7 @@ export async function run({
   if (skipChannelSetup) {
     // Start bot immediately — channel sync happens in the background.
     cliLogger.log('Starting Discord bot...')
-    await startDiscordBot({ token, appId, discordClient })
+    await startDiscordBot({ token, appId, discordClient, sharedTaskRunner: true })
     if (global.shuttingDown) {
       return
     }
@@ -1345,7 +1345,7 @@ export async function run({
     // Start bot after channel setup is complete so it doesn't handle
     // messages/interactions while the user is still going through prompts.
     cliLogger.log('Starting Discord bot...')
-    await startDiscordBot({ token, appId, discordClient })
+    await startDiscordBot({ token, appId, discordClient, sharedTaskRunner: true })
     cliLogger.log('Discord bot is running!')
   }
 

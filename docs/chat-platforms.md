@@ -26,7 +26,8 @@ also the single-instance lock port), the SQLite database, the agent backend,
 sessions and their queue, the scheduler, credential pools, identity and
 `roadie send`.
 
-Each platform owns only its ingress and its `ChatThread` implementation:
+Each platform owns its ingress, its `ChatThread` implementation, and any
+transport it supplies for wakes and sends:
 
 - how a new message, interaction answer or abort arrives,
 - how text parts, notices, files and interactive elements are rendered,
@@ -52,11 +53,17 @@ export function register(roadie) {
     // actor.platform, thread id namespacing and /health.
     id: 'host-chat',
     // Shared services (lock port, database, agent backend, hooks) are
-    // already up when start() runs. Return an Error to stop startup,
-    // or a handle whose stop() disconnects the ingress.
+    // already up when start() runs. Return an Error if this platform
+    // cannot start, or a handle whose stop() disconnects the ingress.
     async start(context) {
       const server = await connectHostIngress(context.options)
-      return { stop: () => server.close() }
+      return {
+        stop: () => server.close(),
+        delivery: {
+          wake: ({ sleep, threadId }) => server.enqueueWake({ sleep, threadId }),
+          execute: (input) => server.deliverPrompt(input),
+        },
+      }
     },
   })
 }
@@ -74,9 +81,7 @@ Inside `start()`, a platform wires its ingress to the shared runtime:
    `runtime.enqueueIncoming(...)`; pass the admitted platform message as
    `received` so the runtime reports it as `message_received`,
 3. register a parent resolver (`setChannelParentResolver(resolver, { key: id })`)
-   so channel policy can walk its thread ids back to channel ids, and an IPC
-   registration (`startIpcPolling({ resolveChatThread })`) if
-   `roadie send` should reach its threads,
+   so channel policy can walk its thread ids back to channel ids,
 4. call `markChatPlatformReady(id, true)` once ingress is live.
 
 Conversation actions (see the README's hook tables) are shared too. The
@@ -94,10 +99,48 @@ deletions the platform learns of.
 implementation; `src/chat-platform/platform-registry.e2e.test.ts` runs it
 side by side with Discord in one process.
 
+## Wakes, scheduled prompts and sends
+
+Supply an optional `delivery` (`TaskDelivery` in `src/task-runner.ts`) on the
+platform definition or its start handle. The handle takes precedence. The
+shared task runner starts after the platforms and routes a thread by the id
+before its first colon. Unprefixed ids still use Discord. An absent platform or
+missing delivery is a permanent failure, not a fallback to Discord.
+
+- `wake({ sleep, threadId })` delivers the wake via platform ingress. Use
+  `formatSessionSleepWakePrompt` for the continuation and pass `isSleepWake`
+  and `expectedSessionId: sleep.session_id` when enqueuing it. Deduplicate it
+  by `sleep.delivery_id`: call `consumeSessionSleepWake({ deliveryId })` in
+  ingress before accepting the turn and skip it if already consumed. A
+  successful `wake` return only acknowledges delivery; it does not consume
+  the row. An unconsumed wake stays planned and is eligible for retry.
+- `execute({ payload, prompt, task, runId, send })` handles both kinds of
+  prompt. `payload` contains the target (`kind: 'thread'`, `threadId`) and
+  session options. Use `prompt` as delivered text; it may include pre-run
+  output. For schedules, `task` is the persisted row and `runId` tracks a cron
+  run. Return the resulting thread id (or `{ threadId, sessionId?, text? }`),
+  or `null` for a delivery that starts no turn. For immediate sends, `send`
+  carries `filePaths`, `wait`, `notifyOnly`, and an optional authenticated
+  `sourceSessionId`. A `notifyOnly` send posts without starting a turn.
+  Adapters should reject options they cannot honor rather than dropping them.
+
+The adapter owns native destination validation and any credentials or setup
+required to write outside a user turn. Deliveries can return an `Error` or
+throw; these follow the scheduler's existing failure handling (including cron
+retries). The adapter also owns title updates through its `ChatThread`:
+Roadie calls `rename` for threads with the rename capability, or `syncTitle`
+if provided for a surface without that capability.
+
+`roadie send --thread <platform>:…` and the same command with `--send-at`
+use the running bot rather than loading plugins in the CLI process. For an
+external caller, configure `ROADIE_SERVICE_TOKEN` (or its `_FILE` variant)
+on both sides; agent shells use their scoped credentials. The running bot
+persists scheduled sends and calls `execute` when they come due.
+
 ## Startup and shutdown order
 
 `runChatPlatforms` starts the Hrana server and database once, then each
-requested platform in the order given. All ids are validated first; if a
-platform fails to start, the ones already running are stopped again and the
-process exits without restart. On shutdown platforms stop newest-first before
-the shared services tear down.
+requested platform in the order given. All ids are validated first. A failed
+platform is reported in `/health` without stopping the others, unless it is
+required or no platform starts. The scheduler stops before the platforms;
+platforms stop newest-first before the shared database and server tear down.

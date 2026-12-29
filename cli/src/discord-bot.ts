@@ -156,7 +156,7 @@ import {
   startStdinCpuProfListener,
   stopStdinCpuProfListener,
 } from './cpu-profiler.js'
-import { startTaskRunner } from './task-runner.js'
+import { startTaskRunner, stopSharedTaskRunner } from './task-runner.js'
 import { installVoiceBridge } from './voice-handler.js'
 import { getCachedPerson, IDENTITY_LOOKUP_FAILED_MESSAGE, isIdentityConfigured, personHas, resolvePerson } from './identity.js'
 import { offerDiscordLinkPrompt } from './commands/link.js'
@@ -359,7 +359,8 @@ export async function startDiscordBot({
   token,
   appId,
   discordClient,
-}: StartOptions & { discordClient?: Client }) {
+  sharedTaskRunner = false,
+}: StartOptions & { discordClient?: Client; sharedTaskRunner?: boolean }) {
   if (!discordClient) {
     discordClient = await createDiscordClient()
   }
@@ -1803,11 +1804,11 @@ export async function startDiscordBot({
 
   startHeapMonitor()
   startStdinCpuProfListener()
-  const stopTaskRunner = startTaskRunner({ token })
+  const stopTaskRunner = sharedTaskRunner ? undefined : startTaskRunner({ token })
   const stopRuntimeIdleSweeper = startRuntimeIdleSweeper()
   stopBackgroundWorkers = async () => {
     await stopRuntimeIdleSweeper()
-    await stopTaskRunner()
+    await stopTaskRunner?.()
   }
 
   // Prevent discord.js from permanently killing the REST token on 401.
@@ -1933,6 +1934,7 @@ async function cleanupBot() {
         flushed.message,
       )
     }
+    await stopSharedTaskRunner()
     await stopBackgroundWorkers?.()
 
     // Other chat platforms sharing this process (#297) stop before the
