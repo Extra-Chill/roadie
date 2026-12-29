@@ -44,20 +44,23 @@ import {
   sendDiscordMessageWithOptionalAttachment,
 } from '../cli-runner.js'
 import { validateCliModelOption } from '../session-handler/model-utils.js'
+import { threadPlatformId } from '../chat-platform/registry.js'
+import { defaultSendPlatform } from '../chat-platform/send.js'
 
 /**
  * Where a send goes when this process cannot open the bot's database itself:
  * the running bot, reached with an agent token (scoped endpoint) or the
  * service send token. Undefined means send directly.
  */
-function resolveRunningBotSend(options: { platform?: string }): { port: number; token: string; path?: string } | Error | undefined {
-  if ((options.platform ?? process.env.ROADIE_PLATFORM) === 'slack') {
-    const token = getSendToken()
-    if (!token) return new Error('Set ROADIE_SERVICE_TOKEN (or its _FILE variant) to send through the running Slack bot')
-    return { port: getLockPort(), token }
-  }
+function resolveRunningBotSend(options: { platform?: string; thread?: string }): { port: number; token: string; path?: string } | Error | undefined {
   const agent = resolveAgentCredentials()
   if (!(agent instanceof Error)) return { ...agent, path: AGENT_SEND_PATH }
+  const platform = options.thread ? threadPlatformId(options.thread) : defaultSendPlatform(options.platform)
+  if (platform !== 'discord') {
+    const token = getSendToken()
+    if (!token) return new Error(`Set ROADIE_SERVICE_TOKEN (or its _FILE variant) to send through the running ${platform} platform`)
+    return { port: getLockPort(), token }
+  }
   if (shouldSendRemotely({ dataDir: getDataDir() })) return { port: getLockPort(), token: getSendToken()! }
   return undefined
 }
@@ -480,7 +483,7 @@ cli
     'Message or create other threads. Default creates a thread; use --thread/--session to message an existing thread. For in-thread parallel work, use the agent runtime\'s subagent tool.',
   )
   .alias('start-session') // backwards compatibility
-  .option('--platform <name>', 'Chat platform: discord or slack. Defaults to ROADIE_PLATFORM')
+  .option('--platform <name>', 'Chat platform for sends without a thread namespace. Defaults to ROADIE_PLATFORM')
   .option('-c, --channel <channelId>', "Discord channel ID, or '#name' to look the channel up by name")
   .option(
     '-p, --prompt <prompt>',
@@ -581,7 +584,7 @@ cli
         command.config.allowUnknownOptions = true
       }
       // Sends that cannot open the bot's database go through the running bot:
-      // Slack, agent tool shells (per-session token, POST /roadie/agent/send,
+      // Native platforms, agent tool shells (per-session token, POST /roadie/agent/send,
       // see agent-remote.ts) and host users without data-dir access
       // (see remote-send.ts).
       const runningBot = resolveRunningBotSend(options)
@@ -760,8 +763,18 @@ cli
           }
         }
 
-        // Initialize database first
+        // A session target may resolve to a native thread even when no
+        // --platform was supplied. Route it before opening Discord REST.
         await initDatabase()
+        if (sessionId) {
+          const resolvedThread = await getThreadIdBySessionId(sessionId)
+          if (resolvedThread && threadPlatformId(resolvedThread) !== 'discord') {
+            const target = resolveRunningBotSend({ thread: resolvedThread })
+            if (target instanceof Error) throw target
+            if (options.preRun) throw new Error('--pre-run is not available when sending through the running bot')
+            process.exit(await sendViaRunningBot({ ...target!, options: remoteSendOptions(options), filePaths }))
+          }
+        }
 
         const { token: botToken } = await resolveBotCredentials({
           appIdOverride: optionAppId,

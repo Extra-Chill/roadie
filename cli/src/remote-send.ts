@@ -29,6 +29,7 @@ type OptionKind = 'string' | 'boolean' | 'strings'
  * see `files`).
  */
 export const REMOTE_SEND_OPTIONS: Record<string, { flag: string; kind: OptionKind }> = {
+  platform: { flag: '--platform', kind: 'string' },
   channel: { flag: '--channel', kind: 'string' },
   prompt: { flag: '--prompt', kind: 'string' },
   name: { flag: '--name', kind: 'string' },
@@ -268,7 +269,10 @@ export const spawnRoadieSend: RemoteSendRunner = (args, emit, shellEnv) => {
   })
 }
 
-let runner: RemoteSendRunner = spawnRoadieSend
+let runner: RemoteSendRunner = async (args, emit, shellEnv) => {
+  const { routePlatformSend } = await import('./chat-platform/send.js')
+  return routePlatformSend(spawnRoadieSend)(args, emit, shellEnv)
+}
 
 /** Tests swap the runner; returns a function restoring the previous one. */
 export function setRemoteSendRunner(next: RemoteSendRunner): () => void {

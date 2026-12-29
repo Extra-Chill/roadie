@@ -2582,7 +2582,7 @@ export class ThreadSessionRuntime {
     }
   }
 
-  // Rename the Discord thread to match the generated session title.
+  // Synchronize the title through the conversation's own ChatThread.
   //
   // Discord rate-limits channel/thread renames heavily — reported as ~2 per
   // 10 minutes per thread (discord/discord-api-docs#1900, discordjs/discord.js#6651)
@@ -2613,12 +2613,12 @@ export class ThreadSessionRuntime {
       this.appliedSessionTitle = normalizedTitle
       return
     }
-    const lastSyncedName = await getThreadLastSyncedName(this.threadId)
-    const desiredName = resolveAutoThreadRename({
+    const isDiscord = this.chat.platform === 'discord'
+    const desiredName = isDiscord ? resolveAutoThreadRename({
       sessionTitle: info.title,
       currentName: this.chat.name,
-      lastSyncedName,
-    })
+      lastSyncedName: await getThreadLastSyncedName(this.threadId),
+    }) : normalizedTitle || undefined
     // Mark before setName so concurrent session.updated events don't stack
     // renames. Keep the mark on failure — retry is almost always a rate limit.
     this.appliedSessionTitle = normalizedTitle
@@ -2626,14 +2626,10 @@ export class ThreadSessionRuntime {
       return
     }
 
-    const renameResult = await raceDiscordRename({
-      rename: this.chat.rename(desiredName)
-        .catch((e) =>
-          new Error('Failed to rename thread from session title', {
-            cause: e,
-          }),
-        ),
-    })
+    const rename = this.chat.rename(desiredName).catch((cause) =>
+      new Error('Failed to rename thread from session title', { cause }),
+    )
+    const renameResult = isDiscord ? await raceDiscordRename({ rename }) : await rename
 
     if (renameResult === 'timeout') {
       logger.warn(

@@ -13,7 +13,9 @@ import { getDataDir } from '../config.js'
 import { startHranaServer, stopHranaServer } from '../hrana-server.js'
 import { closeDatabase, initDatabase } from '../database.js'
 import { createLogger, LogPrefix } from '../logger.js'
+import { startSharedTaskRunner, stopSharedTaskRunner } from '../task-runner.js'
 import {
+  getFailedChatPlatforms,
   startChatPlatforms,
   stopActiveChatPlatforms,
   type ChatPlatformStartContext,
@@ -51,13 +53,17 @@ export async function runChatPlatforms(
     return started
   }
 
+  const discord = context.platformIds.includes('discord') && !getFailedChatPlatforms().some(({ id }) => id === 'discord')
+  const discordClient = discord ? (await import('../discord-bot.js')).getActiveDiscordClient() : null
+  startSharedTaskRunner({ token: discordClient?.token ?? undefined })
+
   // An isolated dev bot can be launched from an agent shell on another lock
   // port, but it may still share the parent bot's data directory.
   const stopAttachmentRetention = process.env.ROADIE_AGENT_SHELL
     ? undefined
     : startAttachmentRetention(path.join(getDataDir(), 'attachments'))
 
-  if (!context.platformIds.includes('discord')) {
+  if (!discord) {
     const [{ recordInterruptedSessions }, { snapshotBusyRuntimes }, { stopAgentBackend }] =
       await Promise.all([
         import('../service-lifecycle.js'),
@@ -72,6 +78,7 @@ export async function runChatPlatforms(
       recordInterruptedSessions(snapshotBusyRuntimes())
       const deadline = setTimeout(() => process.exit(1), 15_000)
       void (async () => {
+        await stopSharedTaskRunner()
         await stopActiveChatPlatforms()
         await stopAgentBackend()
         await closeDatabase()
@@ -87,6 +94,7 @@ export async function runChatPlatforms(
     url: hrana,
     async stop() {
       stopAttachmentRetention?.()
+      await stopSharedTaskRunner()
       await started.stop()
     },
   }

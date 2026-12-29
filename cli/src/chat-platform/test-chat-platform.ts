@@ -8,6 +8,7 @@
 
 import { EventEmitter } from 'node:events'
 import {
+  consumeSessionSleepWake,
   getChannelDirectory,
   getThreadSession,
   setChannelDirectory,
@@ -20,6 +21,7 @@ import {
 import {
   disposeRuntime,
   getOrCreateRuntime,
+  getRuntime,
 } from '../session-handler/runtime-registry.js'
 import type { ThreadSessionRuntime } from '../session-handler/thread-session-runtime.js'
 import {
@@ -31,6 +33,7 @@ import { markChatPlatformReady } from '../hrana-server.js'
 import { emitThreadCreated } from '../conversation-actions.js'
 import type { ChatInteractions, ChatMessage, ChatThread } from './types.js'
 import type { ChatPlatformDefinition } from './registry.js'
+import { formatSessionSleepWakePrompt } from '../task-schedule.js'
 
 export type TestChatMessage = {
   id: string
@@ -184,6 +187,29 @@ export function createTestChatPlatform({
       setChannelParentResolver(parseThreadId, { key: id })
       markChatPlatformReady(id, true)
       return {
+        delivery: {
+          async execute({ payload, prompt, send }) {
+            if (payload.kind !== 'thread') return new Error('Expected a test chat thread')
+            const runtime = getRuntime(payload.threadId)
+            if (!runtime) return new Error(`Unknown test chat thread ${payload.threadId}`)
+            await runtime.chat.sendNotice(prompt)
+            if (!send?.notifyOnly) await runtime.enqueueIncoming({ prompt, userId: '', username: 'Roadie', actorVia: 'cli', mode: 'direct' })
+            return payload.threadId
+          },
+          async wake({ sleep, threadId }) {
+            const runtime = getRuntime(threadId)
+            if (!runtime) return new Error(`Unknown test chat thread ${threadId}`)
+            const prompt = formatSessionSleepWakePrompt({ wakeAt: sleep.wake_at, reason: sleep.reason })
+            await runtime.enqueueIncoming({
+              prompt, userId: '', username: 'Roadie', actorVia: 'cli', isSleepWake: true, expectedSessionId: sleep.session_id,
+              preprocess: async () => {
+                const consumed = await consumeSessionSleepWake({ deliveryId: sleep.delivery_id })
+                if (consumed) await runtime.chat.sendNotice(prompt)
+                return { prompt, mode: 'direct', skip: !consumed }
+              },
+            })
+          },
+        },
         stop: async () => {
           running = false
           markChatPlatformReady(id, false)
