@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.1] - 2026-12-29
+
+### Fixed
+- let agents read attached PDFs
+
 ## [0.113.0] - 2026-12-29
 
 ### Added
