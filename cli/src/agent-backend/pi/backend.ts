@@ -51,6 +51,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { getDataDir } from '../../config.js'
 import { evaluatePermission, matchesPermissionPattern } from '../../permission-policy.js'
 import { PERSON_MCP_TOOL_GLOB } from '../../person-mcp.js'
 import type { AgentEvent, AgentQuestion, AgentSession, AgentStatus } from '../events.js'
@@ -390,6 +391,19 @@ export function decidePermission({ rules, tool, input, cwd, sandboxed = false, s
   return { action: 'allow', permission: checks[0]!.permission, patterns: checks[0]!.targets }
 }
 
+function saveInlineFile(filename: string | undefined, base64: string): string {
+  const directory = path.join(getDataDir(), 'attachments')
+  const file = path.join(directory, `${crypto.randomUUID()}-${path.basename(filename || 'attachment')}`)
+  try {
+    fs.mkdirSync(directory, { recursive: true })
+    fs.writeFileSync(file, Buffer.from(base64, 'base64'))
+    return `read it at ${file}`
+  } catch (error) {
+    logger.warn(`Could not save attachment: ${error instanceof Error ? error.message : String(error)}`)
+    return 'could not be saved'
+  }
+}
+
 function promptText(parts: AgentPromptPart[]): { message: string; images: Array<{ type: 'image'; data: string; mimeType: string }> } {
   const text: string[] = []
   const images: Array<{ type: 'image'; data: string; mimeType: string }> = []
@@ -399,8 +413,13 @@ function promptText(parts: AgentPromptPart[]): { message: string; images: Array<
       continue
     }
     const match = /^data:([^;,]+);base64,(.*)$/s.exec(part.url)
-    if (match && part.mime.startsWith('image/')) images.push({ type: 'image', data: match[2]!, mimeType: match[1]! })
-    else text.push(`[Attached file ${part.filename ?? ''} (${part.mime}): ${part.url.startsWith('data:') ? 'inline data omitted' : part.url}]`)
+    if (match && part.mime.startsWith('image/')) {
+      images.push({ type: 'image', data: match[2]!, mimeType: match[1]! })
+      continue
+    }
+    // Pi takes only images inline, so the agent reads other files, such as PDFs, from disk.
+    const location = match ? saveInlineFile(part.filename, match[2]!) : part.url.startsWith('data:') ? 'inline data omitted' : part.url
+    text.push(`[Attached file ${part.filename ?? ''} (${part.mime}): ${location}]`)
   }
   return { message: text.join('\n\n'), images }
 }
