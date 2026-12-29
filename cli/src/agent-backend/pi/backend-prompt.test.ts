@@ -10,6 +10,7 @@ import path from 'node:path'
 import { describe, expect, test, vi } from 'vitest'
 import { personMcpPermissions, personMcpScope } from '../../person-mcp.js'
 import { parsePermissionRules } from '../../permission-policy.js'
+import { getDataDir } from '../../config.js'
 import { addFilter } from '../../hooks.js'
 import { AgentRequestError } from '../types.js'
 import type { AgentEvent } from '../events.js'
@@ -219,6 +220,21 @@ describe('PiBackend sessions.prompt over a stubbed rpc process', () => {
     const command = String(process.requests[0]!.message)
     expect(command.startsWith('/roadie:append ')).toBe(true)
     expect(JSON.parse(command.slice('/roadie:append '.length))).toEqual({ text: 'The user prefers concise answers.', images: [] })
+  })
+
+  test('images go inline and a PDF is saved for the agent to read', async () => {
+    const { process } = stubSession()
+    const file = (mime: string, filename: string, body: string) => ({ kind: 'file' as const, mime, filename, url: `data:${mime};base64,${Buffer.from(body).toString('base64')}` })
+    await provider.getBackend().sessions.prompt({
+      sessionId: 'ses-pi', directory: path.join(root, 'plain'), noReply: true,
+      parts: [file('image/png', 'a.png', 'image'), file('application/pdf', '../menu.pdf', '%PDF-1.4')],
+    })
+    const { text, images } = JSON.parse(String(process.requests[0]!.message).slice('/roadie:append '.length))
+    expect(images).toHaveLength(1)
+    const saved = /read it at (.*-menu\.pdf)\]$/.exec(text)![1]!
+    expect(path.dirname(saved)).toBe(path.join(getDataDir(), 'attachments'))
+    expect(fs.readFileSync(saved, 'utf8')).toBe('%PDF-1.4')
+    fs.rmSync(saved)
   })
 
   test('an empty noReply (an agent switch) records nothing', async () => {
