@@ -7,7 +7,7 @@ import { poolCatalog, startMessagesProxy } from '../../credentials/messages-prox
 import { clearSessionRoute } from '../../credentials/routes.js'
 import { resolveSessionPoolHeader } from '../../credentials/session-pools.js'
 import { fetchRemotePoolCatalogWithRetry, readRemotePoolConfig, startRemotePoolRelay } from '../../credentials/remote-pool.js'
-import { SHARED_POOL_ID, type PoolRotations } from '../../credentials/store.js'
+import { readPoolRotationRecords, SHARED_POOL_ID, type PoolRotations } from '../../credentials/store.js'
 import { defaultPoolRotation, PI_POOL_PROVIDER, setPickerHiddenRotations, writePiPoolAgentDir } from './pool.js'
 
 const logger = createLogger(LogPrefix.CREDENTIALS)
@@ -75,13 +75,14 @@ export async function startPiPool(): Promise<Error | {
       },
     }
   }
-  const catalog = poolCatalog({ dataDir, poolIds: [SHARED_POOL_ID] })
-  if (Object.keys(catalog.rotations).length === 0) return new Error('the shared pool has no rotation')
+  const rotations = readPoolRotationRecords({ dataDir, poolId: SHARED_POOL_ID })
+  if (rotations instanceof Error || !Object.values(rotations).some((rotation) => rotation.entries.length)) return new Error('the shared pool has no rotation')
   const listen = piPoolListenOptions()
   if (listen instanceof Error) return listen
   const proxy = await startMessagesProxy({ dataDir, ...listen, resolvePools: (sessionId) => resolveSessionPoolHeader({ sessionId }) })
     .catch((cause: unknown) => new Error('pool proxy failed to start', { cause }))
   if (proxy instanceof Error) return proxy
+  const catalog = poolCatalog({ dataDir, poolIds: [SHARED_POOL_ID] })
   writePiPoolAgentDir({ agentDir, baseUrl: proxy.baseUrl, ...catalog })
   setPickerHiddenRotations(catalog.rotations)
   const model = poolFallbackModel(catalog.rotations)

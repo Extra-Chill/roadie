@@ -392,12 +392,24 @@ pool serves one person or one team. Per-person routing (`--credentials
 per-person`) is a local-pool feature: a multi-person server keeps its own
 pool.
 
+## Model limits and capabilities
+
+The pool asks Anthropic and ChatGPT for model limits and capabilities using its
+accounts. It uses models.dev for anything those endpoints don't report, and
+keeps the last good answer if a refresh fails. Pi uses its own defaults when
+neither source gives a value. A rotation uses the smallest published limits of
+its entries and advertises images only if every entry accepts them.
+
+Update the pool host before its bots so the bots can read these values from the
+host's catalog. Restart the bots (or regenerate a standalone Pi agent directory)
+to pick up changes in `models.json`.
+
 ## Any-provider API keys and the models.dev catalog
 
 API keys are not limited to a hardcoded provider list. When you add a key, the
 free-text provider id is validated against the [models.dev](https://models.dev)
-catalog (fetched from `models.dev/api.json` once and cached under
-`<dataDir>/credentials/models-dev.json`). How a key is served:
+catalog (cached under `<dataDir>/credentials/models-dev.json` and refreshed
+periodically). How a key is served:
 
 1. Anthropic keys on the Anthropic Messages wire;
 2. any other provider as OpenAI-compatible against the account's `baseURL`

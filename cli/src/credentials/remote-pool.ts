@@ -26,6 +26,7 @@ import {
   readRawBody,
   type PoolCatalog,
 } from './messages-proxy.js'
+import { parseModelFields, record as objectRecord } from './model-fields.js'
 import { POOL_CLIENT_SCOPE_PATTERN } from './pool-clients.js'
 import type { PoolAccountAdded, PoolAccountView, PoolAccounts, PoolListing, PoolOAuthStart } from './pool-accounts.js'
 
@@ -81,7 +82,11 @@ export async function fetchRemotePoolCatalog({ config, fetchImpl = fetch }: { co
       }
     }
   }
-  return { rotations, adaptiveRotations: list(body?.adaptiveRotations).filter((rotation) => !!rotations[rotation]) }
+  const models = Object.fromEntries(Object.entries(objectRecord(body?.models)).flatMap(([name, raw]) => {
+    const model = parseModelFields(raw)
+    return Object.hasOwn(rotations, name) && Object.keys(model).length ? [[name, model]] : []
+  }))
+  return { rotations, adaptiveRotations: list(body?.adaptiveRotations).filter((rotation) => Object.hasOwn(rotations, rotation)), ...(Object.keys(models).length && { models }) }
 }
 
 export type RemotePoolRelay = {

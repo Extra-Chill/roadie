@@ -41,7 +41,7 @@ describe('pool provider', () => {
     expect(catalog.rotations['glm-best']).toEqual({ entries: ['zai-coding-plan/glm-5.3-flash'] })
     const { rotations } = catalog
     expect(Object.keys(rotations)).toEqual(['claude-best', 'claude-legacy', 'glm-best', 'subagent'])
-    expect(catalog.adaptiveRotations).toEqual(['claude-best', 'subagent'])
+    expect(catalog.adaptiveRotations).toEqual([])
     // ...and the model stays in models.json: hidden rotations remain fully
     // routable (ROADIE_PI_MODEL, Homeboy cooks); only the /model picker hides them.
     const agentDir = path.join(dataDir, 'agent')
@@ -52,10 +52,12 @@ describe('pool provider', () => {
     expect(pool).toMatchObject({ api: 'anthropic-messages', baseUrl: 'http://127.0.0.1:47120' })
     expect(pool.models.map((model) => model.id)).toEqual(Object.keys(rotations))
     expect(pool.models.map((model) => model.id)).toContain('subagent')
-    expect(pool.models[0]).toMatchObject({ reasoning: true, input: ['text', 'image'] })
-    const compat = Object.fromEntries(pool.models.map((model) => [model.id, model.compat]))
-    // Adaptive thinking follows a rotation's adaptive Anthropic entry.
-    expect(compat).toEqual({ 'claude-best': { forceAdaptiveThinking: true }, 'claude-legacy': undefined, 'glm-best': undefined, subagent: { forceAdaptiveThinking: true } })
+    // Unpublished model metadata is left to Pi's defaults.
+    expect(pool.models[0]).not.toHaveProperty('reasoning')
+    expect(pool.models[0]).not.toHaveProperty('input')
+    expect(pool.models[0]).not.toHaveProperty('compat')
+    expect(pool.models[0]).not.toHaveProperty('contextWindow')
+    expect(pool.models[0]).not.toHaveProperty('maxTokens')
   })
 
   test('replaces the pool\'s own providers, including retired roadie-* ones, and keeps the rest', async () => {

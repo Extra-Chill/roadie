@@ -14,47 +14,29 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { parseRotationEntry } from '../../credentials/router.js'
-import { readPoolRotations, SHARED_POOL_ID, type PoolRotations } from '../../credentials/store.js'
+import type { PoolCatalog } from '../../credentials/messages-proxy.js'
+import type { ModelFields } from '../../credentials/model-fields.js'
+import type { PoolRotations } from '../../credentials/store.js'
 
 export const PI_POOL_PROVIDER = 'roadie'
 export const PI_KEY_ENV = 'ROADIE_PI_KEY'
 
-function poolModel(rotation: string, description?: string) {
+type PiPoolConfig = { baseUrl: string } & Pick<PoolCatalog, 'rotations' | 'models'> & Partial<Pick<PoolCatalog, 'adaptiveRotations'>>
+
+function poolModel(rotation: string, description?: string, fields: ModelFields = {}, legacyAdaptive = false) {
+  const { adaptiveThinking = legacyAdaptive, ...metadata } = fields
   return {
     id: rotation,
-    // Pi's models.json schema exposes display metadata through `name`.
     name: description ? `${rotation} — ${description}` : rotation,
-    reasoning: true,
-    input: ['text', 'image'],
-    contextWindow: 200000,
-    maxTokens: 32000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    // An older host only sends adaptiveRotations, which also implies reasoning.
+    ...(legacyAdaptive && fields.adaptiveThinking === undefined && { reasoning: true }),
+    ...metadata,
+    ...(adaptiveThinking && { compat: { forceAdaptiveThinking: true } }),
   }
 }
 
-/** Anthropic model families using adaptive thinking (Claude 4.6+ and 5.x). */
-export function supportsAdaptiveThinking(modelId: string): boolean {
-  return /(?:^|-)claude-(?:opus|sonnet)-(?:4-(?:6|[7-9]|\d{2,})|[5-9](?:-|$)|\d{2,}(?:-|$))/.test(modelId)
-}
-
-/** Rotations with an adaptive-thinking Anthropic entry: Pi must request adaptive thinking for them. */
-export function adaptiveAnthropicRotations({ dataDir, poolIds, rotations }: { dataDir: string; poolIds?: string[]; rotations: string[] }): string[] {
-  const adaptive = new Set<string>()
-  for (const poolId of poolIds ?? [SHARED_POOL_ID]) {
-    const entriesByRotation = readPoolRotations({ dataDir, poolId })
-    if (entriesByRotation instanceof Error) continue
-    for (const rotation of rotations) {
-      if (entriesByRotation[rotation]?.some((entry) => {
-        const parsed = parseRotationEntry(entry)
-        return parsed?.provider === 'anthropic' && supportsAdaptiveThinking(parsed.modelId)
-      })) adaptive.add(rotation)
-    }
-  }
-  return [...adaptive].sort()
-}
-
-export function piPoolModelsJson({ baseUrl, rotations, adaptiveRotations = [] }: { baseUrl: string; rotations: PoolRotations; adaptiveRotations?: string[] }) {
+export function piPoolModelsJson({ baseUrl, rotations, models, adaptiveRotations = [] }: PiPoolConfig) {
   return {
     providers: {
       [PI_POOL_PROVIDER]: {
@@ -62,7 +44,7 @@ export function piPoolModelsJson({ baseUrl, rotations, adaptiveRotations = [] }:
         api: 'anthropic-messages',
         apiKey: 'roadie-pool-managed',
         headers: { 'x-roadie-key': `\${${PI_KEY_ENV}}` },
-        models: Object.keys(rotations).sort().map((rotation) => ({ ...poolModel(rotation, rotations[rotation]?.description), ...(adaptiveRotations.includes(rotation) && { compat: { forceAdaptiveThinking: true } }) })),
+        models: Object.keys(rotations).sort().map((rotation) => poolModel(rotation, rotations[rotation]?.description, models?.[rotation], adaptiveRotations.includes(rotation))),
       },
     },
   }
@@ -97,7 +79,7 @@ export function defaultPoolRotation(rotations: PoolRotations): string | undefine
  * there is kept. `adaptiveRotations` comes from whoever holds the rotation
  * entries: the local pool, or a remote pool host's catalog.
  */
-export function writePiPoolAgentDir({ agentDir, baseUrl, rotations, adaptiveRotations = [] }: { agentDir: string; baseUrl: string; rotations: PoolRotations; adaptiveRotations?: string[] }) {
+export function writePiPoolAgentDir({ agentDir, ...config }: { agentDir: string } & PiPoolConfig) {
   fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 })
   const file = path.join(agentDir, 'models.json')
   let existing: { providers?: Record<string, unknown> } = {}
@@ -105,6 +87,6 @@ export function writePiPoolAgentDir({ agentDir, baseUrl, rotations, adaptiveRota
     existing = JSON.parse(fs.readFileSync(file, 'utf8'))
   } catch {}
   const kept = Object.fromEntries(Object.entries(existing.providers ?? {}).filter(([id]) => id !== PI_POOL_PROVIDER && !id.startsWith(`${PI_POOL_PROVIDER}-`)))
-  const pool = piPoolModelsJson({ baseUrl, rotations, adaptiveRotations })
+  const pool = piPoolModelsJson(config)
   fs.writeFileSync(file, JSON.stringify({ ...existing, providers: { ...kept, ...pool.providers } }, null, 2), { mode: 0o600 })
 }

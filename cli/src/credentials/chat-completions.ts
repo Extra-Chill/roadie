@@ -14,17 +14,15 @@
 
 import crypto from 'node:crypto'
 import type http from 'node:http'
-import { getModel } from '@earendil-works/pi-ai/compat'
-import { parseRotationEntry } from './router.js'
+import type { ModelFields } from './model-fields.js'
 import type { PoolRotations } from './store.js'
 import { anthropicToolId } from './messages-translate.js'
 
 type Json = Record<string, unknown>
 type Block = Json & { type: string }
 
-const DEFAULT_MAX_TOKENS = 32_000
-/** What Roadie's own Pi agents run every rotation with. */
-const MAX_CONTEXT_WINDOW = 200_000
+// Request budget for clients that omit max_tokens and models with no published cap.
+const DEFAULT_REQUEST_BUDGET = 32_000
 const REASONING_FORMAT = 'roadie-anthropic-v1'
 const EPHEMERAL = { type: 'ephemeral' }
 const THINKING_BUDGETS: Record<string, number> = { minimal: 1_024, low: 2_048, medium: 8_192, high: 16_384, xhigh: 24_576, max: 24_576 }
@@ -41,24 +39,23 @@ const list = (value: unknown): Json[] => (Array.isArray(value) ? value.filter((i
  * model reads and its context. A rotation can answer from any entry, so it
  * offers only what all of them do.
  */
-export function openAiModelList(rotations: PoolRotations): Json {
+export function openAiModelList(rotations: PoolRotations, models: Record<string, ModelFields> = {}): Json {
   const names = Object.keys(rotations).sort()
   const shown = names.filter((name) => !rotations[name]?.hidden)
   return {
     object: 'list',
     data: (shown.length ? shown : names).map((name) => {
-      const known = rotations[name]!.entries.flatMap((entry) => {
-        const parsed = parseRotationEntry(entry)
-        const model = parsed && (getModel(parsed.provider as never, parsed.modelId as never) as { input: string[]; contextWindow: number } | undefined)
-        return model ? [model] : []
-      })
+      const { input, contextWindow, maxTokens, reasoning, adaptiveThinking } = models[name] ?? {}
       return {
         id: name,
         object: 'model',
         created: 0,
         owned_by: 'roadie',
-        architecture: { input_modalities: known.every((model) => model.input.includes('image')) ? ['text', 'image'] : ['text'] },
-        max_model_len: Math.min(MAX_CONTEXT_WINDOW, ...known.map((model) => model.contextWindow)),
+        ...(input && { architecture: { input_modalities: input } }),
+        ...(contextWindow !== undefined && { max_model_len: contextWindow }),
+        ...(maxTokens !== undefined && { max_completion_tokens: maxTokens }),
+        ...(reasoning !== undefined && { reasoning }),
+        ...(adaptiveThinking !== undefined && { adaptive_thinking: adaptiveThinking }),
       }
     }),
   }
@@ -128,7 +125,7 @@ function assistantBlocks(message: Json): Block[] {
 }
 
 /** A Chat Completions request body as an Anthropic Messages one, always streamed. */
-export function chatRequestToAnthropic(payload: Json, { adaptive }: { adaptive: boolean }): Json {
+export function chatRequestToAnthropic(payload: Json, { adaptive, maxTokens: limit, reasoning }: ModelFields & { adaptive: boolean }): Json {
   const system: Block[] = []
   const messages: { role: 'user' | 'assistant'; content: Block[] }[] = []
   const add = (role: 'user' | 'assistant', content: Block[]) => {
@@ -155,12 +152,13 @@ export function chatRequestToAnthropic(payload: Json, { adaptive }: { adaptive: 
     if (block) block['cache_control'] = EPHEMERAL
   }
 
-  const maxTokens = Number(payload['max_completion_tokens'] ?? payload['max_tokens']) || DEFAULT_MAX_TOKENS
+  const requested = Number(payload['max_completion_tokens'] ?? payload['max_tokens']) || limit || DEFAULT_REQUEST_BUDGET
+  const maxTokens = limit === undefined ? requested : Math.min(requested, limit)
   const choice = payload['tool_choice']
   const forced = choice === 'required' ? { type: 'any' } : choice && typeof choice === 'object' ? { type: 'tool', name: ((choice as Json)['function'] as Json | undefined)?.['name'] } : undefined
   const effort = text(payload['reasoning_effort'])
   // Anthropic refuses thinking with a forced tool, and a budget that fills the answer.
-  const thinks = effort !== 'none' && !forced && (adaptive || maxTokens > 2_048)
+  const thinks = effort !== 'none' && !forced && (adaptive || (reasoning !== false && maxTokens > 2_048))
   const stop = typeof payload['stop'] === 'string' ? [payload['stop']] : payload['stop']
   return {
     model: payload['model'],

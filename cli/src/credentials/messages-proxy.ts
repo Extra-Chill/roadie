@@ -38,9 +38,10 @@ import { XAI_API_BASE_URL } from './adapters/xai-oauth.js'
 import { clearSessionRoute, setSessionRoute } from './routes.js'
 import { parsePoolListHeader } from './person-pool.js'
 import { POOL_CLIENT_SCOPE_PATTERN, poolClientSessionId, resolvePoolClient } from './pool-clients.js'
-import { adaptiveAnthropicRotations } from '../agent-backend/pi/pool.js'
+import { candidateModelFields, poolModelCache, rotationModelFields, storedPoolIds } from './pool-models.js'
+import type { ModelFields } from './model-fields.js'
 import { chatRequestToAnthropic, openAiError, openAiModelList, writeChatCompletion } from './chat-completions.js'
-import { resolveCatalog, type ModelsDevCatalog } from './provider-catalog.js'
+import { catalogCachePath, readCatalogFile, type ModelsDevCatalog } from './provider-catalog.js'
 import {
   cooldownUntilFromRetryAfter,
   ensureFreshOAuthAccount,
@@ -76,12 +77,11 @@ export const POOL_ADMIN_PATH = '/roadie/pool/admin/'
 /**
  * What a client's pools can serve; a bot writes its Pi models from it.
  * `adaptiveRotations` travels with the rotations because only the pool host
- * holds their entries, and Opus 5.x returns no thinking or narration text
- * unless Pi requests adaptive thinking.
+ * holds their entries. Keep the list for clients predating model metadata.
  */
-export type PoolCatalog = { rotations: PoolRotations; adaptiveRotations: string[] }
+export type PoolCatalog = { rotations: PoolRotations; adaptiveRotations: string[]; models?: Record<string, ModelFields> }
 
-export function poolCatalog({ dataDir, poolIds }: { dataDir: string; poolIds: string[] }): PoolCatalog {
+export function poolCatalog({ dataDir, poolIds, catalog }: { dataDir: string; poolIds: string[]; catalog?: ModelsDevCatalog }): PoolCatalog {
   const rotations: PoolRotations = {}
   for (const poolId of poolIds) {
     const records = readPoolRotationRecords({ dataDir, poolId })
@@ -92,7 +92,10 @@ export function poolCatalog({ dataDir, poolIds }: { dataDir: string; poolIds: st
       if (rotation.entries.length && !Object.hasOwn(rotations, name)) rotations[name] = rotation
     }
   }
-  return { rotations, adaptiveRotations: adaptiveAnthropicRotations({ dataDir, poolIds, rotations: Object.keys(rotations) }) }
+  const cached = catalog ?? readCatalogFile(catalogCachePath({ dataDir }))
+  const models = rotationModelFields({ dataDir, poolIds, rotations, catalog: cached instanceof Error ? undefined : cached })
+  const adaptiveRotations = Object.keys(models).filter((name) => models[name]?.adaptiveThinking === true).sort()
+  return { rotations, adaptiveRotations, ...(Object.keys(models).length && { models }) }
 }
 
 /** Where one account stands when a pool list runs dry. */
@@ -310,8 +313,8 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
   const fetchImpl = options.fetchImpl ?? fetch
   const upstreamUrl = options.upstreamUrl ?? ANTHROPIC_MESSAGES_URL
   const now = options.now ?? Date.now
-  const getCatalog = async (): Promise<ModelsDevCatalog | Error> =>
-    options.catalog ?? (await resolveCatalog({ dataDir: options.dataDir }))
+  const metadata = poolModelCache({ dataDir: options.dataDir, fetchImpl, catalog: options.catalog, now })
+  const currentCatalog = (poolIds: string[]) => poolCatalog({ dataDir: options.dataDir, poolIds, catalog: metadata.fallback() })
 
   /**
    * Resolve a request's key to its session id and pool list. Session keys
@@ -347,9 +350,9 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       openAiError(res, 401, 'unknown or missing roadie key', { type: 'authentication_error' })
       return
     }
-    const { rotations, adaptiveRotations } = poolCatalog({ dataDir: options.dataDir, poolIds: authorized.poolIds })
+    const { rotations, adaptiveRotations, models } = currentCatalog(authorized.poolIds)
     if (req.method === 'GET') {
-      json(res, 200, openAiModelList(rotations))
+      json(res, 200, openAiModelList(rotations, models))
       return
     }
     let payload: Record<string, unknown>
@@ -375,7 +378,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
         [PROXY_KEY_HEADER]: proxyKey(req)!,
         ...(typeof scope === 'string' && { [PROXY_SESSION_HEADER]: scope }),
       },
-      body: JSON.stringify(chatRequestToAnthropic(payload, { adaptive: adaptiveRotations.includes(String(payload['model'])) })),
+      body: JSON.stringify(chatRequestToAnthropic(payload, { ...models?.[String(payload['model'])], adaptive: adaptiveRotations.includes(String(payload['model'])) })),
       signal: controller.signal,
     })
     await writeChatCompletion({ res, upstream, payload })
@@ -396,7 +399,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
         return
       }
       if (pathname === POOL_CATALOG_PATH && req.method === 'GET') {
-        json(res, 200, poolCatalog({ dataDir: options.dataDir, poolIds: authorized.poolIds }))
+        json(res, 200, currentCatalog(authorized.poolIds))
         return
       }
       if (pathname === POOL_END_TURN_PATH && req.method === 'POST') {
@@ -540,21 +543,22 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
 
   /** Where a non-Anthropic candidate is served: its pi-ai model, credential and headers. */
   async function translatedTarget({ candidate, account, cacheKey }: { candidate: PoolCandidate; account: PoolAccount; cacheKey: string }): Promise<TranslatedTarget | Error> {
+    const catalog = metadata.fallback()
+    const modelFields = candidateModelFields({ dataDir: options.dataDir, ...candidate, catalog })
     if (candidate.provider === CODEX_PROVIDER) {
       if (account.type !== 'oauth') return new Error(`account ${account.id}: ChatGPT accounts must be OAuth`)
       return {
-        model: piModelFor({ api: 'openai-codex-responses', provider: CODEX_PROVIDER, modelId: candidate.modelId, baseUrl: CODEX_RESPONSES_BASE_URL }),
+        model: piModelFor({ api: 'openai-codex-responses', provider: CODEX_PROVIDER, modelId: candidate.modelId, baseUrl: CODEX_RESPONSES_BASE_URL, fields: modelFields }),
         apiKey: account.access,
         headers: {},
       }
     }
     const xaiOAuth = candidate.provider === 'xai' && account.type === 'oauth'
     if (account.type !== 'api' && !xaiOAuth) return new Error(`account ${account.id}: ${candidate.provider} OAuth accounts are not routable through the pool proxy`)
-    const catalog = xaiOAuth ? undefined : await getCatalog()
-    const baseUrl = xaiOAuth ? XAI_API_BASE_URL : (account.type === 'api' ? account.baseURL : undefined) ?? (catalog instanceof Error ? undefined : catalog?.[candidate.provider]?.api)
+    const baseUrl = xaiOAuth ? XAI_API_BASE_URL : (account.type === 'api' ? account.baseURL : undefined) ?? catalog?.[candidate.provider]?.api
     if (!baseUrl) return new Error(`provider ${candidate.provider} has no base URL in the models.dev catalog; add the account with a --base-url to route it as OpenAI-compatible`)
     return {
-      model: piModelFor({ api: 'openai-completions', provider: candidate.provider, modelId: candidate.modelId, baseUrl: baseUrl.replace(/\/+$/, '') }),
+      model: piModelFor({ api: 'openai-completions', provider: candidate.provider, modelId: candidate.modelId, baseUrl: baseUrl.replace(/\/+$/, ''), fields: modelFields }),
       apiKey: account.type === 'oauth' ? account.access : account.key,
       headers: candidate.provider === 'opencode-go' ? { 'x-opencode-session': cacheKey } : {},
     }
@@ -594,7 +598,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       signal: controller.signal,
       maxRetries: 0,
       transport: 'sse',
-      ...(request.maxTokens !== undefined && { maxTokens: request.maxTokens }),
+      maxTokens: target.model.maxTokens === undefined ? request.maxTokens : Math.min(request.maxTokens ?? target.model.maxTokens, target.model.maxTokens),
       ...(request.temperature !== undefined && { temperature: request.temperature }),
       ...(request.reasoningEffort && { reasoningEffort: request.reasoningEffort }),
     } as Parameters<typeof piStream>[2])
@@ -646,6 +650,11 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       resolve()
     })
   })
+  // Listen before cold discovery. A caller preparing a Pi directory gets
+  // the first snapshot after a short, bounded warmup, but requests never wait.
+  await metadata.warm(storedPoolIds(options.dataDir))
+  const refresh = setInterval(() => metadata.refresh(storedPoolIds(options.dataDir)), 60_000)
+  refresh.unref()
   return {
     baseUrl: baseUrl(),
     issueKey(sessionId) {
@@ -657,6 +666,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
       keys.delete(key)
     },
     close: () => new Promise((resolve) => {
+      clearInterval(refresh)
       server.close(() => resolve())
       const timer = setTimeout(() => server.closeAllConnections(), options.shutdownGraceMs ?? 3_000)
       timer.unref()

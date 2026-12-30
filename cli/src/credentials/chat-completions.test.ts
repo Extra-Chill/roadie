@@ -31,7 +31,9 @@ async function pool(responses: Array<() => Response>) {
   proxy = await startMessagesProxy({
     dataDir,
     resolvePools: async () => new Error('no sessions'),
-    fetchImpl: async (_input, init) => {
+    fetchImpl: async (input, init) => {
+      if (String(input).includes('/models?')) return Response.json({ data: [{ id: 'claude-opus-4-8', max_input_tokens: 900_000, max_tokens: 96_000, capabilities: { image_input: { supported: true }, thinking: { supported: true, types: { adaptive: { supported: true } } } } }] })
+      if (String(input) === 'https://models.dev/api.json') return Response.json({})
       sent.push(JSON.parse(String(init?.body)))
       return responses.shift()!()
     },
@@ -134,7 +136,7 @@ describe('chat completions on the pool', () => {
   test('lists the rotations shown in pickers, for a known key', async () => {
     const { baseUrl, key } = await pool([])
     const models = (bearer: string) => fetch(`${baseUrl}/models`, { headers: { authorization: `Bearer ${bearer}` } })
-    expect(((await (await models(key)).json()) as { data: unknown }).data).toMatchObject([{ id: 'claude-best', architecture: { input_modalities: ['text', 'image'] }, max_model_len: 200_000 }])
+    expect(((await (await models(key)).json()) as { data: unknown }).data).toMatchObject([{ id: 'claude-best', architecture: { input_modalities: ['text', 'image'] }, max_model_len: 900_000, max_completion_tokens: 96_000, adaptive_thinking: true, reasoning: true }])
     expect((await models('wrong')).status).toBe(401)
   })
 })

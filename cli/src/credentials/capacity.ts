@@ -4,9 +4,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { getPoolDir, isExternallyRefreshed, readPoolAccounts, readPoolState, setPoolAccountEmailIfMissing, withPoolLockAt, type PoolAccount } from './store.js'
 import { accountDisplayName } from './pool-usage-format.js'
-import { ensureFreshOAuthAccount, type PoolFetch } from './pool-routing.js'
+import type { PoolFetch } from './pool-routing.js'
 import { fetchAnthropicProfile, isPermanentRefreshFailure } from './adapters/anthropic-oauth.js'
-import { codexAccountId } from './adapters/openai-codex-oauth.js'
+import { providerGetAuth } from './provider-get.js'
 
 export type UsageWindow = { name: string; used_percent: number; reset_at: string | null }
 export type AccountCapacity = {
@@ -85,13 +85,6 @@ function parseWindows(provider: string, body: Record<string, unknown>): { window
   return { windows, blocked }
 }
 
-function xaiUserId(token: string): string | undefined {
-  try {
-    const id = record(JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8'))).principal_id
-    return typeof id === 'string' ? id : undefined
-  } catch { return undefined }
-}
-
 async function probe(account: PoolAccount, options: { dataDir: string; poolId: string; fetchImpl: PoolFetch }): Promise<AccountCapacity> {
   const result: AccountCapacity = {
     id: account.id,
@@ -104,7 +97,7 @@ async function probe(account: PoolAccount, options: { dataDir: string; poolId: s
   const url = URLS[account.provider]
   if (!url) return result
   try {
-    const fresh = await ensureFreshOAuthAccount({ ...options, account, now: Date.now() })
+    const fresh = await providerGetAuth({ ...options, account })
     if (fresh instanceof Error && isExternallyRefreshed(account)) {
       result.state = 'auth_failed'
       result.diagnostic = 'Access token expired; import a fresh one (externally refreshed)'
@@ -115,18 +108,7 @@ async function probe(account: PoolAccount, options: { dataDir: string; poolId: s
       result.diagnostic = 'OAuth token refresh failed'
       return result
     }
-    const token = fresh.type === 'oauth' ? fresh.access : fresh.key
-    const headers: Record<string, string> = { Accept: 'application/json', Authorization: account.provider === 'zai-coding-plan' ? token : `Bearer ${token}` }
-    if (account.provider === 'anthropic') headers['anthropic-beta'] = 'oauth-2025-04-20'
-    if (account.provider === 'openai-codex') {
-      const id = codexAccountId(token)
-      if (id) headers['chatgpt-account-id'] = id
-    }
-    if (account.provider === 'xai') {
-      headers['X-XAI-Token-Auth'] = 'xai-grok-cli'
-      const id = xaiUserId(token)
-      if (id) headers['x-userid'] = id
-    }
+    const { token, headers } = fresh
     const response = await options.fetchImpl(url, { method: 'GET', headers })
     if (!response.ok) {
       result.state = response.status === 401 || response.status === 403 ? 'auth_failed' : 'unmeasured'
