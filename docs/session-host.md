@@ -285,7 +285,10 @@ are the source of truth:
 - Pi appends to the file as it goes, so don't replace a file while its
   conversation has a turn running.
 
-Ephemeral turns (`persist: false`) write no file.
+Ephemeral turns (`persist: false`) write no file. Their Pi session ID is the
+conversation ID, so an extension can tell which conversation it runs in. An ID
+with `:`, or with punctuation at either end, isn't a valid session ID, and Pi
+makes one up instead.
 
 ## Session store
 

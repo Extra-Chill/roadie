@@ -446,7 +446,7 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     fs.mkdirSync(path.join(dir, '.pi', 'extensions'), { recursive: true })
     fs.writeFileSync(
       path.join(dir, '.pi', 'extensions', 'marker.ts'),
-      "export default function (pi: any) {\n  pi.on('before_agent_start', (event: any) => ({ systemPrompt: event.systemPrompt + '\\n\\nPROJECT_EXTENSION_LOADED' }))\n}\n",
+      "export default function (pi: any) {\n  pi.on('before_agent_start', (event: any, ctx: any) => ({ systemPrompt: event.systemPrompt + '\\n\\nPROJECT_EXTENSION_LOADED ' + ctx.sessionManager.getSessionId() }))\n}\n",
     )
     expect(fs.existsSync(path.join(root, 'agent', 'trust.json'))).toBe(false)
     return dir
@@ -459,6 +459,9 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     const result = await turn({ conversation: 'oscar', message: 'trusted turn' })
     expect(resultOf(result)).toMatchObject({ status: 'ok' })
     expect(lastRequest()).toContain('PROJECT_EXTENSION_LOADED')
+    await turn({ conversation: 'oscar-unsaved', message: 'unsaved turn', persist: false })
+    expect(lastRequest()).toContain('PROJECT_EXTENSION_LOADED oscar-unsaved')
+    expect(resultOf(await turn({ conversation: 'site:oscar', message: 'unsaved turn', persist: false }))).toMatchObject({ status: 'ok' })
   }, 120_000)
 
   test('without --approve, that project extension does not load', async () => {
