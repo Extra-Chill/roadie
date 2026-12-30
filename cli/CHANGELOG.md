@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.5] - 2026-12-30
+
+### Fixed
+- take model limits from the provider
+
 ## [0.113.4] - 2026-12-30
 
 ### Fixed
