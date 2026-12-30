@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.4] - 2026-12-30
+
+### Fixed
+- keep posting messages in long turns
+
 ## [0.113.3] - 2026-12-30
 
 ### Fixed
