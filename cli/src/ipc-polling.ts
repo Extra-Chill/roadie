@@ -16,6 +16,7 @@ import type { ChatThread } from './chat-platform/types.js'
 import { createDiscordChatThread } from './chat-platform/discord.js'
 import { queueActionButtonsRequest } from './commands/action-buttons.js'
 import type { ActionButtonColor } from './commands/action-buttons.js'
+import { getRuntime } from './session-handler/runtime-registry.js'
 import { createLogger, LogPrefix } from './logger.js'
 import { notifyError } from './sentry.js'
 
@@ -79,6 +80,10 @@ type IpcRegistration = { discordClient?: Client; resolveChatThread?: ChatResolve
 const registrations = new Set<IpcRegistration>()
 
 async function resolveIpcThread(req: ClaimedRequest): Promise<ChatThread | Error> {
+  // The asking session is running, so its runtime holds the thread on any
+  // platform, including plugin platforms that register no resolver.
+  const running = getRuntime(req.thread_id)?.chat
+  if (running) return running
   for (const registration of registrations) {
     if (registration.resolveChatThread) {
       const thread = await registration.resolveChatThread(req.thread_id)
