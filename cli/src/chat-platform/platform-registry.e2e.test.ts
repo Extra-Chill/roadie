@@ -29,7 +29,7 @@ import {
 import { stopHranaServer } from '../hrana-server.js'
 import { chooseLockPort, initTestGitRepo } from '../test-utils.js'
 import { disposeGlobalEventListener } from '../session-handler/global-event-listener.js'
-import { disposeRuntime } from '../session-handler/runtime-registry.js'
+import { disposeRuntime, getRuntime } from '../session-handler/runtime-registry.js'
 import { findPi } from '../agent-backend/pi/find-pi.js'
 import { startPiTestBackend, type PiTestBackend } from '../pi-test-backend.js'
 import { addFilter } from '../hooks.js'
@@ -110,6 +110,24 @@ describe.skipIf(!findPi())('chat platform registry', () => {
         answerMatcher('host-wake', 'Woke after sleeping until', 'host wake answer'),
         answerMatcher('host-send', 'HOST_SEND_NOW', 'host send answer'),
         answerMatcher('host-schedule', 'HOST_SEND_LATER', 'host scheduled answer'),
+        {
+          id: 'host-buttons', priority: 130,
+          when: { lastMessageRole: 'user', latestUserTextIncludes: 'HOST_BUTTONS' },
+          then: { parts: [
+            { type: 'stream-start', warnings: [] },
+            { type: 'tool-call', toolCallId: 'host-buttons-1', toolName: 'roadie_action_buttons', input: JSON.stringify({ message: 'Ship it?', buttons: [{ label: 'Ship' }] }) },
+            { type: 'finish', finishReason: 'tool-calls', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ] },
+        },
+        {
+          id: 'host-upload', priority: 130,
+          when: { lastMessageRole: 'user', latestUserTextIncludes: 'HOST_UPLOAD' },
+          then: { parts: [
+            { type: 'stream-start', warnings: [] },
+            { type: 'tool-call', toolCallId: 'host-upload-1', toolName: 'roadie_file_upload', input: JSON.stringify({ prompt: 'Send the logo' }) },
+            { type: 'finish', finishReason: 'tool-calls', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ] },
+        },
         {
           id: 'host-sleep', priority: 130,
           when: { lastMessageRole: 'user', latestUserTextIncludes: 'HOST_SLEEP' },
@@ -248,6 +266,24 @@ describe.skipIf(!findPi())('chat platform registry', () => {
     })
     expect(await getThreadSession(delivered.threadId)).toBe(sessionId)
   }, 30_000)
+
+  test('button and file requests reach a plugin platform', async () => {
+    const ask = async (text: string) => {
+      const sent = await platform.deliverMessage({ channelId: hostChannelId, threadKey: 'root-1', text, userId: 'UHOST1' })
+      if (sent instanceof Error) throw sent
+    }
+    const { interactions } = getRuntime(`host-chat:HOSTSPACE:${hostChannelId}:root-1`)!.chat
+    const actions = vi.spyOn(interactions, 'actions')
+    const upload = vi.spyOn(interactions, 'upload')
+    await ask('HOST_BUTTONS')
+    await vi.waitFor(() => expect(actions).toHaveBeenCalledWith(
+      expect.objectContaining({ buttons: [expect.objectContaining({ label: 'Ship' })] }),
+    ), 15_000)
+    await ask('HOST_UPLOAD')
+    await vi.waitFor(() => expect(upload).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'Send the logo' }),
+    ), 15_000)
+  }, 45_000)
 
   test('discord runs in the same process through the registry', async () => {
     await discord.channel(discordChannelId).user(aliceId).sendMessage({ content: 'DISCORD_DUAL hello' })

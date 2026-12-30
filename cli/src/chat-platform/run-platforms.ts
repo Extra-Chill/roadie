@@ -12,6 +12,7 @@ import { startAttachmentRetention } from '../attachment-retention.js'
 import { getDataDir } from '../config.js'
 import { startHranaServer, stopHranaServer } from '../hrana-server.js'
 import { closeDatabase, initDatabase } from '../database.js'
+import { startIpcPolling } from '../ipc-polling.js'
 import { createLogger, LogPrefix } from '../logger.js'
 import { startSharedTaskRunner, stopSharedTaskRunner } from '../task-runner.js'
 import {
@@ -56,6 +57,9 @@ export async function runChatPlatforms(
   const discord = context.platformIds.includes('discord') && !getFailedChatPlatforms().some(({ id }) => id === 'discord')
   const discordClient = discord ? (await import('../discord-bot.js')).getActiveDiscordClient() : null
   startSharedTaskRunner({ token: discordClient?.token ?? undefined })
+  // Agent tool requests (buttons, uploads) resolve through the live runtime,
+  // so plugin platforms need no resolver of their own.
+  const stopIpcRequests = await startIpcPolling({})
 
   // An isolated dev bot can be launched from an agent shell on another lock
   // port, but it may still share the parent bot's data directory.
@@ -75,6 +79,7 @@ export async function runChatPlatforms(
       if (stopping) return
       stopping = true
       stopAttachmentRetention?.()
+      stopIpcRequests()
       recordInterruptedSessions(snapshotBusyRuntimes())
       const deadline = setTimeout(() => process.exit(1), 15_000)
       void (async () => {
@@ -94,6 +99,7 @@ export async function runChatPlatforms(
     url: hrana,
     async stop() {
       stopAttachmentRetention?.()
+      stopIpcRequests()
       await stopSharedTaskRunner()
       await started.stop()
     },
