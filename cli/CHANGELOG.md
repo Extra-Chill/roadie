@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.2] - 2026-12-30
+
+### Fixed
+- show buttons and file requests on plugin chat platforms
+
 ## [0.113.1] - 2026-12-29
 
 ### Fixed
