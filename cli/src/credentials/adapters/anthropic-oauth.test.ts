@@ -14,7 +14,6 @@ import {
   rewriteRequestPayload,
   wrapResponseStream,
   CLAUDE_CODE_IDENTITY,
-  CLAUDE_CODE_USER_AGENT,
   OAUTH_BETA,
   INTERLEAVED_THINKING_BETA,
   CLAUDE_CODE_BETA,
@@ -77,7 +76,7 @@ describe('token endpoint', () => {
     )
     await refreshAnthropicToken({ refreshToken: 'rt-1', fetchImpl, now: NOW })
     const headers = new Headers(fetchImpl.mock.calls[0]?.[1]?.headers)
-    expect(headers.get('user-agent')).toBe(CLAUDE_CODE_USER_AGENT)
+    expect(headers.get('user-agent')).toBe('claude-cli/2.1.290 (external, cli)')
   })
 
   test('an HTTP 400 answer becomes a permanent refresh failure', async () => {

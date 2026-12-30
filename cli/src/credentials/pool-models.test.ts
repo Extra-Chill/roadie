@@ -21,6 +21,9 @@ let key: string
 let outage: boolean
 let calls: Array<{ url: string; headers: http.IncomingHttpHeaders }>
 let refreshSeen: () => void
+let registryReply: (res: http.ServerResponse) => void
+const publishedUa = 'claude-cli/2.10.1 (external, cli)'
+const registryPath = '/@anthropic-ai%2fclaude-code/latest'
 const poolId = SHARED_POOL_ID
 const opus = 'claude-opus-5-6'
 const codex = 'codex-example'
@@ -31,10 +34,16 @@ beforeEach(async () => {
   calls = []
   outage = false
   refreshSeen = () => {}
+  registryReply = (res) => res.end(JSON.stringify({ version: '2.10.1' }))
   upstream = http.createServer((req, res) => {
     calls.push({ url: req.url!, headers: req.headers })
     res.setHeader('content-type', 'application/json')
-    if (req.url === '/v1/models?limit=1000') {
+    if (req.url === registryPath) {
+      registryReply(res)
+    } else if (req.url === '/v1/messages') {
+      res.setHeader('content-type', 'text/event-stream')
+      res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+    } else if (req.url === '/v1/models?limit=1000') {
       if (outage || req.headers.authorization === 'Bearer refused') {
         res.writeHead(outage ? 503 : 429).end('{}', () => refreshSeen())
         return
@@ -79,6 +88,17 @@ async function startHost() {
   if (started instanceof Error) throw started
   host = started
   return started.baseUrl
+}
+
+async function askOpus(url: string) {
+  const response = await fetch(`${url}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-roadie-key': key, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'opus', max_tokens: 100, messages: [{ role: 'user', content: 'Hello' }] }),
+  })
+  expect(response.status).toBe(200)
+  expect(await response.text()).toContain('message_stop')
+  return calls.findLast((call) => call.url === '/v1/messages')?.headers['user-agent']
 }
 
 async function remoteModels(url: string) {
@@ -142,4 +162,33 @@ test('when a provider refresh fails, a restarted host still serves the last good
   expect(models).toMatchObject([opusFields])
   await attempted
   expect(fs.statSync(cache).mtimeMs).toBe(0)
+})
+
+test('a pool answers before npm replies, then sends the published Claude Code version', async () => {
+  let reply: http.ServerResponse | undefined
+  registryReply = (res) => { reply = res }
+  const url = await startHost()
+  expect(await askOpus(url)).toBe('claude-cli/2.1.290 (external, cli)')
+  await expect.poll(() => reply !== undefined).toBe(true)
+  reply!.end(JSON.stringify({ version: '2.10.1' }))
+  await expect.poll(() => askOpus(url)).toBe(publishedUa)
+})
+
+test('a failed npm refresh leaves the persisted Claude Code version in use', async () => {
+  const url = await startHost()
+  await expect.poll(() => askOpus(url)).toBe(publishedUa)
+  await host!.close()
+  host = undefined
+  const cache = path.join('credentials', 'claude-code-version.json')
+  fs.utimesSync(path.join(dataDir, cache), new Date(0), new Date(0))
+  // Use a fresh cache key so the restarted host has to load the persisted value.
+  const movedDir = `${dataDir}-restart`
+  fs.renameSync(dataDir, movedDir)
+  dataDir = movedDir
+  let failedRefresh = false
+  registryReply = (res) => res.writeHead(503).end('{}', () => { failedRefresh = true })
+  const restarted = await startHost()
+  await expect.poll(() => failedRefresh).toBe(true)
+  expect(await askOpus(restarted)).toBe(publishedUa)
+  expect(fs.statSync(path.join(dataDir, cache)).mtimeMs).toBe(0)
 })

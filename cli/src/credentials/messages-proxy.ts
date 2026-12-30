@@ -523,7 +523,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     let upstream: Response
     try {
       if (account.type === 'oauth') {
-        const oauthFetch = makeAnthropicOAuthFetch({ accessToken: account.access, modelId: candidate.modelId, fetchImpl })
+        const oauthFetch = makeAnthropicOAuthFetch({ accessToken: account.access, modelId: candidate.modelId, dataDir: options.dataDir, fetchImpl })
         upstream = await oauthFetch(upstreamUrl, { method: 'POST', headers, body })
       } else {
         headers.set('x-api-key', account.key)

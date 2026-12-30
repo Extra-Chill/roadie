@@ -41,7 +41,7 @@ import { refreshCodexToken } from './adapters/openai-codex-oauth.js'
 import { refreshXaiToken } from './adapters/xai-oauth.js'
 
 /** OAuth providers the pool can refresh, by pool provider id. */
-const OAUTH_REFRESHERS: Record<string, (input: { refreshToken: string; fetchImpl: PoolFetch }) => Promise<{ refresh: string; access: string; expires: number } | Error>> = {
+const OAUTH_REFRESHERS: Record<string, (input: { refreshToken: string; dataDir: string; fetchImpl: PoolFetch }) => Promise<{ refresh: string; access: string; expires: number } | Error>> = {
   anthropic: refreshAnthropicToken,
   xai: refreshXaiToken,
   'openai-codex': refreshCodexToken,
@@ -132,7 +132,7 @@ export async function ensureFreshOAuthAccount({
       if (latest.expires > now + OAUTH_REFRESH_LEAD_MS) return latest
       // Re-imported as an access token meanwhile: never refreshed.
       if (latest.refresh === null) return latest.expires > now ? latest : externallyRefreshedExpiredError(latest)
-      const refreshed = await OAUTH_REFRESHERS[latest.provider]!({ refreshToken: latest.refresh, fetchImpl })
+      const refreshed = await OAUTH_REFRESHERS[latest.provider]!({ refreshToken: latest.refresh, dataDir, fetchImpl })
       if (refreshed instanceof Error) {
         if (isPermanentRefreshFailure(refreshed)) {
           const cooldown = markCooldownLocked({
@@ -239,10 +239,12 @@ export function resolvePoolListCandidates({
 export function makeAnthropicOAuthFetch({
   accessToken,
   modelId,
+  dataDir,
   fetchImpl,
 }: {
   accessToken: string
   modelId: string
+  dataDir: string
   fetchImpl: PoolFetch
 }): PoolFetch {
   const oauthFetch: PoolFetch = async (input, init = {}) => {
@@ -265,7 +267,7 @@ export function makeAnthropicOAuthFetch({
         if (!headers.has(name)) headers.set(name, value)
       })
     }
-    applyAnthropicOAuthRequestHeaders({ headers, accessToken, modelId: shaped.modelId ?? modelId })
+    applyAnthropicOAuthRequestHeaders({ headers, accessToken, modelId: shaped.modelId ?? modelId, dataDir })
     headers.delete('content-length')
     const response = await fetchImpl(input, { ...init, headers, body: shaped.body ?? init.body })
     return wrapResponseStream(response, shaped.reverseToolNameMap)

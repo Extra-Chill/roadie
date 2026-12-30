@@ -8,11 +8,10 @@
 // rewriting in both requests and responses. The retired multi-account
 // rotation and its auth.json coupling stay retired: pools replace them.
 //
-// Dependency-free (node builtins + globals only): this module is imported by
-// the provider module that runs inside the OpenCode server process. HTTP
-// calls take an injectable fetch so tests can stub the token endpoint.
+// HTTP calls take an injectable fetch so tests can stub the token endpoint.
 
 import * as errore from 'errore'
+import { claudeCodeUserAgent } from '../claude-code-version.js'
 
 // --- Constants (ported verbatim) ---
 
@@ -27,7 +26,6 @@ export const ANTHROPIC_OAUTH_SCOPES =
   'org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload'
 
 export const CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
-export const CLAUDE_CODE_USER_AGENT = 'claude-cli/2.1.280 (external, cli)'
 
 export const CLAUDE_CODE_BETA = 'claude-code-20250219'
 export const OAUTH_BETA = 'oauth-2025-04-20'
@@ -104,10 +102,12 @@ function parseTokenResponse(json: unknown, now: number): OAuthTokens | TokenEndp
 
 async function postTokenRequest({
   body,
+  dataDir,
   fetchImpl,
   now,
 }: {
   body: Record<string, string>
+  dataDir?: string
   fetchImpl: TokenFetch
   now: number
 }): Promise<OAuthTokens | Error> {
@@ -118,7 +118,7 @@ async function postTokenRequest({
       'content-type': 'application/json',
       // The token endpoint rejects non-claude-cli agents (inside OpenCode,
       // Bun's default `opencode/<version>` user-agent) with refused requests.
-      'user-agent': CLAUDE_CODE_USER_AGENT,
+      'user-agent': claudeCodeUserAgent(dataDir),
     },
     body: JSON.stringify(body),
   }).catch((cause: unknown) =>
@@ -152,6 +152,7 @@ export async function exchangeAuthorizationCode({
   state,
   verifier,
   redirectUri,
+  dataDir,
   fetchImpl = fetch,
   now = Date.now(),
 }: {
@@ -159,6 +160,7 @@ export async function exchangeAuthorizationCode({
   state: string
   verifier: string
   redirectUri: string
+  dataDir?: string
   fetchImpl?: TokenFetch
   now?: number
 }): Promise<OAuthTokens | Error> {
@@ -171,6 +173,7 @@ export async function exchangeAuthorizationCode({
       redirect_uri: redirectUri,
       code_verifier: verifier,
     },
+    dataDir,
     fetchImpl,
     now,
   })
@@ -179,10 +182,12 @@ export async function exchangeAuthorizationCode({
 /** Rotate an OAuth account's tokens. Anthropic rotates the refresh token too. */
 export async function refreshAnthropicToken({
   refreshToken,
+  dataDir,
   fetchImpl = fetch,
   now = Date.now(),
 }: {
   refreshToken: string
+  dataDir?: string
   fetchImpl?: TokenFetch
   now?: number
 }): Promise<OAuthTokens | Error> {
@@ -192,6 +197,7 @@ export async function refreshAnthropicToken({
       client_id: ANTHROPIC_OAUTH_CLIENT_ID,
       refresh_token: refreshToken,
     },
+    dataDir,
     fetchImpl,
     now,
   })
@@ -582,16 +588,18 @@ export function applyAnthropicOAuthRequestHeaders({
   headers,
   accessToken,
   modelId,
+  dataDir,
 }: {
   headers: Headers
   accessToken: string
   modelId: string
+  dataDir?: string
 }): void {
   headers.set('accept', 'application/json')
   headers.set('anthropic-beta', mergeBetas(headers.get('anthropic-beta'), getRequiredBetas(modelId)))
   headers.set('anthropic-dangerous-direct-browser-access', 'true')
   headers.set('authorization', `Bearer ${accessToken}`)
-  headers.set('user-agent', CLAUDE_CODE_USER_AGENT)
+  headers.set('user-agent', claudeCodeUserAgent(dataDir))
   headers.set('x-app', 'cli')
   headers.delete('x-api-key')
 }

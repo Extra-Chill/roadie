@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createLogger, LogPrefix } from '../logger.js'
 import { CODEX_RESPONSES_BASE_URL } from './adapters/openai-codex-oauth.js'
 import { latestCapacity, planResetAt } from './capacity.js'
+import { refreshClaudeCodeVersion } from './claude-code-version.js'
 import { inputModalities, parseModelFields, record, supported, type ModelFields } from './model-fields.js'
 import { providerGetAuth } from './provider-get.js'
 import { catalogCachePath, hasCatalogModels, MODEL_CATALOG_REFRESH_MS, readCatalogFile, resolveCatalog, type ModelsDevCatalog } from './provider-catalog.js'
@@ -119,6 +120,7 @@ export function poolModelCache({ dataDir, fetchImpl = fetch, catalog, now = Date
       if (waitForCold && missing) cold.push(work)
     }
     let hasRotations = false
+    let hasAnthropicOAuth = false
     for (const poolId of poolIds) {
       const rotations = readPoolRotationRecords({ dataDir, poolId })
       if (rotations instanceof Error || !Object.keys(rotations).length) continue
@@ -129,6 +131,7 @@ export function poolModelCache({ dataDir, fetchImpl = fetch, catalog, now = Date
         const parsed = parseRotationEntry(entry)
         return parsed ? accounts.map((account) => accountServesProvider({ account, provider: parsed.provider })) : []
       })))
+      hasAnthropicOAuth ||= providers.has('anthropic') && accounts.some((account) => account.provider === 'anthropic' && account.type === 'oauth')
       for (const provider of PROVIDERS) {
         if (!providers.has(provider)) continue
         const file = cacheFile(dataDir, poolId, provider)
@@ -138,6 +141,7 @@ export function poolModelCache({ dataDir, fetchImpl = fetch, catalog, now = Date
         tasks(file, () => refreshProvider({ dataDir, poolId, provider, fetchImpl, now: now() }), !cached)
       }
     }
+    if (hasAnthropicOAuth) void refreshClaudeCodeVersion({ dataDir, fetchImpl })
     if (hasRotations && !catalog) tasks('models.dev', async () => {
       const result = await resolveCatalog({ dataDir, fetchImpl })
       if (!(result instanceof Error)) fallback = result
