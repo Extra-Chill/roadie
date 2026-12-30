@@ -7,7 +7,10 @@ import { threadAttachmentDirectory } from './thread-messages.js'
 
 const { getThreadIdBySessionId, get } = vi.hoisted(() => ({ getThreadIdBySessionId: vi.fn(), get: vi.fn() }))
 vi.mock('./database.js', () => ({ getThreadIdBySessionId, getBotToken: async () => ({ token: 'test-token' }) }))
-vi.mock('./discord-urls.js', () => ({ createDiscordRest: () => ({ get }) }))
+vi.mock('./discord-urls.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./discord-urls.js')>(),
+  createDiscordRest: () => ({ get }),
+}))
 
 const scope = { sessionId: 'thread-messages-test', threadId: '123' }
 const context = { sessionId: scope.sessionId, directory: '.' }

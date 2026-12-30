@@ -6,6 +6,7 @@ import http from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { stripVTControlCharacters } from 'node:util'
 
 const root = path.resolve('node_modules/@extrachill/roadie')
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
@@ -37,7 +38,7 @@ let output = ''
 assert.equal(await spawnRoadieSend(['send', '--help'], (event) => {
   if ('data' in event) output += event.data
 }, { HOME: process.cwd(), ROADIE_DATA_DIR: process.cwd(), ROADIE_PLUGINS: '' }), 0, output)
-assert.match(output, /roadie send/i)
+assert.match(stripVTControlCharacters(output), /roadie send/i)
 
 // A process that outlives an upgrade keeps serving models after npm has
 // replaced its files. Runs last: it moves the installed files away.
