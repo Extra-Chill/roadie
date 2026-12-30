@@ -41,6 +41,8 @@ Install the latest release (Node 22+). Replace `<version>` with the version on t
 npm i -g https://github.com/Extra-Chill/roadie/releases/latest/download/extrachill-roadie-<version>.tgz
 ```
 
+The release bundles JavaScript dependencies so npm has far fewer packages to look up and install. Only the native database driver (`libsql`) and optional native image and voice support (`sharp` and `@snazzah/davey`) are installed separately. Pi is still installed and updated independently.
+
 **Discord:** create a bot at [discord.com/developers](https://discord.com/developers/applications), then run `roadie`. The CLI walks you through connecting the bot; bind channels to project directories with a [channel configuration file](#channels-and-projects). Roadie runs sessions on [Pi](#agent-backend), so install the `pi` binary first. Keep it running; it is the bridge between Discord and your machine.
 
 **Slack:** run `roadie --platform slack` with a Slack app's credentials. See [Native Slack](docs/native-slack.md) for the app setup, scopes and receiver.

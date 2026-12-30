@@ -4,7 +4,7 @@ import { claimSocket, listenPrivateSocket } from '../local-socket.js'
 import path from 'node:path'
 import { fork } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
+import { releaseChildExecArgv, runtimeEntry } from '../runtime-layout.js'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getDataDir } from '../config.js'
 import { getChannelsConfigPath } from '../channel-policy.js'
@@ -24,7 +24,7 @@ import { AgentRequestError, type AgentBackend, type AgentBackendProvider } from 
 const RESPONSE_TIMEOUT_MS = 15_000
 const status = (socket: string) => agentRequest<AgentStatusSnapshot>(socket, { op: 'status' }, AbortSignal.timeout(RESPONSE_TIMEOUT_MS))
 const version = getCurrentVersion()
-const entry = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './agent-process.ts' : './agent-process.js', import.meta.url))
+const entry = runtimeEntry('agent-backend/agent-process')
 const generationName = () => `agent-${randomBytes(8).toString('hex')}.sock`
 
 async function scan(dir: string) {
@@ -91,7 +91,7 @@ export async function controlAgents(command: string) {
   function launchWorker(input: { entry: string; generation: string; protocol: number; ephemeral: boolean }) {
     if (stopping || !path.isAbsolute(input.entry) || !/^agent-[\da-f]{16}\.sock$/.test(input.generation) || !Number.isSafeInteger(input.protocol)) throw new Error('Invalid managed agent launch')
     const child = fork(input.entry, [input.generation, String(input.protocol), ...(input.ephemeral ? ['ephemeral'] : [])], {
-      detached: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'], env,
+      detached: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'], env, execArgv: releaseChildExecArgv(),
     })
     children.add(child)
     child.once('error', () => console.error('Cannot launch Roadie agent worker'))
@@ -220,6 +220,7 @@ export class RemoteAgentProvider implements AgentBackendProvider {
     const state = store.getState()
     const child = managed ? undefined : fork(entry, [name, String(this.protocol), ...(ephemeral ? ['ephemeral'] : [])], {
       detached: true,
+      execArgv: releaseChildExecArgv(),
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       env: {
         ...process.env,

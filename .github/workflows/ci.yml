@@ -52,9 +52,9 @@ jobs:
           ROADIE_REQUIRE_PI: '1'
 
   # `roadie sessions serve` must boot on Node 22 (the managed site-agent
-  # runtime ships Node 22, #514): build the CLI, boot the built host on
-  # Node 22 and ask it for /v1/status. Then build the standalone bundle the
-  # release publishes (#517), boot it alone in an empty directory (no
+  # runtime ships Node 22, #514): install and exercise the release tarball,
+  # then boot its session host and ask it for /v1/status. Build the standalone
+  # bundle the release publishes (#517), boot it alone in an empty directory (no
   # node_modules) on Node 22 with the installed pi, get /v1/status and run one
   # turn against the fake model server, then run wp-coding-agents' turn
   # contract conformance script against it (#519).
@@ -92,8 +92,25 @@ jobs:
         run: pnpm build
         working-directory: cli
 
-      - name: Boot the built host on Node 22 and hit /v1/status
+      - name: Install and check the packed release outside the checkout
         working-directory: cli
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          tarball=$(pnpm --silent run pack:release --out "$RUNNER_TEMP/roadie-release" | tail -n 1)
+          cd "$work"
+          npm install --no-audit --no-fund "$tarball"
+          node "$GITHUB_WORKSPACE/cli/scripts/check-packed-release.mjs"
+          echo "ROADIE_PACKED_INSTALL=$work" >> "$GITHUB_ENV"
+
+      - name: Run the installed bot and Pi through a Discord restart
+        run: pnpm exec vitest run src/agent-backend/agent-restart.e2e.test.ts
+        working-directory: cli
+        env:
+          NODE_ENV: test
+          ROADIE_REQUIRE_PI: '1'
+
+      - name: Boot the installed host on Node 22 and hit /v1/status
         run: |
           set -euo pipefail
           node --version
@@ -101,7 +118,8 @@ jobs:
           work=$(mktemp -d)
           mkdir -p "$work/agent" "$work/project"
           socket="$work/host.sock"
-          PI_CODING_AGENT_DIR="$work/agent" PI_OFFLINE=1 node bin.js sessions serve \
+          cd "$work"
+          PI_CODING_AGENT_DIR="$work/agent" PI_OFFLINE=1 "$ROADIE_PACKED_INSTALL/node_modules/.bin/roadie" sessions serve \
             --socket "$socket" --session-dir "$work/sessions" --cwd "$work/project" >"$work/host.log" 2>&1 &
           host=$!
           for _ in $(seq 1 120); do
@@ -110,7 +128,11 @@ jobs:
             sleep 0.5
           done
           cat "$work/status.json"
-          node -e 'const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (s.contract !== "wca-turn/1" || s.harness.version !== "1.4.0" || !Array.isArray(s.conversations)) process.exit(1)' "$work/status.json" || { cat "$work/host.log"; exit 1; }
+          node -e '
+            const s = require(process.argv[1]);
+            const p = require(process.argv[2]);
+            if (s.contract !== "wca-turn/1" || s.implementation.version !== p.version || s.harness.version !== "1.4.0" || !Array.isArray(s.conversations)) process.exit(1);
+          ' "$work/status.json" "$ROADIE_PACKED_INSTALL/node_modules/@extrachill/roadie/package.json" || { cat "$work/host.log"; exit 1; }
           kill -TERM "$host"
           wait "$host"
           test ! -e "$socket"

@@ -8,14 +8,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createClient, type Client } from '@libsql/client'
 import { drizzle } from 'drizzle-orm/libsql'
-import { fileURLToPath } from 'node:url'
+import { schemaFile } from './runtime-layout.js'
 
 import { getDataDir, readRoadieSecret } from './config.js'
 import { createLogger, formatErrorWithStack, LogPrefix } from './logger.js'
 import * as schema from './schema.js'
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
 
 function createDrizzleClient(client: Client) {
   return drizzle({ client, schema, relations: schema.relations })
@@ -120,8 +118,7 @@ async function migrateSchema(client: Client): Promise<void> {
     await client.execute(`DROP TABLE IF EXISTS ${table}`)
   }
 
-  const schemaPath = path.join(__dirname, '../src/schema.sql')
-  const sql = fs.readFileSync(schemaPath, 'utf-8')
+  const sql = fs.readFileSync(schemaFile, 'utf-8')
   const statements = sql
     .split(';')
     .map((s) =>

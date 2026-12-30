@@ -3,21 +3,25 @@ import { releasePackageJson } from './release-packaging.js'
 import { githubRepoSlug, selectReleaseAsset } from './upgrade.js'
 
 describe('release tarball', () => {
-  test('shipped package.json drops dev-only fields', () => {
+  test('shipped package.json keeps only the native dependencies', () => {
     const shipped = releasePackageJson({
       name: '@extrachill/roadie',
       version: '1.2.3',
       files: ['dist', 'bin.js'],
       scripts: { build: 'tsc' },
-      dependencies: { errore: '^0.14.1', zod: '^4' },
+      dependencies: { libsql: '^0.5', errore: '^0.14.1', zod: '^4' },
+      optionalDependencies: { sharp: '^0.34', '@snazzah/davey': '^0.1', 'heic-convert': '^2' },
       devDependencies: { vitest: '^3' },
     })
-    expect(shipped).toEqual({ name: '@extrachill/roadie', version: '1.2.3', files: ['dist', 'bin.js'], dependencies: { errore: '^0.14.1', zod: '^4' } })
+    expect(shipped).toEqual({
+      name: '@extrachill/roadie', version: '1.2.3', files: ['dist', 'bin.js'],
+      dependencies: { libsql: '^0.5' }, optionalDependencies: { sharp: '^0.34', '@snazzah/davey': '^0.1' },
+    })
   })
 
   test('a local (workspace, link, file) runtime dependency fails the release', () => {
     for (const spec of ['workspace:^', 'link:../x', 'file:../x']) {
-      expect(() => releasePackageJson({ name: 'x', version: '1', dependencies: { local: spec } })).toThrow(/must come from npm: local/)
+      expect(() => releasePackageJson({ name: 'x', version: '1', dependencies: { libsql: spec } })).toThrow(/must come from npm: libsql/)
     }
   })
 })

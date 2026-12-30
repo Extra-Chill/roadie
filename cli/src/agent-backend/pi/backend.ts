@@ -71,6 +71,7 @@ import { PiProcess, type PiRecord } from './rpc.js'
 import { readPiSessionMessages } from './session-file.js'
 import { agentToolSchemas, isAgentToolSandboxSafe, resolveAgentTools, runAgentTool, type AgentToolRequest, type TurnAgentTools } from '../../agent-tools.js'
 import { roadieToolSchemas, runRoadieTool } from '../../roadie-tools.js'
+import { runtimeEntry } from '../../runtime-layout.js'
 import { ROADIE_PI_BASE_PROMPT } from './prompt.js'
 import { agentFor, piAgents } from './agents.js'
 import { FORM_TITLE, ROADIE_APPEND_COMMAND, SANDBOX_FINISH_TITLE, SANDBOX_PREPARE_TITLE } from './roadie-extension.js'
@@ -310,9 +311,7 @@ type RunningSession = {
 }
 
 function extensionPath(): string {
-  const here = path.dirname(new URL(import.meta.url).pathname)
-  const ts = path.join(here, 'roadie-extension.ts')
-  return fs.existsSync(ts) ? ts : path.join(here, 'roadie-extension.js')
+  return runtimeEntry('agent-backend/pi/roadie-extension')
 }
 
 /**

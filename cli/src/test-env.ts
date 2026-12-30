@@ -8,6 +8,7 @@ const TEST_INPUTS = new Set([
   'ROADIE_PI_BIN',
   'ROADIE_VITEST',
   'ROADIE_POOL_URL',
+  'ROADIE_PACKED_INSTALL',
   // CI's prebuilt session host bundle and the turn contract's conformance script.
   'ROADIE_SESSION_HOST_BUNDLE',
   'ROADIE_TURN_CONFORMANCE_SCRIPT',

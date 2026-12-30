@@ -10,7 +10,7 @@ import http from 'node:http'
 import module from 'node:module'
 import { claimSocket, listenPrivateSocket } from '../local-socket.js'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { packageManifest } from '../runtime-layout.js'
 import { createLogger, formatErrorChain, LogPrefix } from '../logger.js'
 import { loadTurnImages, SessionHost, type TurnRequest } from './host.js'
 import { loadPiSdk, resolveInstalledPi } from './pi-sdk.js'
@@ -162,7 +162,7 @@ declare const __ROADIE_VERSION__: string | undefined
 export function roadieVersion(): string {
   if (typeof __ROADIE_VERSION__ === 'string') return __ROADIE_VERSION__
   try {
-    const manifest = fileURLToPath(new URL('../../package.json', import.meta.url))
+    const manifest = packageManifest
     return (JSON.parse(fs.readFileSync(manifest, 'utf8')) as { version?: string }).version ?? 'unknown'
   } catch {
     return 'unknown'

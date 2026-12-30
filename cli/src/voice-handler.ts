@@ -3,17 +3,6 @@
 // everything else to the orchestrator bridge (voice-bridge.ts).
 import { PassThrough } from 'node:stream'
 import { ChannelType, Events, type Client, type VoiceState } from 'discord.js'
-import {
-  AudioPlayerStatus,
-  EndBehaviorType,
-  StreamType,
-  VoiceConnectionStatus,
-  createAudioPlayer,
-  createAudioResource,
-  entersState,
-  joinVoiceChannel,
-} from '@discordjs/voice'
-import prism from 'prism-media'
 import { readRoadieSecret } from './config.js'
 import { resolveChannelPolicy } from './channel-policy.js'
 import { startVoiceBridge, voiceSpeakerAllowed, type VoiceBridge, type VoiceIntake } from './voice-bridge.js'
@@ -75,6 +64,11 @@ export function installVoiceBridge(
           .catch(() => {})
         return
       }
+      // The native voice dependency is optional for text-only installs.
+      const [{ AudioPlayerStatus, EndBehaviorType, StreamType, VoiceConnectionStatus,
+        createAudioPlayer, createAudioResource, entersState, joinVoiceChannel }, { default: prism }] =
+        await Promise.all([import('@discordjs/voice'), import('prism-media')])
+      if (disposed || state.member.voice.channelId !== state.channel.id) return
       const channelId = state.channel.id
       const connection = joinVoiceChannel({
         channelId,
