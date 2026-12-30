@@ -31,6 +31,7 @@ const {
   isDerivedChildSession,
   hasAssistantMessageCompletedBefore,
   doesLatestUserTurnHaveNaturalCompletion,
+  didLatestUserTurnUseSleepTool,
   isAssistantMessageInLatestUserTurn,
   isAssistantMessageNaturalCompletion,
   getAssistantMessageKind,
@@ -538,6 +539,36 @@ describe('session-concurrent-messages-serialized', () => {
     })
     expect(message.id).toBe(latestAssistantMessageId)
   })
+})
+
+test.each([
+  { label: 'compaction', marker: { kind: 'other', type: 'compaction' } },
+  { label: 'synthetic continuation', marker: { kind: 'text', text: 'Continue', synthetic: true, metadata: { compaction_continue: true } } },
+  { label: 'ignored notice', marker: { kind: 'text', ignored: true, text: 'Switched model' } },
+] as const)('trimming preserves the prompt across a $label', ({ marker }) => {
+  const sessionId = 'session-trim'
+  const status = eventEntry({ type: 'idle', sessionId })
+  const user = eventEntry({ type: 'message', message: { id: 'real', sessionId, role: 'user', createdAt: 1 } })
+  const internal = eventEntry({ type: 'message', message: { id: 'internal', sessionId, role: 'user', createdAt: 2 } })
+  const part = eventEntry({ type: 'part', part: { ...marker, sessionId, messageId: 'internal', id: 'marker' } })
+  const flood = Array.from({ length: 5 }, (_, i) => eventEntry({ type: 'part.removed', sessionId, messageId: 'old', partId: `old-${i}` }))
+  const reply = eventEntry({ type: 'message', message: {
+    id: 'reply', sessionId, role: 'assistant', parentId: 'internal', createdAt: 3,
+    usage: { input: 10, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  } })
+  const sleep = eventEntry({ type: 'part', part: {
+    id: 'sleep', sessionId, messageId: 'reply', kind: 'tool', callId: 'sleep', tool: 'roadie_sleep', status: 'running', input: {},
+  } })
+  // Trim at each append, including the gap before the backend identifies the internal message.
+  let events: EventBufferEntry[] = []
+  for (const entry of [status, user, ...flood, internal, part, ...flood, reply, sleep]) {
+    events = trimEventBuffer({ events: [...events, entry], mainSessionId: sessionId, max: 2, isKnownChildSession: () => false })
+  }
+  expect(events).toEqual([status, user, internal, part, reply, sleep])
+  expect(getCurrentTurnStartTime({ events, sessionId })).toBe(1)
+  expect(isAssistantMessageInLatestUserTurn({ events, sessionId, messageId: 'reply' })).toBe(true)
+  expect(getLatestTurnTokenUsage({ events, sessionId })).toMatchObject({ userMessageId: 'real', total: 15 })
+  expect(didLatestUserTurnUseSleepTool({ events, sessionId })).toBe(true)
 })
 
 describe('ignored plugin notices do not steal the current Discord turn', () => {

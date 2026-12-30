@@ -93,7 +93,7 @@ import {
   completeScheduledTaskRunsForSession,
   failScheduledTaskRunsForSession,
   startScheduledTaskRunSession,
-  appendSessionEventsSinceLastTimestamp,
+  saveSessionEventSnapshot,
   getSessionEventSnapshot,
   cancelSessionSleepForThread,
   getSessionSleep,
@@ -623,7 +623,8 @@ export class ThreadSessionRuntime {
       ]
     })
 
-    await appendSessionEventsSinceLastTimestamp({
+    if (events.length === 0) return
+    await saveSessionEventSnapshot({
       sessionId,
       events,
     })
@@ -979,11 +980,8 @@ export class ThreadSessionRuntime {
 
     // Skip part deltas from the event buffer — no derivation function
     // (isSessionBusy, doesLatestUserTurnHaveNaturalCompletion, waitForEvent,
-    // etc.) uses them. During long streaming responses they flood the 1000-slot
-    // buffer, evicting busy status events that isSessionBusy needs,
-    // causing tryDrainQueue to drain the local queue while the session is
-    // actually still busy. This was the root cause of "? queue" messages
-    // interrupting instead of queuing.
+    // etc.) uses them. During long streaming responses they would flood the
+    // bounded history and evict useful message and tool updates.
     // Child task part floods are also dropped at retain time for the same reason.
     // Duplicate delegation starts are detected before this append lands.
     const isDuplicateChildSessionStart = agentEvent.type === 'child_session_started'
