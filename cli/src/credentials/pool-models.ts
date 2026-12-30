@@ -42,10 +42,12 @@ function providerModels(provider: Provider, value: unknown): ModelMap | undefine
         adaptiveThinking: record(record(thinking.types).adaptive).supported,
       })])
     } else if (provider === CODEX_POOL_PROVIDER && typeof model.slug === 'string' && model.slug) {
+      const levels = Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels : undefined
       models.push([model.slug, parseModelFields({
         contextWindow: model.context_window,
         input: inputModalities(model.input_modalities),
-        reasoning: Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels.length > 0 : undefined,
+        reasoning: levels && levels.length > 0,
+        reasoningEfforts: levels?.map((level) => record(level).effort),
       })])
     }
   }
