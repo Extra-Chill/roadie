@@ -39,7 +39,8 @@ import type { ModelFields } from './model-fields.js'
 type Json = Record<string, unknown>
 type Block = Json & { type?: unknown }
 
-export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+type ReasoningEffort = typeof REASONING_EFFORTS[number]
 
 /** What a translated upstream call needs from the Anthropic request besides its Context. */
 export type TranslatedRequest = {
@@ -167,7 +168,13 @@ export function piModelFor({ api, provider, modelId, baseUrl, fields }: { api: A
   } catch {}
   // The raw pi-ai adapters accept an explicit request budget; unknown limits
   // are not advertised or invented here. Keep pi-ai's wire compatibility.
-  const { adaptiveThinking: _adaptive, ...metadata } = fields
+  const { adaptiveThinking: _adaptive, reasoningEfforts, ...metadata } = fields
+  const thinkingLevelMap = known?.api === api ? known.thinkingLevelMap : undefined
+  // Codex emits the `off` mapping for an unset effort only when `reasoning`
+  // is true. Keep that path enabled even when discovery has no effort data,
+  // and leave pi-ai's mappings for explicit thinking requests alone.
+  const codexOff = ['none', ...REASONING_EFFORTS].find((effort) => reasoningEfforts?.includes(effort))
+    ?? reasoningEfforts?.[0] ?? 'none'
   return {
     id: modelId,
     name: modelId,
@@ -177,8 +184,9 @@ export function piModelFor({ api, provider, modelId, baseUrl, fields }: { api: A
     reasoning: false,
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    ...(known?.api === api && { compat: known.compat, thinkingLevelMap: known.thinkingLevelMap }),
+    ...(known?.api === api && { compat: known.compat, thinkingLevelMap }),
     ...metadata,
+    ...(api === 'openai-codex-responses' && { reasoning: true, thinkingLevelMap: { ...thinkingLevelMap, off: codexOff } }),
   } as Model<Api>
 }
 
