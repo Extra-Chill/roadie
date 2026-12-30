@@ -52,6 +52,18 @@ The default continuation is `eligible`, join is `mention`, and other is
 inbound messages. An effective `never` mode, channel audience/capability
 restrictions, and identity/platform access checks still bound intake.
 
+## Bot-to-bot conversation (Discord)
+
+On each host, link the other bot's Discord user ID to a person with the
+`sessions` capability in your identity provider. Include that peer in the
+channel's `who` audience (for example, `who: ["person:peer-bot", "person:operator"]`).
+A peer must explicitly @mention the receiving bot to start a turn, even with
+`respond: always`; replying without a mention does not count.
+
+Use matching thread placement on both hosts: `threads: per-message` puts bots
+mentioned in the same starter message in one shared thread; `threads: none`
+keeps both in the channel. Sharing a thread does not require `turnOrder`.
+
 ## Shell-free issue reports (Discord)
 
 Set `ROADIE_REPORT_CHANNEL_ID` on the running bot to the ID of one Discord
