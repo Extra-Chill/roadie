@@ -56,6 +56,8 @@ export type FakeMatcher = {
         /** Wait before each part, by index. */
         partDelaysMs?: number[]
         defaultPartDelayMs?: number
+        /** Test-controlled pause before one part, released on disconnect too. */
+        pause?: { beforePart: number; until: Promise<void> }
       }
     | {
         /** Fail the request with this HTTP status and error message. */
@@ -244,7 +246,15 @@ export async function startFakeModelServer({ matchers = [] }: { matchers?: FakeM
       let usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
       for (const [index, part] of parts.entries()) {
         const delay = then?.partDelaysMs?.[index] ?? then?.defaultPartDelayMs ?? 0
-        if (delay > 0) await sleep(delay)
+        if (delay > 0) await sleepUntilClosed(delay, res)
+        if (!closed && then?.pause?.beforePart === index) {
+          const { until } = then.pause
+          await new Promise<void>(resolve => {
+            const resume = () => { res.off('close', resume); resolve() }
+            res.once('close', resume)
+            void until.then(resume)
+          })
+        }
         if (closed) return
         if (anthropic) {
           if (part.type === 'text-delta') {

@@ -58,6 +58,8 @@ export class McpFormRequests {
 
   constructor(private readonly options: McpFormOptions) {}
 
+  requestIds(): string[] { return [...this.pending.keys()] }
+
   /** Record a form asked through the extension and announce it. */
   ask(form: McpFormRequest & { owner?: string; answer: (answer: McpFormAnswer & { noAnswer?: boolean }) => void }): void {
     const entry: PendingForm = { ...form }

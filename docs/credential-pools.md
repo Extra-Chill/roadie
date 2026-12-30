@@ -77,9 +77,10 @@ tradeoffs:
 
 With pools on, Roadie writes one pool provider, `roadie`, into Pi's agent
 directory (`<dataDir>/pi-agent` unless `ROADIE_PI_AGENT_DIR` is set), served
-by a loopback proxy in the bot process. Pi never sees a credential: each Pi
-process gets its own key, and the proxy maps it to the session and swaps in
-the pool account's real credentials.
+by a loopback proxy in the [agent service](agent-backend.md). Each agent
+generation keeps its own proxy URL and Pi configuration while it drains.
+Pi never sees a pool credential: each Pi process gets its own key, and the
+proxy maps it to the session and swaps in the pool account's credentials.
 
 Each named rotation is one model, `roadie/<rotation>`, selectable with
 `/model`. A rotation is an ordered list of `provider/model` entries tried top
@@ -195,8 +196,8 @@ Homeboy cooks, stored channel/session choices) but leaves it out of the Discord
 value like `--description`. `/credentials list` marks hidden rotations. When
 every rotation is hidden, the picker falls back to showing all of them rather
 than an empty menu. Like the rotation list itself, the picker reads the flag
-from the catalog loaded at bot startup, so restart the bot (or client bots of
-a remote pool) after changing it.
+from the catalog loaded when the agent service starts. Restart the agent
+service (or the client agent services of a remote pool) after changing it.
 
 The local and remote pool catalogs carry the same entries and descriptions.
 New sessions include a deterministic `model-rotations` system prompt section

@@ -36,7 +36,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 
 // ── Types ──────────────────────────────────────────────────────
 
-type EventCallback = (event: AgentBackendEvent) => void
+type EventCallback = (event: AgentBackendEvent) => unknown
 
 // ── State ──────────────────────────────────────────────────────
 
@@ -46,6 +46,18 @@ let disposed = false
 let controller: AbortController | null = null
 let connected = false
 const connectionWaiters = new Set<() => void>()
+const eventHolds = new Set<Promise<void>>()
+
+/** Install all restored runtimes before acknowledging any replayed events. */
+export function holdAgentEvents(): () => void {
+  let release!: () => void
+  const hold = new Promise<void>(resolve => { release = resolve })
+  eventHolds.add(hold)
+  return () => {
+    eventHolds.delete(hold)
+    release()
+  }
+}
 
 // ── Public API ─────────────────────────────────────────────────
 
@@ -130,10 +142,9 @@ function ensureListenerRunning(): void {
   void runEventLoop()
 }
 
-function dispatchEvent(event: AgentBackendEvent): void {
-  for (const callback of callbacks.values()) {
-    callback(event)
-  }
+async function dispatchEvent(event: AgentBackendEvent): Promise<void> {
+  while (eventHolds.size) await Promise.all(eventHolds)
+  await Promise.all([...callbacks.values()].map(callback => callback(event)))
 }
 
 async function runEventLoop(): Promise<void> {
@@ -188,7 +199,7 @@ async function runEventLoop(): Promise<void> {
     const iterResult = await (async () => {
       for await (const event of events) {
         receivedAnyEvent = true
-        dispatchEvent(event)
+        await dispatchEvent(event)
       }
     })()
       .catch((e) => new AgentBackendError({ operation: 'event.iterate', cause: e }))

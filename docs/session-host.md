@@ -18,8 +18,8 @@ Compared with a `pi` process per turn or per session:
 The trade-off is that one crash or leak affects every session in the process,
 and upgrading Pi means restarting the host.
 
-Roadie's bot doesn't use the host yet. It keeps its own `pi --mode rpc`
-children (see [Agent backend](agent-backend.md)).
+Roadie's bot uses a separate [agent service](agent-backend.md) that keeps
+`pi --mode rpc` children. It does not use this SDK host or its turn API.
 
 ## Command
 

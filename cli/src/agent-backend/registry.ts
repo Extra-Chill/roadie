@@ -103,7 +103,7 @@ export function resolvePiAgentDir({ pool = piPool, env = process.env, dataDir }:
   return { agentDir: os.homedir() ? path.join(os.homedir(), '.pi', 'agent') : undefined, env: {} }
 }
 
-function buildPiProvider(): PiBackendProvider {
+export function buildPiProvider(): PiBackendProvider {
   const agent = resolvePiAgentDir()
   const model = piPoolModel || process.env['ROADIE_PI_MODEL'] || piSettingsDefaultModel(agent.agentDir)
   // Opt-in shell isolation (--isolate-shells): Pi's bash tool goes through
@@ -237,17 +237,18 @@ function withProviderFilters(provider: AgentBackendProvider): AgentBackendProvid
     subscribeEvents: (options) => provider.subscribeEvents(options),
     onStarted: (listener) => provider.onStarted(listener),
     ...(provider.dispose && { dispose: () => provider.dispose!() }),
+    ...(provider.recover && { recover: () => provider.recover!() }),
   }
 }
 
-/** Stop the running backend's agent processes (bot shutdown). */
-export async function stopAgentBackend(): Promise<void> {
+/** Disconnect from the agent service during bot shutdown. */
+export async function disconnectAgentBackend(): Promise<void> {
   await currentProvider.dispose?.()
 }
 
 /** Apply the `agent_backend` filter. Call after plugins load, before the bot starts. */
-export function resolveAgentBackendProvider(): AgentBackendProvider {
-  currentProvider = withProviderFilters(applyFilters('agent_backend', defaultProvider(), {}))
+export function resolveAgentBackendProvider(provider = defaultProvider()): AgentBackendProvider {
+  currentProvider = withProviderFilters(applyFilters('agent_backend', provider, {}))
   return currentProvider
 }
 

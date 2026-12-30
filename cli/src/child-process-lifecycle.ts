@@ -1,10 +1,15 @@
-import { execFileSync, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, type ChildProcess } from 'node:child_process'
+import { promisify } from 'node:util'
 import { processGroupAlive, signalProcessGroup, terminateProcessGroup } from './process-group.js'
+
+const PS_ARGS = ['-axo', 'pid=,ppid=,pgid=']
+const PS_OPTIONS = { encoding: 'utf8', timeout: 5_000, maxBuffer: 4 * 1024 * 1024 } as const
 
 /** Own groups, not just their leaders: tools may outlive the shell/Pi process. */
 export class ChildProcessLifecycle {
   private groups = new Set<number>()
   private stopping = false
+  onGroupsChanged?: (groups: number[]) => void
 
   track<T extends ChildProcess>(child: T): T {
     if (!child.pid) return child
@@ -14,8 +19,10 @@ export class ChildProcessLifecycle {
       if (!processGroupAlive(group)) this.groups.delete(group)
     }
     this.groups.add(pid)
+    this.onGroupsChanged?.([...this.groups])
     child.once('close', () => {
       if (!processGroupAlive(pid)) this.groups.delete(pid)
+      this.onGroupsChanged?.([...this.groups])
     })
     // A cleanup callback may race shutdown and launch another command.
     if (this.stopping) signalProcessGroup(pid, 'SIGKILL')
@@ -26,27 +33,39 @@ export class ChildProcessLifecycle {
   captureDescendants(): void {
     if (process.platform === 'win32') return
     try {
-      const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid='], {
-        encoding: 'utf8', timeout: 1_000, maxBuffer: 4 * 1024 * 1024,
-      }).trim().split('\n').map((line) => line.trim().split(/\s+/).map(Number))
-      const descendants = new Set(this.groups)
-      // A group can survive its leader; its remaining members are still roots.
-      for (const [pid, , pgid] of rows) {
-        if (this.groups.has(pgid!)) descendants.add(pid!)
-      }
-      let changed = true
-      while (changed) {
-        changed = false
-        for (const [pid, ppid, pgid] of rows) {
-          if (!pid || !ppid || !pgid || descendants.has(pid) || !descendants.has(ppid)) continue
-          descendants.add(pid)
-          changed = true
-          // Only isolated groups led by a descendant are ours to signal.
-          if (pid === pgid) this.groups.add(pgid)
-        }
-      }
+      this.addDescendants(execFileSync('ps', PS_ARGS, PS_OPTIONS))
     } catch {
       // Minimal hosts without ps still get cleanup of explicitly owned groups.
+    }
+    this.onGroupsChanged?.([...this.groups])
+  }
+
+  /** The same capture without blocking the event loop, for periodic use. */
+  async refreshDescendants(): Promise<void> {
+    if (process.platform === 'win32' || this.groups.size === 0) return
+    const listed = await promisify(execFile)('ps', PS_ARGS, PS_OPTIONS).catch(() => undefined)
+    if (!listed) return
+    this.addDescendants(listed.stdout)
+    this.onGroupsChanged?.([...this.groups])
+  }
+
+  private addDescendants(ps: string): void {
+    const rows = ps.trim().split('\n').map((line) => line.trim().split(/\s+/).map(Number))
+    const descendants = new Set(this.groups)
+    // A group can survive its leader; its remaining members are still roots.
+    for (const [pid, , pgid] of rows) {
+      if (this.groups.has(pgid!)) descendants.add(pid!)
+    }
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const [pid, ppid, pgid] of rows) {
+        if (!pid || !ppid || !pgid || descendants.has(pid) || !descendants.has(ppid)) continue
+        descendants.add(pid)
+        changed = true
+        // Only isolated groups led by a descendant are ours to signal.
+        if (pid === pgid) this.groups.add(pgid)
+      }
     }
   }
 
