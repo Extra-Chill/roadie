@@ -262,6 +262,7 @@ export function createServer({
             ApplicationFlags.GatewayPresence |
             ApplicationFlags.GatewayGuildMembers |
             ApplicationFlags.GatewayMessageContent,
+          flags_new: String(ApplicationFlags.GatewayPresence | ApplicationFlags.GatewayGuildMembers | ApplicationFlags.GatewayMessageContent),
           event_webhooks_status: ApplicationWebhookEventStatus.Disabled,
         }
       },

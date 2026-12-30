@@ -220,6 +220,7 @@ export class DiscordGateway {
           ApplicationFlags.GatewayPresence |
           ApplicationFlags.GatewayGuildMembers |
           ApplicationFlags.GatewayMessageContent,
+        flags_new: String(ApplicationFlags.GatewayPresence | ApplicationFlags.GatewayGuildMembers | ApplicationFlags.GatewayMessageContent),
       },
     }
     this.sendDispatch(client, GatewayDispatchEvents.Ready, readyData)

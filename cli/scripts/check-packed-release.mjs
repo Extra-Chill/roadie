@@ -1,6 +1,7 @@
 // Run after installing the tarball, with cwd outside the checkout. Only the
 // test inputs come from the checkout; every Roadie import is from the install.
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
@@ -31,6 +32,10 @@ assert.equal(mime, 'image/jpeg')
 const sharp = createRequire(path.join(root, 'package.json'))('sharp')
 const { width, height, format } = await sharp(buffer).metadata()
 assert.deepEqual({ width, height, format }, { width: 16, height: 16, format: 'jpeg' })
+
+// Scripts read the version, so it is all that --version prints.
+const version = spawnSync(process.execPath, [path.join(root, 'bin.js'), '--version'], { encoding: 'utf8', env: { ...process.env, ROADIE_PLUGINS: '' } })
+assert.equal(version.stdout.trim(), manifest.version)
 
 // Remote send must find the installed cli.js even when called from a chunk.
 const { spawnRoadieSend } = await load('remote-send')
