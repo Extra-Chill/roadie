@@ -4,6 +4,7 @@ export type ModelFields = {
   maxTokens?: number
   input?: ('text' | 'image')[]
   reasoning?: boolean
+  reasoningEfforts?: string[]
   adaptiveThinking?: boolean
 }
 
@@ -30,6 +31,16 @@ export function parseModelFields(value: unknown): ModelFields {
   const maxTokens = tokenLimit(fields.maxTokens)
   const input = Array.isArray(fields.input) && fields.input.every((entry) => entry === 'text' || entry === 'image') ? inputModalities(fields.input) : undefined
   const reasoning = supported(fields.reasoning)
+  const reasoningEfforts = Array.isArray(fields.reasoningEfforts)
+    ? fields.reasoningEfforts.filter((effort): effort is string => typeof effort === 'string' && effort.length > 0)
+    : undefined
   const adaptiveThinking = supported(fields.adaptiveThinking)
-  return { ...(contextWindow !== undefined && { contextWindow }), ...(maxTokens !== undefined && { maxTokens }), ...(input && { input }), ...(reasoning !== undefined && { reasoning }), ...(adaptiveThinking !== undefined && { adaptiveThinking }) }
+  return {
+    ...(contextWindow !== undefined && { contextWindow }),
+    ...(maxTokens !== undefined && { maxTokens }),
+    ...(input && { input }),
+    ...(reasoning !== undefined && { reasoning }),
+    ...(reasoningEfforts?.length && { reasoningEfforts }),
+    ...(adaptiveThinking !== undefined && { adaptiveThinking }),
+  }
 }

@@ -6,14 +6,15 @@ import { latestCapacity, planResetAt } from './capacity.js'
 import { refreshClaudeCodeVersion } from './claude-code-version.js'
 import { inputModalities, parseModelFields, record, supported, type ModelFields } from './model-fields.js'
 import { providerGetAuth } from './provider-get.js'
-import { catalogCachePath, hasCatalogModels, MODEL_CATALOG_REFRESH_MS, readCatalogFile, resolveCatalog, type ModelsDevCatalog } from './provider-catalog.js'
+import { catalogCachePath, hasCatalogModels, METADATA_LOOKUP_TIMEOUT_MS, MODEL_CATALOG_REFRESH_MS, readCatalogFile, resolveCatalog, type ModelsDevCatalog } from './provider-catalog.js'
 import { accountServesProvider, CODEX_POOL_PROVIDER, isCoolingDown, parseRotationEntry } from './router.js'
 import { atomicWriteFileSync, getPoolDir, isValidPoolId, needsRelogin, readPoolAccounts, readPoolRotationRecords, readPoolState, type PoolRotations } from './store.js'
 import type { PoolFetch } from './pool-routing.js'
 
 const logger = createLogger(LogPrefix.CREDENTIALS)
 const warned = new Set<string>()
-const LOOKUP_TIMEOUT_MS = 1500
+/** How long a cold start waits for the first answers; the lookups carry on after it. */
+const WARMUP_MS = 1500
 const PROVIDERS = ['anthropic', CODEX_POOL_PROVIDER] as const
 type Provider = typeof PROVIDERS[number]
 type ModelMap = Record<string, ModelFields>
@@ -43,10 +44,12 @@ function providerModels(provider: Provider, value: unknown): ModelMap | undefine
         adaptiveThinking: record(record(thinking.types).adaptive).supported,
       })])
     } else if (provider === CODEX_POOL_PROVIDER && typeof model.slug === 'string' && model.slug) {
+      const levels = Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels : undefined
       models.push([model.slug, parseModelFields({
         contextWindow: model.context_window,
         input: inputModalities(model.input_modalities),
-        reasoning: Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels.length > 0 : undefined,
+        reasoning: levels && levels.length > 0,
+        reasoningEfforts: levels?.map((level) => record(level).effort),
       })])
     }
   }
@@ -87,7 +90,7 @@ async function refreshProvider({ dataDir, poolId, provider, fetchImpl, now }: { 
     if (!(state instanceof Error) && (needsRelogin({ account, state }) || isCoolingDown({ cooldowns: state.cooldowns, accountId: account.id, now }))) continue
     if (planResetAt({ capacity: usage.get(account.id), now })) continue
     try {
-      const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS)
+      const signal = AbortSignal.timeout(METADATA_LOOKUP_TIMEOUT_MS)
       const auth = await providerGetAuth({ dataDir, poolId, account, now, fetchImpl: (input, init) => fetchImpl(input, { ...init, signal }) })
       if (auth instanceof Error || signal.aborted) continue
       if (provider === 'anthropic') auth.headers['anthropic-version'] = '2023-06-01'
@@ -157,7 +160,7 @@ export function poolModelCache({ dataDir, fetchImpl = fetch, catalog, now = Date
       // a slow endpoint or locked account cannot hold up the listener.
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        await Promise.race([Promise.all(work), new Promise<void>((resolve) => { timer = setTimeout(resolve, LOOKUP_TIMEOUT_MS) })])
+        await Promise.race([Promise.all(work), new Promise<void>((resolve) => { timer = setTimeout(resolve, WARMUP_MS) })])
       } finally { clearTimeout(timer) }
     },
     refresh(poolIds: string[]) { refresh(poolIds, false) },

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { record } from './model-fields.js'
-import { MODEL_CATALOG_REFRESH_MS } from './provider-catalog.js'
+import { METADATA_LOOKUP_TIMEOUT_MS, MODEL_CATALOG_REFRESH_MS } from './provider-catalog.js'
 import { atomicWriteFileSync } from './store.js'
 import type { PoolFetch } from './pool-routing.js'
 
@@ -54,7 +54,7 @@ export async function refreshClaudeCodeVersion({ dataDir, fetchImpl }: { dataDir
       return
     }
     if (!versions.has(dataDir)) versions.set(dataDir, cached ?? FALLBACK_VERSION)
-    const response = await fetchImpl(LATEST_URL, { signal: AbortSignal.timeout(1500) })
+    const response = await fetchImpl(LATEST_URL, { signal: AbortSignal.timeout(METADATA_LOOKUP_TIMEOUT_MS) })
     if (!response.ok) {
       await response.body?.cancel()
       return

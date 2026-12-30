@@ -20,6 +20,8 @@ let host: MessagesProxy | undefined
 let key: string
 let outage: boolean
 let calls: Array<{ url: string; headers: http.IncomingHttpHeaders }>
+let codexEfforts: unknown[]
+let codexListDelay: number
 let refreshSeen: () => void
 let registryReply: (res: http.ServerResponse) => void
 const publishedUa = 'claude-cli/2.10.1 (external, cli)'
@@ -32,10 +34,16 @@ const opusFields = { contextWindow: 1_000_000, maxTokens: 128_000, input: ['text
 beforeEach(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-pool-models-'))
   calls = []
+  codexEfforts = []
+  codexListDelay = 0
   outage = false
   refreshSeen = () => {}
+<<<<<<< HEAD
   registryReply = (res) => res.end(JSON.stringify({ version: '2.10.1' }))
   upstream = http.createServer((req, res) => {
+=======
+  upstream = http.createServer(async (req, res) => {
+>>>>>>> fix/issue-595-roadie
     calls.push({ url: req.url!, headers: req.headers })
     res.setHeader('content-type', 'application/json')
     if (req.url === registryPath) {
@@ -50,12 +58,24 @@ beforeEach(async () => {
       }
       res.end(JSON.stringify({ data: [{ id: opus, max_input_tokens: 1_000_000, max_tokens: 128_000, capabilities: { image_input: { supported: true }, thinking: { supported: true, types: { adaptive: { supported: true } } } } }] }))
     } else if (req.url?.startsWith('/backend-api/codex/models?client_version=')) {
+      if (codexListDelay) await new Promise((resolve) => setTimeout(resolve, codexListDelay))
       // Like the real endpoint, hide models that need a newer Codex CLI than the caller claims.
       if (Number.parseInt(req.url.split('=')[1]!) < 1) {
         res.end(JSON.stringify({ models: [{ slug: 'older', context_window: 272_000 }] }))
         return
       }
-      res.end(JSON.stringify({ models: [{ slug: codex, context_window: 272_000, max_context_window: 2_000_000, input_modalities: ['text'], supported_reasoning_levels: [{ effort: 'low' }] }] }))
+      res.end(JSON.stringify({ models: [{ slug: codex, context_window: 272_000, max_context_window: 2_000_000, input_modalities: ['text'], supported_reasoning_levels: [{ effort: 'high' }, { effort: 'low' }, { effort: 'medium' }] }] }))
+    } else if (req.url === '/backend-api/codex/responses') {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const effort = JSON.parse(Buffer.concat(chunks).toString()).reasoning?.effort
+      codexEfforts.push(effort)
+      if (!['low', 'medium', 'high'].includes(effort)) {
+        res.writeHead(400).end(JSON.stringify({ error: { message: `Unsupported effort: ${effort}` } }))
+        return
+      }
+      const event = { type: 'response.completed', response: { status: 'completed' } }
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`data: ${JSON.stringify(event)}\n\n`)
     } else if (req.url === '/api.json') {
       res.end(JSON.stringify({ openai: { models: { [codex]: { limit: { context: 999_000, output: 48_000 }, reasoning: false, modalities: { input: ['text', 'image'] } } } } }))
     } else res.writeHead(404).end()
@@ -137,18 +157,52 @@ test('a host uses provider values in the remote Pi directory and OpenAI model li
   expect(used + budget!).toBeLessThan(model.contextWindow)
 })
 
+async function addCodexAccount() {
+  const claims = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-test' } })).toString('base64url')
+  const access = `e30.${claims}.sig`
+  const added = await addPoolOAuthAccount({ dataDir, poolId, provider: 'openai-codex', access, refresh: 'codex-refresh', expires: Date.now() + 3_600_000 })
+  if (added instanceof Error) throw added
+  return access
+}
+
 test('a mixed rotation takes the smallest limits and refetches an old-format models.dev cache', async () => {
   fs.writeFileSync(catalogCachePath({ dataDir }), JSON.stringify({ openai: { id: 'openai' } }))
-  const claims = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'acct-test' } })).toString('base64url')
-  const added = await addPoolOAuthAccount({ dataDir, poolId, provider: 'openai-codex', access: `e30.${claims}.sig`, refresh: 'codex-refresh', expires: Date.now() + 3_600_000 })
-  if (added instanceof Error) throw added
+  const access = await addCodexAccount()
   expect(await setPoolRotation({ dataDir, poolId, name: 'mixed', entries: [`anthropic/${opus}`, `openai/${codex}`] })).toBe(true)
   const { models } = await remoteModels(await startHost())
   expect(models.find((model: { id: string }) => model.id === 'mixed')).toMatchObject({ contextWindow: 272_000, maxTokens: 48_000, input: ['text'], reasoning: true, compat: { forceAdaptiveThinking: true } })
-  expect(calls.find((call) => call.url.startsWith('/backend-api/codex/models?client_version='))?.headers).toMatchObject({ 'chatgpt-account-id': 'acct-test', authorization: `Bearer e30.${claims}.sig` })
+  expect(calls.find((call) => call.url.startsWith('/backend-api/codex/models?client_version='))?.headers).toMatchObject({ 'chatgpt-account-id': 'acct-test', authorization: `Bearer ${access}` })
   expect(calls.some((call) => call.url === '/api.json')).toBe(true)
   expect(JSON.parse(fs.readFileSync(catalogCachePath({ dataDir }), 'utf8')).openai.models[codex].maxTokens).toBe(48_000)
 })
+
+test('the pool sends the lowest advertised Codex effort only when thinking is off', async () => {
+  await addCodexAccount()
+  expect(await setPoolRotation({ dataDir, poolId, name: 'chatgpt', entries: [`openai/${codex}`] })).toBe(true)
+  const url = await startHost()
+  const send = async (thinking?: { type: string; budget_tokens?: number }) => {
+    const response = await fetch(`${url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'x-roadie-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'chatgpt', max_tokens: 8192, messages: [{ role: 'user', content: 'Hello' }], thinking }),
+    })
+    await response.text()
+    return response.status
+  }
+  const statuses = [await send(), await send({ type: 'disabled' }), await send({ type: 'enabled', budget_tokens: 4096 })]
+  expect(codexEfforts).toEqual(['low', 'low', 'medium'])
+  expect(statuses).toEqual([200, 200, 200])
+})
+
+test('a slow model list does not hold up startup and is used once it arrives', async () => {
+  await addCodexAccount()
+  expect(await setPoolRotation({ dataDir, poolId, name: 'chatgpt', entries: [`openai/${codex}`] })).toBe(true)
+  codexListDelay = 2_500
+  const url = await startHost()
+  const contextWindow = async () => (await remoteModels(url)).catalog.models?.chatgpt?.contextWindow
+  expect(await contextWindow()).toBe(999_000) // models.dev, until ChatGPT answers
+  await expect.poll(contextWindow, { timeout: 5_000 }).toBe(272_000)
+}, 15_000)
 
 test('when a provider refresh fails, a restarted host still serves the last good answer', async () => {
   await startHost()
