@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.6] - 2026-12-30
+
+### Fixed
+- use an effort the model accepts when thinking is off
+
 ## [0.113.5] - 2026-12-30
 
 ### Fixed
