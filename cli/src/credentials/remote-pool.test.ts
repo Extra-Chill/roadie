@@ -34,7 +34,7 @@ async function poolHost() {
   const upstream: Array<{ url: string; headers: Headers }> = []
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input).includes('/models?')) return Response.json({ data: [{ id: 'claude-opus-4-8', capabilities: { thinking: { supported: true, types: { adaptive: { supported: true } } } } }] })
-    if (String(input) === 'https://models.dev/api.json') return Response.json({})
+    if (String(input) !== 'https://api.anthropic.com/v1/messages') return new Response(null, { status: 503 })
     upstream.push({ url: String(input), headers: new Headers(init?.headers) })
     return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
   }

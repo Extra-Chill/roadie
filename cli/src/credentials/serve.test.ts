@@ -58,7 +58,7 @@ describe('servePool', () => {
     if (client instanceof Error) throw client
     const upstreamCalls: string[] = []
     const fetchImpl = async (input: string | URL | Request) => {
-      if (String(input).includes('/models?') || String(input) === 'https://models.dev/api.json') return new Response(null, { status: 503 })
+      if (String(input) !== 'https://api.anthropic.com/v1/messages') return new Response(null, { status: 503 })
       upstreamCalls.push(String(input))
       return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }
@@ -102,7 +102,7 @@ describe('servePool', () => {
     const client = addPoolClient({ dataDir, name: 'stream-client' })
     if (client instanceof Error) throw client
     proxy = await servePool({ dataDir, port: await freePort(), shutdownGraceMs: 50,
-      fetchImpl: async () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('event: message_start\\n\\n')) } }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      fetchImpl: async (input) => String(input) !== 'https://api.anthropic.com/v1/messages' ? new Response(null, { status: 503 }) : new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('event: message_start\\n\\n')) } }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
     }) as MessagesProxy
     const response = await fetch(`${proxy.baseUrl}/v1/messages`, { method: 'POST', headers: { 'x-roadie-key': client.key, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude-best', max_tokens: 8, messages: [] }) })
     expect(response.status).toBe(200)

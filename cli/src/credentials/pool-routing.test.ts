@@ -12,7 +12,6 @@ import {
   type PoolFetch,
 } from './pool-routing.js'
 import { setSessionRoute } from './routes.js'
-import { CLAUDE_CODE_USER_AGENT } from './adapters/anthropic-oauth.js'
 
 let dataDir: string
 beforeEach(() => {
@@ -117,7 +116,7 @@ describe('ensureFreshOAuthAccount', () => {
   test('a permanent refresh failure (400) cools the account down for an hour', async () => {
     const [account] = await seedOAuthPool([{ access: 'at-dead', refresh: 'rt-dead', expiresInMs: 10_000 }])
     const fetchImpl = vi.fn<PoolFetch>(async (_input, init) => {
-      expect(new Headers(init?.headers).get('user-agent')).toBe(CLAUDE_CODE_USER_AGENT)
+      expect(new Headers(init?.headers).get('user-agent')).toBe('claude-cli/2.1.290 (external, cli)')
       return jsonResponse(400, { error: 'invalid_grant' })
     })
     const result = await ensureFreshOAuthAccount({ dataDir, poolId: SHARED_POOL_ID, account: account!, now: NOW, fetchImpl })

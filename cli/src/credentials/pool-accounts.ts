@@ -308,6 +308,7 @@ export function localPoolAccounts({
               state: state || flow.state,
               verifier: flow.verifier,
               redirectUri: ANTHROPIC_OAUTH_REDIRECT_URI,
+              dataDir,
               ...(tokenFetch && { fetchImpl: tokenFetch }),
             })
       if (tokens instanceof Error) return new Error(`Authorization failed: ${tokens.message}`)
