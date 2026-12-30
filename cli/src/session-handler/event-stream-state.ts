@@ -43,6 +43,18 @@ function isCompactionContinuePart(part: AgentPart): boolean {
   return part.synthetic === true && part.metadata?.compaction_continue === true
 }
 
+type UserPartEvidence = 'internal' | 'ignored' | 'input'
+
+function getUserPartEvidence(part: AgentPart): UserPartEvidence | undefined {
+  if ((part.kind === 'other' && part.type === 'compaction') || isCompactionContinuePart(part)) {
+    return 'internal'
+  }
+  if (part.kind !== 'text') return 'input'
+  if (part.synthetic === true) return undefined
+  if (part.ignored === true) return 'ignored'
+  return part.text?.trim() ? 'input' : undefined
+}
+
 function isInternalUserMessageId({
   events,
   sessionId,
@@ -55,7 +67,6 @@ function isInternalUserMessageId({
   upToIndex?: number
 }): boolean {
   const end = upToIndex ?? events.length - 1
-  let sawPart = false
   let hasUserTurnInput = false
   let hasIgnoredNotice = false
   for (let i = 0; i <= end; i++) {
@@ -67,29 +78,12 @@ function isInternalUserMessageId({
     if (part.sessionId !== sessionId || part.messageId !== messageId) {
       continue
     }
-    sawPart = true
-    if (part.kind === 'other' && part.type === 'compaction') {
-      return true
-    }
-    if (isCompactionContinuePart(part)) {
-      return true
-    }
-    if (part.kind === 'text') {
-      if (part.synthetic === true) {
-        continue
-      }
-      if (part.ignored === true) {
-        hasIgnoredNotice = true
-        continue
-      }
-      if (part.text?.trim()) {
-        hasUserTurnInput = true
-      }
-      continue
-    }
-    hasUserTurnInput = true
+    const evidence = getUserPartEvidence(part)
+    if (evidence === 'internal') return true
+    if (evidence === 'ignored') hasIgnoredNotice = true
+    if (evidence === 'input') hasUserTurnInput = true
   }
-  return sawPart && hasIgnoredNotice && !hasUserTurnInput
+  return hasIgnoredNotice && !hasUserTurnInput
 }
 
 function isUserFacingAssistantMessage(message: AgentMessage): boolean {
@@ -162,10 +156,8 @@ export type DerivedSubagentSession = {
 
 // Scans backward for most recent session-scoped lifecycle event.
 // Returns true if the latest lifecycle event for sessionId is session.status busy.
-// If status/idle were evicted from the bounded buffer, a delegation still in
-// flight (child_session_started without a matching finished event) also counts
-// as busy. That stops the local command queue from draining while a subagent
-// is in flight.
+// Without a lifecycle event, a pending or running delegation also counts as
+// busy. That stops the local command queue from draining during delegation.
 export function isSessionBusy({
   events,
   sessionId,
@@ -587,12 +579,12 @@ function collectAssistantMessages({
   events,
   sessionId,
   upToIndex,
-  parentID,
+  parentIds,
 }: {
   events: EventBufferEntry[]
   sessionId: string
   upToIndex: number
-  parentID?: string
+  parentIds?: ReadonlySet<string>
 }): Map<string, AssistantMessage> {
   const latestByMessageId = new Map<string, AssistantMessage>()
   for (let i = 0; i <= upToIndex; i++) {
@@ -604,7 +596,7 @@ function collectAssistantMessages({
     if (info.sessionId !== sessionId || info.role !== 'assistant') {
       continue
     }
-    if (parentID && info.parentId !== parentID) {
+    if (parentIds && (!info.parentId || !parentIds.has(info.parentId))) {
       continue
     }
     latestByMessageId.set(info.id, info as AssistantMessage)
@@ -675,7 +667,7 @@ export function getLatestTurnTokenUsage({
         events,
         sessionId,
         upToIndex: end,
-        parentID: latestUserMessage.id,
+        parentIds: getLatestUserTurnParentIds({ events, sessionId, userMessageId: latestUserMessage.id, end: end + 1 }),
       }),
       userMessageId: latestUserMessage.id,
     })
@@ -784,7 +776,7 @@ function findFirstSessionEventIndex({
 }
 
 // Tokens billed since the previous session.idle in this user turn.
-// Survives process restart because both idles stay in the event buffer.
+// A previous idle can serve as a baseline while it is in the saved history.
 // Child task sessions may have no user message.updated; scope from the first
 // event for that sessionId instead so their tokens still emit.
 export function getIdleTokenUsageDelta({
@@ -1092,24 +1084,17 @@ export function getLatestRunInfo({
   return result
 }
 
-export function getAssistantMessageIdsForLatestUserTurn({
+function getLatestUserTurnParentIds({
   events,
   sessionId,
-  upToIndex,
+  userMessageId,
+  end,
 }: {
   events: EventBufferEntry[]
   sessionId: string
-  upToIndex?: number
+  userMessageId: string
+  end: number
 }): Set<string> {
-  const latestUserMessage = getLatestUserMessage({
-    events,
-    sessionId,
-    upToIndex,
-  })
-  if (!latestUserMessage) {
-    return new Set<string>()
-  }
-  const end = upToIndex === undefined ? events.length : upToIndex + 1
   const firstUserMessageIndexes = new Map<string, number>()
   for (let i = 0; i < end; i++) {
     const event = events[i]?.event
@@ -1126,8 +1111,8 @@ export function getAssistantMessageIdsForLatestUserTurn({
     }
   }
 
-  const latestUserMessageIndex = firstUserMessageIndexes.get(latestUserMessage.id)
-  const turnParentMessageIds = new Set([latestUserMessage.id])
+  const latestUserMessageIndex = firstUserMessageIndexes.get(userMessageId)
+  const turnParentMessageIds = new Set([userMessageId])
   if (latestUserMessageIndex !== undefined) {
     for (const [messageId, messageIndex] of firstUserMessageIndexes) {
       if (messageIndex < latestUserMessageIndex) {
@@ -1137,13 +1122,28 @@ export function getAssistantMessageIdsForLatestUserTurn({
         events,
         sessionId,
         messageId,
-        upToIndex,
+        upToIndex: end - 1,
       })) {
         turnParentMessageIds.add(messageId)
       }
     }
   }
+  return turnParentMessageIds
+}
 
+export function getAssistantMessageIdsForLatestUserTurn({
+  events,
+  sessionId,
+  upToIndex,
+}: {
+  events: EventBufferEntry[]
+  sessionId: string
+  upToIndex?: number
+}): Set<string> {
+  const latestUserMessage = getLatestUserMessage({ events, sessionId, upToIndex })
+  if (!latestUserMessage) return new Set<string>()
+  const end = upToIndex === undefined ? events.length : upToIndex + 1
+  const turnParentMessageIds = getLatestUserTurnParentIds({ events, sessionId, userMessageId: latestUserMessage.id, end })
   const assistantMessageIds = new Set<string>()
   for (let i = 0; i < end; i++) {
     const entry = events[i]
@@ -1625,13 +1625,9 @@ export function shouldBufferSessionEvent({
   return parented.parentID === mainSessionId || isKnownChildSession(parented.parentID)
 }
 
-// Child task sessions emit thousands of message.part.updated events. Those are
-// still handled live for Discord display, but they must not occupy the bounded
-// buffer or they evict parent session.status busy and the local queue drains early.
-// That is what aborted ses_f3c07efdbffeHwbaQhsE7fIz5z: live buffer mixed in
-// child parts, persist dropped them, export still looked busy, drain fired.
-// Keep child session/message lifecycle so token tracking and subtask identity
-// still derive after the part flood.
+// Child task sessions can emit thousands of parts. Handle them live for chat
+// display without letting them crowd out the main session's recent history.
+// Keep child session/message lifecycle for token tracking and subtask identity.
 export function shouldRetainSessionEvent({
   event,
   mainSessionId,
@@ -1651,6 +1647,7 @@ export function shouldRetainSessionEvent({
   return event.type !== 'part'
 }
 
+// Keep the turn anchor and latest lifecycle event outside the recent-history budget.
 export function trimEventBuffer({
   events,
   mainSessionId,
@@ -1672,7 +1669,99 @@ export function trimEventBuffer({
   if (retained.length <= max) {
     return retained
   }
-  return retained.slice(-max)
+  const anchors = mainSessionId ? getTurnAnchors(retained, mainSessionId) : undefined
+  const assistant = max > 1 ? anchors?.assistant : undefined
+  const trimmed: EventBufferEntry[] = []
+  let remaining = assistant === undefined ? max : max - 1
+  for (let i = retained.length - 1; i >= 0; i--) {
+    if (anchors?.pinned.has(i) || i === assistant) {
+      trimmed.push(retained[i]!)
+    } else if (remaining > 0) {
+      trimmed.push(retained[i]!)
+      remaining--
+    }
+  }
+  return trimmed.reverse()
+}
+
+// Keep one witness per kind of evidence, not every update to those parts.
+// Index evidence once so a turn with many internal messages is still linear.
+function getTurnAnchors(events: EventBufferEntry[], sessionId: string): { pinned: Set<number>; assistant?: number } {
+  type UserAnchor = {
+    first: number
+    latest: number
+    createdAt: number
+    evidence: Partial<Record<UserPartEvidence, number>>
+  }
+  const users = new Map<string, UserAnchor>()
+  const pinned = new Set<number>()
+  let lifecycle: number | undefined
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!.event
+    if ((event.type === 'idle' || event.type === 'status') && event.sessionId === sessionId) {
+      lifecycle = i
+    } else if (event.type === 'message' && event.message.sessionId === sessionId && event.message.role === 'user') {
+      const { id, createdAt } = event.message
+      const user = users.get(id)
+      if (!user) users.set(id, { first: i, latest: i, createdAt, evidence: {} })
+      else if (createdAt >= user.createdAt) {
+        user.latest = i
+        user.createdAt = createdAt
+      }
+    }
+  }
+  if (lifecycle !== undefined) pinned.add(lifecycle)
+  if (users.size === 0) return { pinned }
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!.event
+    if (event.type !== 'part' || event.part.sessionId !== sessionId) continue
+    const user = users.get(event.part.messageId)
+    if (!user) continue
+    const kind = getUserPartEvidence(event.part)
+    if (kind) user.evidence[kind] ??= i
+  }
+
+  const isInternal = ({ evidence }: UserAnchor) =>
+    evidence.internal !== undefined || (evidence.ignored !== undefined && evidence.input === undefined)
+  const isNewer = (user: UserAnchor, other: UserAnchor | undefined) =>
+    !other || user.createdAt > other.createdAt || (user.createdAt === other.createdAt && user.latest > other.latest)
+  let anchor: UserAnchor | undefined
+  let previous: UserAnchor | undefined
+  for (const user of users.values()) {
+    if (isInternal(user)) continue
+    if (isNewer(user, anchor)) {
+      previous = anchor
+      anchor = user
+    } else if (isNewer(user, previous)) {
+      previous = user
+    }
+  }
+  // The backend can emit a user message before emitting its internal marker.
+  // Until the new prompt has input evidence, don't lose the preceding anchor.
+  const fallback = anchor?.evidence.input === undefined ? previous : undefined
+  const start = (fallback ?? anchor)?.first ?? -1
+  const turnParents = new Set<string>()
+  for (const [id, user] of users) {
+    if (user === anchor || (anchor && user.first > anchor.first && isInternal(user))) turnParents.add(id)
+    if (user !== anchor && user !== fallback && !(user.first > start && isInternal(user))) continue
+    pinned.add(user.first)
+    pinned.add(user.latest)
+    const evidence = user.evidence.internal ?? user.evidence.input ?? user.evidence.ignored
+    if (evidence !== undefined) pinned.add(evidence)
+  }
+  // A single reply can itself emit more parts than fit in the buffer. Reserve
+  // one ordinary slot for its message so later parts can still be attributed.
+  if (turnParents.size > 0) {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]!.event
+      if (event.type !== 'message') continue
+      const msg = event.message
+      if (msg.sessionId === sessionId && msg.role === 'assistant' && isUserFacingAssistantMessage(msg)
+        && msg.parentId && turnParents.has(msg.parentId)) return { pinned, assistant: i }
+    }
+  }
+  return { pinned }
 }
 
 // Child sessions of the main thread: child_session_started/finished events

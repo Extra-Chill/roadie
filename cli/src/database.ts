@@ -1220,37 +1220,28 @@ export async function releasePersonWelcome(personKey: string): Promise<void> {
   await db.delete(schema.person_welcomes).where(orm.eq(schema.person_welcomes.person_key, personKey))
 }
 
-export async function appendSessionEventsSinceLastTimestamp({ sessionId, events }: { sessionId: string; events: Array<typeof schema.session_events.$inferInsert> }) {
-  if (events.length === 0) return 0
+// The runtime has already trimmed this snapshot. Reconcile its immutable
+// events by key instead of pruning by age or rewriting the retained history.
+export async function saveSessionEventSnapshot({ sessionId, events }: { sessionId: string; events: Array<typeof schema.session_events.$inferInsert> }) {
   const db = await getDb()
-  const sortedEvents = [...events].sort((a, b) => {
-    if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp
-    return a.event_index - b.event_index
-  })
-  const latestPersisted = await db.query.session_events.findFirst({
+  const existing = await db.query.session_events.findMany({
     where: { session_id: sessionId },
-    orderBy: { timestamp: 'desc', event_index: 'desc', id: 'desc' },
-    columns: { timestamp: true, event_index: true },
+    columns: { id: true, timestamp: true, event_index: true },
   })
-  const eventsToInsert = sortedEvents.filter((event) => {
-    if (!latestPersisted) return true
-    if (event.timestamp > latestPersisted.timestamp) return true
-    if (event.timestamp < latestPersisted.timestamp) return false
-    return event.event_index > latestPersisted.event_index
-  })
-  if (eventsToInsert.length === 0) return 0
-  await db.insert(schema.session_events).values(eventsToInsert)
-  const staleRows = await db.query.session_events.findMany({
-    where: { session_id: sessionId },
-    orderBy: { timestamp: 'desc', event_index: 'desc', id: 'desc' },
-    limit: 1_000_000,
-    offset: 1000,
-    columns: { id: true },
-  })
-  if (staleRows.length > 0) {
-    await db.delete(schema.session_events).where(orm.inArray(schema.session_events.id, staleRows.map((row) => row.id)))
+  const key = (event: { timestamp: number; event_index: number }) => `${event.timestamp}:${event.event_index}`
+  const existingByKey = new Map(existing.map((row) => [key(row), row.id]))
+  const added = events.filter((event) => !existingByKey.delete(key(event)))
+  const stale = [...existingByKey.values()]
+  const writes = []
+  // Batch updates atomically, with individual statements below SQLite's bind limit.
+  for (let start = 0; start < stale.length; start += 100) {
+    writes.push(db.delete(schema.session_events).where(orm.inArray(schema.session_events.id, stale.slice(start, start + 100))))
   }
-  return eventsToInsert.length
+  for (let start = 0; start < added.length; start += 100) {
+    writes.push(db.insert(schema.session_events).values(added.slice(start, start + 100)))
+  }
+  const [first, ...rest] = writes
+  if (first) await db.batch([first, ...rest])
 }
 
 export async function getSessionEventSnapshot({ sessionId }: { sessionId: string }): Promise<SessionEvent[]> {
@@ -1258,7 +1249,6 @@ export async function getSessionEventSnapshot({ sessionId }: { sessionId: string
   return db.query.session_events.findMany({
     where: { session_id: sessionId },
     orderBy: { timestamp: 'asc', event_index: 'asc', id: 'asc' },
-    limit: 1000,
   })
 }
 

@@ -10,7 +10,7 @@ import { closeDb, getDb } from './db.js'
 import * as orm from 'drizzle-orm'
 import * as schema from './schema.js'
 import {
-  appendSessionEventsSinceLastTimestamp,
+  saveSessionEventSnapshot,
   deletePendingActionButtons,
   deletePendingActionButtonsForThread,
   getPendingActionButtons,
@@ -797,7 +797,7 @@ describe('getDb', () => {
     await db.delete(schema.session_agents).where(orm.inArray(schema.session_agents.session_id, [sourceSessionId, targetSessionId]))
   })
 
-  test('session event persistence uses (timestamp, event_index) ordering for deterministic same-ms replay', async () => {
+  test('session snapshots replace stale events and preserve same-ms replay order', async () => {
     const db = await getDb()
     const threadId = 'test-session-events-thread'
     const sessionId = 'test-session-events-session'
@@ -809,7 +809,7 @@ describe('getDb', () => {
 
     const baseTimestamp = 1_700_000_000_000
 
-    const inserted1 = await appendSessionEventsSinceLastTimestamp({
+    await saveSessionEventSnapshot({
       sessionId,
       events: [
         {
@@ -836,7 +836,7 @@ describe('getDb', () => {
       ],
     })
 
-    const inserted2 = await appendSessionEventsSinceLastTimestamp({
+    await saveSessionEventSnapshot({
       sessionId,
       events: [
         {
@@ -845,13 +845,6 @@ describe('getDb', () => {
           timestamp: baseTimestamp,
           event_index: 0,
           event_json: JSON.stringify({ id: 'e0' }),
-        },
-        {
-          session_id: sessionId,
-          thread_id: threadId,
-          timestamp: baseTimestamp,
-          event_index: 1,
-          event_json: JSON.stringify({ id: 'e1' }),
         },
         {
           session_id: sessionId,
@@ -876,18 +869,7 @@ describe('getDb', () => {
       return parsed.id
     })
 
-    expect({ inserted1, inserted2, orderedIds }).toMatchInlineSnapshot(`
-      {
-        "inserted1": 3,
-        "inserted2": 1,
-        "orderedIds": [
-          "e0",
-          "e1",
-          "e2",
-          "e3",
-        ],
-      }
-    `)
+    expect(orderedIds).toEqual(['e0', 'e2', 'e3'])
 
     await db.delete(schema.session_events).where(orm.eq(schema.session_events.session_id, sessionId))
     await db.delete(schema.thread_sessions).where(orm.eq(schema.thread_sessions.thread_id, threadId))
