@@ -1,7 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createLogger, LogPrefix } from '../logger.js'
-import { getCurrentVersion } from '../upgrade.js'
 import { CODEX_RESPONSES_BASE_URL } from './adapters/openai-codex-oauth.js'
 import { latestCapacity, planResetAt } from './capacity.js'
 import { inputModalities, parseModelFields, record, supported, type ModelFields } from './model-fields.js'
@@ -11,7 +10,6 @@ import { accountServesProvider, CODEX_POOL_PROVIDER, isCoolingDown, parseRotatio
 import { atomicWriteFileSync, getPoolDir, isValidPoolId, needsRelogin, readPoolAccounts, readPoolRotationRecords, readPoolState, type PoolRotations } from './store.js'
 import type { PoolFetch } from './pool-routing.js'
 
-declare const __ROADIE_VERSION__: string | undefined
 const logger = createLogger(LogPrefix.CREDENTIALS)
 const warned = new Set<string>()
 const LOOKUP_TIMEOUT_MS = 1500
@@ -21,8 +19,9 @@ type ModelMap = Record<string, ModelFields>
 
 function endpoint(provider: Provider): string {
   if (provider === 'anthropic') return 'https://api.anthropic.com/v1/models?limit=1000'
-  const version = typeof __ROADIE_VERSION__ === 'string' ? __ROADIE_VERSION__ : getCurrentVersion()
-  return `${CODEX_RESPONSES_BASE_URL}/models?client_version=${encodeURIComponent(version)}`
+  // A Codex CLI version, not Roadie's: the endpoint leaves out every model
+  // that needs a newer CLI. Ask above any real release to get the full list.
+  return `${CODEX_RESPONSES_BASE_URL}/models?client_version=99.0.0`
 }
 
 function providerModels(provider: Provider, value: unknown): ModelMap | undefined {

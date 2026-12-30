@@ -41,6 +41,11 @@ beforeEach(async () => {
       }
       res.end(JSON.stringify({ data: [{ id: opus, max_input_tokens: 1_000_000, max_tokens: 128_000, capabilities: { image_input: { supported: true }, thinking: { supported: true, types: { adaptive: { supported: true } } } } }] }))
     } else if (req.url?.startsWith('/backend-api/codex/models?client_version=')) {
+      // Like the real endpoint, hide models that need a newer Codex CLI than the caller claims.
+      if (Number.parseInt(req.url.split('=')[1]!) < 1) {
+        res.end(JSON.stringify({ models: [{ slug: 'older', context_window: 272_000 }] }))
+        return
+      }
       res.end(JSON.stringify({ models: [{ slug: codex, context_window: 272_000, max_context_window: 2_000_000, input_modalities: ['text'], supported_reasoning_levels: [{ effort: 'low' }] }] }))
     } else if (req.url === '/api.json') {
       res.end(JSON.stringify({ openai: { models: { [codex]: { limit: { context: 999_000, output: 48_000 }, reasoning: false, modalities: { input: ['text', 'image'] } } } } }))
