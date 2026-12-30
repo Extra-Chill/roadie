@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.115.0] - 2026-12-30
+
+### Added
+- bundle dependencies into the release
+
 ## [0.114.1] - 2026-12-30
 
 ### Fixed
