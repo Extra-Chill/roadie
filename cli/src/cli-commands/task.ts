@@ -319,9 +319,9 @@ cli
         process.exit(EXIT_NO_RESTART)
       }
 
-      const resolvedUser = hasUser && options.user.trim()
+      const resolvedUser = hasUser && options.user!.trim()
         ? await resolveTaskUser({
-            user: options.user,
+            user: options.user!,
             channelId: task.channel_id,
           })
         : undefined
@@ -356,7 +356,7 @@ cli
       const payloadWithUser = hasUser
         ? applyScheduledTaskUserEdit({
             payload: updatedPayload,
-            userOption: options.user,
+            userOption: options.user!,
             resolvedUser,
           })
         : updatedPayload

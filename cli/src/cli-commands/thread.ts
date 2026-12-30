@@ -43,6 +43,7 @@ cli
           'Channel ID is required. Use --channel <channelId>. Find remote channels with `roadie project list --all --json`.',
         )
         process.exit(EXIT_NO_RESTART)
+        return
       }
 
       // Agent tool shells hold a per-session token, not database credentials;

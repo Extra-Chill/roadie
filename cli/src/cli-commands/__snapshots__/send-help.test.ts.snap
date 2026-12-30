@@ -3,10 +3,8 @@
 exports[`send help and removed options > help describes cross-thread messaging, not delegation 1`] = `
 "roadie
 
-
 Usage:
   $ roadie send
-
 
 Options:
   --platform <name>             Chat platform for sends without a thread namespace. Defaults to ROADIE_PLATFORM
@@ -31,7 +29,6 @@ Options:
   --wait                        Wait for session to complete, then print session text to stdout
   --source-session <sessionId>  Sending session. Set by the running bot for agent-shell sends; the target thread sees where the prompt came from
   -h, --help                    Display this message
-
 
 Description:
   Message or create other threads. Default creates a thread; use --thread/--session to message an existing thread. For in-thread parallel work, use the agent runtime's subagent tool.
