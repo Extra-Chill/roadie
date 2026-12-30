@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.3] - 2026-12-30
+
+### Fixed
+- name an unsaved session after its conversation
+
 ## [0.113.2] - 2026-12-30
 
 ### Fixed
