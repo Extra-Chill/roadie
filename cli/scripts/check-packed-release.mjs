@@ -2,6 +2,7 @@
 // test inputs come from the checkout; every Roadie import is from the install.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -37,3 +38,32 @@ assert.equal(await spawnRoadieSend(['send', '--help'], (event) => {
   if ('data' in event) output += event.data
 }, { HOME: process.cwd(), ROADIE_DATA_DIR: process.cwd(), ROADIE_PLUGINS: '' }), 0, output)
 assert.match(output, /roadie send/i)
+
+// A process that outlives an upgrade keeps serving models after npm has
+// replaced its files. Runs last: it moves the installed files away.
+const { addPoolAccount, setPoolRotation } = await load('credentials/store')
+const { startMessagesProxy } = await load('credentials/messages-proxy')
+const dataDir = path.resolve('pool-data')
+const upstream = http.createServer((req, res) => {
+  res.setHeader('content-type', 'text/event-stream')
+  res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'still serving' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
+})
+await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+const account = await addPoolAccount({ dataDir, poolId: 'shared', provider: 'probe', key: 'probe-key', baseURL: `http://127.0.0.1:${upstream.address().port}/v1` })
+assert(!(account instanceof Error), String(account))
+assert.equal(await setPoolRotation({ dataDir, poolId: 'shared', name: 'probe', entries: ['probe/model'] }), true)
+const proxy = await startMessagesProxy({ dataDir, resolvePools: async () => 'shared', catalog: {} })
+const key = proxy.issueKey(() => 'probe-session')
+fs.renameSync(path.join(root, 'dist'), path.join(root, 'dist-replaced'))
+try {
+  const response = await fetch(`${proxy.baseUrl.replace(/\/v1$/, '')}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-roadie-key': key },
+    body: JSON.stringify({ model: 'probe', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'Hello' }] }),
+  })
+  assert.match(await response.text(), /still serving/)
+} finally {
+  fs.renameSync(path.join(root, 'dist-replaced'), path.join(root, 'dist'))
+}
+await proxy.close()
+upstream.close()
