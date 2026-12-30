@@ -160,6 +160,9 @@ export function conversationFileName(conversation: string): string {
   return `${encoded.length <= 200 ? encoded : crypto.createHash('sha256').update(conversation).digest('hex')}.jsonl`
 }
 
+/** The session IDs Pi accepts; a conversation ID can also have `:`, or `.`, `_` or `-` at its ends. */
+const SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/
+
 function fileStamp(file: string): string | null {
   try {
     const stat = fs.statSync(file)
@@ -272,7 +275,9 @@ export class SessionHost {
     if (conversation.session && conversation.ephemeral !== ephemeral) this.dropSession(conversation)
     conversation.ephemeral = ephemeral
     if (ephemeral) {
-      conversation.session ??= await this.openSession(conversation, this.sdk.SessionManager.inMemory(this.options.cwd))
+      // It has no file to name it, so extensions find the turn's conversation by its session ID.
+      const id = SESSION_ID.test(conversation.id) ? { id: conversation.id } : undefined
+      conversation.session ??= await this.openSession(conversation, this.sdk.SessionManager.inMemory(this.options.cwd, id))
       return conversation.session
     }
     if (conversation.session && fileStamp(conversation.file) !== conversation.fileStamp) {
