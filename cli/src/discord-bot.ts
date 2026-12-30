@@ -134,8 +134,12 @@ export type { ChannelWithTags } from './channel-management.js'
 import {
   ChannelType,
   Client,
+  DiscordAPIError,
+  DiscordjsError,
+  DiscordjsErrorCodes,
   Events,
   RESTEvents,
+  RESTJSONErrorCodes,
   GatewayIntentBits,
   Partials,
   ThreadAutoArchiveDuration,
@@ -684,17 +688,7 @@ export async function startDiscordBot({
         recordDiscordParticipant(message.channel.id, { id: cliInjectedUserId, names: [promptMarker.username] })
       }
 
-      // Allow CLI-injected prompts from this bot even without the access role.
-      // Other bots still need permission so multi-agent orchestration stays opt-in.
-      const isInjectedSelfBotMessage =
-        isCliInjectedPrompt && author?.id === discordClient.user?.id
-
-      if (author?.bot && !isInjectedSelfBotMessage) {
-        const member = speakerMember ?? (await resolveGuildMessageMember(message))
-        if (!hasRoadieBotPermission(member, message.guild)) {
-          return
-        }
-      }
+      const isPeerBot = author.bot && !isSelfBotMessage
 
       if (message.partial) {
         discordLogger.log(`Fetching partial message ${message.id}`)
@@ -756,9 +750,11 @@ export async function startDiscordBot({
       }
       const botId = discordClient.user?.id
       if (!botId) return
-      const direction = spoken || isCliInjectedPrompt
-        ? { mentionsBot: Boolean(spoken), repliesToBot: false, directedElsewhere: false }
+      const { explicitlyMentionsBot, ...direction } = spoken || isCliInjectedPrompt
+        ? { mentionsBot: Boolean(spoken), explicitlyMentionsBot: false, repliesToBot: false, directedElsewhere: false }
         : await discordMessageDirection(message, botId)
+      // A reply reference alone must not start a peer turn, even in always mode.
+      if (isPeerBot && (!message.guild || !explicitlyMentionsBot)) return
       const { directedElsewhere, mentionsBot: botMentioned } = direction
       const localPolicy = resolveChannelPolicy(channel.id)
       const parentId = channel.isThread() ? channel.parentId ?? channel.id : channel.id
@@ -779,9 +775,6 @@ export async function startDiscordBot({
       const sharedTurn = order.length > 1 && position >= 0 && !isCliInjectedPrompt && !spoken && !backfill &&
         (policy?.respond === undefined || policy.respond === 'always') && provided?.policy !== 'judge' &&
         !content.startsWith('!')
-      // Peer output is already carried as turn context; don't start a second
-      // chain from it unless the peer explicitly addresses this bot.
-      if (position >= 0 && author.bot && !isCliInjectedPrompt && order.includes(author.id) && !botMentioned) return
       const earlierReplies = async (lookup: () => Promise<Parameters<typeof readDiscordTurns>[0]>) => {
         if (!sharedTurn || position === 0) return []
         let earlier = order.slice(0, position)
@@ -850,6 +843,7 @@ export async function startDiscordBot({
       if (!isCliInjectedPrompt && message.guild) {
         const member = speakerMember ?? (await resolveGuildMessageMember(message))
         if (!member) {
+          if (isPeerBot) voiceLogger.log(`[IGNORED] Peer bot ${author.id}: guild membership could not be resolved`)
           return
         }
 
@@ -879,6 +873,10 @@ export async function startDiscordBot({
         }
 
         if (hasNoRoadieRole(member)) {
+          if (isPeerBot) {
+            voiceLogger.log(`[IGNORED] Peer bot ${author.id}: blocked by a Discord role`)
+            return
+          }
           if (explicitIntake) return
           await message.reply({
             content: 'You have a role that blocks access to this bot. Ask a server admin to remove the blocking role.',
@@ -888,6 +886,11 @@ export async function startDiscordBot({
         }
 
         if (!hasRoadieBotPermission(member, message.guild)) {
+          if (isPeerBot) {
+            const reason = person?.lookupFailed ? 'identity lookup failed' : 'not linked or not authorized for sessions'
+            voiceLogger.log(`[IGNORED] Peer bot ${author.id}: ${reason}`)
+            return
+          }
           if (explicitIntake) return
           // Self-serve identity linking (#292): a denied human (not a lookup
           // failure) gets a private Link prompt when the host offers a
@@ -914,8 +917,7 @@ export async function startDiscordBot({
       }
 
       // First contact with an admitted person: one private welcome (DM).
-      // Bots never reach here; CLI-asserted actors are excluded.
-      if (!isCliInjectedPrompt && message.guild) {
+      if (!author.bot && !isCliInjectedPrompt && message.guild) {
         void welcomeDiscordUser({
           user: author,
           displayName: speakerMember?.displayName || author.displayName,
@@ -1370,37 +1372,43 @@ export async function startDiscordBot({
         // that thread instead of racing to create a second one.
         const findThread = async () => (await channel.threads.fetch(message.id).catch(() => null)) ?? undefined
         const replies = await earlierReplies(findThread)
-        let reusedThread = sharedTurn ? await findThread() : undefined
+        let reusedThread = await findThread()
         const thread = reusedThread ?? await message.startThread({
           name: threadName.slice(0, 80),
           autoArchiveDuration: ThreadAutoArchiveDuration.OneDay,
           reason: 'Start Claude session',
         }).catch(async (error: unknown) => {
-          const raced = sharedTurn && await findThread()
+          const alreadyExists =
+            (error instanceof DiscordAPIError && error.code === RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage) ||
+            (error instanceof DiscordjsError && error.code === DiscordjsErrorCodes.MessageExistingThread)
+          if (!alreadyExists) throw error
+          const raced = await findThread()
           if (!raced) throw error
           reusedThread = raced
           return raced
         })
 
-        if (!reusedThread) {
+        if (reusedThread) {
+          await thread.join()
+          discordLogger.log(`Joined thread "${thread.name}" (${thread.id})`)
+        } else {
           // Make the paired forward visible before model output, and add the
           // author to the thread so it appears in their sidebar.
           if (forwarded) await postForwardedSnapshot(thread, forwarded)
           await thread.members.add(author.id)
+          discordLogger.log(`Created thread "${thread.name}" (${thread.id})`)
+          emitThreadCreated({
+            platform: 'discord',
+            channelId: channel.id,
+            channelName: channel.name,
+            channelKind: 'channel',
+            server: { id: channel.guild.id, name: channel.guild.name },
+            threadId: thread.id,
+            title: thread.name,
+            createdBy: { id: author.id, displayName: speakerMember?.displayName || author.displayName },
+            createdAt: thread.createdTimestamp,
+          })
         }
-
-        discordLogger.log(`Created thread "${thread.name}" (${thread.id})`)
-        emitThreadCreated({
-          platform: 'discord',
-          channelId: channel.id,
-          channelName: channel.name,
-          channelKind: 'channel',
-          server: { id: channel.guild.id, name: channel.guild.name },
-          threadId: thread.id,
-          title: thread.name,
-          createdBy: { id: author.id, displayName: speakerMember?.displayName || author.displayName },
-          createdAt: thread.createdTimestamp,
-        })
 
         // Create runtime immediately so follow-up messages queue naturally
         // via the preprocess chain instead of being rejected with "please wait".

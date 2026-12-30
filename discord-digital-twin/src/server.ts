@@ -1065,7 +1065,8 @@ export function createServer({
             { status: 400, headers: { 'Content-Type': 'application/json' } },
           )
         }
-        const threadId = generateSnowflake()
+        // Discord uses the starter message's snowflake for message threads.
+        const threadId = message.id
         await prisma.channel.create({
           data: {
             id: threadId,
@@ -1110,17 +1111,15 @@ export function createServer({
             { status: 404, headers: { 'Content-Type': 'application/json' } },
           )
         }
+        const userId = params.user_id === '@me' ? botUserId : params.user_id
         const existing = await prisma.threadMember.findUnique({
           where: {
-            channelId_userId: {
-              channelId: params.channel_id,
-              userId: params.user_id,
-            },
+            channelId_userId: { channelId: params.channel_id, userId },
           },
         })
         if (!existing) {
           await prisma.threadMember.create({
-            data: { channelId: params.channel_id, userId: params.user_id },
+            data: { channelId: params.channel_id, userId },
           })
           await prisma.channel.update({
             where: { id: params.channel_id },
@@ -1128,10 +1127,7 @@ export function createServer({
           })
           const threadMember = await prisma.threadMember.findUniqueOrThrow({
             where: {
-              channelId_userId: {
-                channelId: params.channel_id,
-                userId: params.user_id,
-              },
+              channelId_userId: { channelId: params.channel_id, userId },
             },
           })
           gateway.broadcast(GatewayDispatchEvents.ThreadMembersUpdate, {

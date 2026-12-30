@@ -8,18 +8,18 @@
 import { MessageReferenceType, type Message } from 'discord.js'
 
 export async function discordMessageDirection(message: Message, botId: string) {
-  const self = message.mentions.parsedUsers.has(botId) ||
+  const explicitlyMentionsBot = message.mentions.parsedUsers.has(botId) ||
     message.mentions.has(botId, { ignoreEveryone: true, ignoreRepliedUser: true })
   // A silent reply may not put the referenced user in the mentions payload.
   const replied = message.mentions.repliedUser ?? (message.reference?.type === MessageReferenceType.Default && message.reference.messageId
     ? (await message.fetchReference().catch(() => undefined))?.author : undefined)
-  const directedElsewhere = !self && (
+  const directedElsewhere = !explicitlyMentionsBot && (
     message.mentions.parsedUsers.some((user) => user.id !== botId) ||
     message.mentions.roles.some((role) => role.members.some((member) => member.id !== botId)) ||
     Boolean(replied?.bot && replied.id !== botId)
   )
   const repliesToBot = replied?.id === botId
-  return { mentionsBot: self || (repliesToBot && !directedElsewhere), repliesToBot, directedElsewhere }
+  return { mentionsBot: explicitlyMentionsBot || (repliesToBot && !directedElsewhere), explicitlyMentionsBot, repliesToBot, directedElsewhere }
 }
 
 export type MentionResolver = (name: string) => string | undefined
