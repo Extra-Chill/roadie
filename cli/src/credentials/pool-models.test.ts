@@ -21,6 +21,7 @@ let key: string
 let outage: boolean
 let calls: Array<{ url: string; headers: http.IncomingHttpHeaders }>
 let codexEfforts: unknown[]
+let codexListDelay: number
 let refreshSeen: () => void
 const poolId = SHARED_POOL_ID
 const opus = 'claude-opus-5-6'
@@ -31,6 +32,7 @@ beforeEach(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-pool-models-'))
   calls = []
   codexEfforts = []
+  codexListDelay = 0
   outage = false
   refreshSeen = () => {}
   upstream = http.createServer(async (req, res) => {
@@ -43,6 +45,7 @@ beforeEach(async () => {
       }
       res.end(JSON.stringify({ data: [{ id: opus, max_input_tokens: 1_000_000, max_tokens: 128_000, capabilities: { image_input: { supported: true }, thinking: { supported: true, types: { adaptive: { supported: true } } } } }] }))
     } else if (req.url?.startsWith('/backend-api/codex/models?client_version=')) {
+      if (codexListDelay) await new Promise((resolve) => setTimeout(resolve, codexListDelay))
       // Like the real endpoint, hide models that need a newer Codex CLI than the caller claims.
       if (Number.parseInt(req.url.split('=')[1]!) < 1) {
         res.end(JSON.stringify({ models: [{ slug: 'older', context_window: 272_000 }] }))
@@ -166,6 +169,16 @@ test('the pool sends the lowest advertised Codex effort only when thinking is of
   expect(codexEfforts).toEqual(['low', 'low', 'medium'])
   expect(statuses).toEqual([200, 200, 200])
 })
+
+test('a slow model list does not hold up startup and is used once it arrives', async () => {
+  await addCodexAccount()
+  expect(await setPoolRotation({ dataDir, poolId, name: 'chatgpt', entries: [`openai/${codex}`] })).toBe(true)
+  codexListDelay = 2_500
+  const url = await startHost()
+  const contextWindow = async () => (await remoteModels(url)).catalog.models?.chatgpt?.contextWindow
+  expect(await contextWindow()).toBe(999_000) // models.dev, until ChatGPT answers
+  await expect.poll(contextWindow, { timeout: 5_000 }).toBe(272_000)
+}, 15_000)
 
 test('when a provider refresh fails, a restarted host still serves the last good answer', async () => {
   await startHost()

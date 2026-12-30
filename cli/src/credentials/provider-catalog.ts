@@ -19,6 +19,9 @@ import { inputModalities, parseModelFields, record, type ModelFields } from './m
 
 export const MODELS_DEV_API_URL = 'https://models.dev/api.json'
 
+/** Lookups run in the background, so a slow provider gets time to answer. */
+export const METADATA_LOOKUP_TIMEOUT_MS = 15_000
+
 export type CatalogFetch = PoolFetch
 
 /** One models.dev provider entry, reduced to routing and model metadata. */
@@ -107,7 +110,7 @@ async function fetchCatalog({
   dataDir: string
   fetchImpl: CatalogFetch
 }): Promise<ModelsDevCatalog | Error> {
-  const response = await fetchImpl(MODELS_DEV_API_URL, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(1500) }).catch(
+  const response = await fetchImpl(MODELS_DEV_API_URL, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(METADATA_LOOKUP_TIMEOUT_MS) }).catch(
     (cause: unknown) =>
       new Error(`Failed to fetch ${MODELS_DEV_API_URL}`, { cause }),
   )
