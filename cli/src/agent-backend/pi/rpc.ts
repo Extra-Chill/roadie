@@ -6,6 +6,8 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as errore from 'errore'
+import fs from 'node:fs'
+import path from 'node:path'
 import { childProcesses } from '../../child-process-lifecycle.js'
 import { createLogger } from '../../logger.js'
 
@@ -49,6 +51,41 @@ function envProcessLimit(): number | undefined {
 
 let processLimit: number | undefined
 const liveProcesses = new Set<PiProcess>()
+let slotsDir: string | undefined
+
+/** Share the cap with a previous generation while it drains. */
+export function sharePiProcessLimit(dataDir: string): void {
+  slotsDir = path.join(dataDir, 'pi-process-slots')
+  fs.mkdirSync(slotsDir, { recursive: true, mode: 0o700 })
+}
+
+function claimSlot(limit: number): (() => void) | undefined {
+  if (!slotsDir) return () => {}
+  const owner = String(process.pid)
+  for (let slot = 0; slot < limit; slot++) {
+    const file = path.join(slotsDir, String(slot))
+    try { fs.symlinkSync(owner, file) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue
+      throw error
+    }
+    return () => fs.rmSync(file, { force: true })
+  }
+}
+
+/** Called before accepting work. The crash guard handles slots on process death. */
+export function clearStalePiSlots(dataDir: string): void {
+  const dir = path.join(dataDir, 'pi-process-slots')
+  if (!fs.existsSync(dir)) return
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name)
+    try {
+      const owner = Number(fs.readlinkSync(file))
+      if (owner > 1) process.kill(owner, 0)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') fs.rmSync(file, { force: true })
+    }
+  }
+}
 
 /** The cap in force: setPiProcessLimit(), else ROADIE_PI_MAX_PROCESSES, else the default. */
 export function piProcessLimit(): number {
@@ -105,16 +142,17 @@ export class PiProcess {
    */
   static spawn(options: PiProcessOptions): PiProcess | PiProcessLimitError {
     const limit = piProcessLimit()
-    if (liveProcesses.size >= limit) {
+    const release = liveProcesses.size < limit ? claimSlot(limit) : undefined
+    if (!release) {
       logger.warn(`Refusing to start pi: ${liveProcesses.size} Pi processes already running (limit ${limit}, ROADIE_PI_MAX_PROCESSES)`)
       return new PiProcessLimitError({
         detail: `Too many Pi processes running (${liveProcesses.size}, limit ${limit}); not starting another. Raise ROADIE_PI_MAX_PROCESSES if this is expected.`,
       })
     }
-    return new PiProcess(options)
+    try { return new PiProcess(options, release) } catch (error) { release(); throw error }
   }
 
-  private constructor(options: PiProcessOptions) {
+  private constructor(options: PiProcessOptions, release: () => void) {
     this.child = childProcesses.track(spawn(options.bin, ['--mode', 'rpc', ...options.args], {
       ...PROCESS_GROUP_SPAWN_OPTIONS,
       cwd: options.cwd,
@@ -141,6 +179,7 @@ export class PiProcess {
       if (this.exited) return
       this.exited = true
       liveProcesses.delete(this)
+      release()
       const reason = why ?? `pi exited with code ${code}${this.stderrTail ? `: ${this.stderrTail.trim().slice(-500)}` : ''}`
       for (const resolve of this.pending.values()) {
         resolve({ type: 'response', command: 'unknown', success: false, error: reason })

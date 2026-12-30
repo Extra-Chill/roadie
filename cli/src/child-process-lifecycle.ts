@@ -5,6 +5,7 @@ import { processGroupAlive, signalProcessGroup, terminateProcessGroup } from './
 export class ChildProcessLifecycle {
   private groups = new Set<number>()
   private stopping = false
+  onGroupsChanged?: (groups: number[]) => void
 
   track<T extends ChildProcess>(child: T): T {
     if (!child.pid) return child
@@ -14,8 +15,10 @@ export class ChildProcessLifecycle {
       if (!processGroupAlive(group)) this.groups.delete(group)
     }
     this.groups.add(pid)
+    this.onGroupsChanged?.([...this.groups])
     child.once('close', () => {
       if (!processGroupAlive(pid)) this.groups.delete(pid)
+      this.onGroupsChanged?.([...this.groups])
     })
     // A cleanup callback may race shutdown and launch another command.
     if (this.stopping) signalProcessGroup(pid, 'SIGKILL')
@@ -48,6 +51,7 @@ export class ChildProcessLifecycle {
     } catch {
       // Minimal hosts without ps still get cleanup of explicitly owned groups.
     }
+    this.onGroupsChanged?.([...this.groups])
   }
 
   forceStop(): void {

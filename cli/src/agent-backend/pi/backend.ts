@@ -107,6 +107,7 @@ import { getThreadIdBySessionId } from '../../database.js'
 import { PI_KEY_ENV } from './pool.js'
 import { getCurrentVersion } from '../../upgrade.js'
 import { createLogger } from '../../logger.js'
+import type { AgentContext, BotCall, ToolSchema } from '../agent-wire.js'
 
 const logger = createLogger('PI')
 
@@ -281,7 +282,7 @@ type RunningSession = {
   /** What `agentToolsFile` holds; unset while it is empty. */
   agentToolsJson?: string
   /** Plugin tools of the executing run, with the speaker they run for. */
-  turnTools?: TurnAgentTools
+  turnTools?: { request: AgentToolRequest; schemas: ToolSchema[]; local?: TurnAgentTools }
   process: PiProcess
   translator: PiEventTranslator
   title: string
@@ -453,6 +454,24 @@ export class PiBackendProvider implements AgentBackendProvider {
   readonly id = 'pi'
   readonly enforcesSandbox = true
   private sessions = new Map<string, RunningSession>()
+  private contexts = new Map<string, AgentContext>()
+  connectBot?: (call: BotCall) => Promise<unknown>
+
+  poolFor(sessionId: string): string | undefined {
+    return this.contexts.get(this.sessions.get(sessionId)?.childOf ?? sessionId)?.pool
+  }
+
+  setContext(sessionId: string, context: AgentContext) {
+    this.contexts.set(sessionId, { ...this.contexts.get(sessionId), ...context })
+  }
+
+  liveState() {
+    return {
+      sessions: [...this.sessions.keys()],
+      busy: [...this.sessions.values()].filter(session => session.busy && !session.childOf).map(session => session.id),
+      requests: [...this.pendingPermissions.keys(), ...this.pendingQuestions.keys(), ...this.forms.requestIds()],
+    }
+  }
   /**
    * Pool keys for tool shells, one per session. A Pi process's own key is
    * revoked when the process exits (idle stop, crash), but a tool shell can
@@ -733,9 +752,9 @@ export class PiBackendProvider implements AgentBackendProvider {
     await Promise.all(processes.map((process) => process.kill()))
   }
 
-  private emit(events: AgentEvent[], raw: unknown) {
+  private emit(events: AgentEvent[], raw: unknown, sessionId?: string) {
     if (events.length === 0) return
-    for (const subscriber of this.subscribers) subscriber({ events, raw, backend: this.id })
+    for (const subscriber of this.subscribers) subscriber({ events, raw, backend: this.id, sessionId: sessionId && (this.sessions.get(sessionId)?.childOf ?? sessionId) })
   }
 
   private findSessionFile(sessionId: string): string | undefined {
@@ -893,12 +912,14 @@ export class PiBackendProvider implements AgentBackendProvider {
     this.scheduleIdleStop(session)
     child.onRecord((record) => this.onRecord(session, record))
     child.onExit(() => {
+      this.cancelQuestions(session.id, { permissions: true })
       clearTimeout(session.idleTimer)
       for (const resolve of session.idleWaiters.splice(0)) resolve()
       for (const command of session.sandboxCommands.values()) void finishSandboxCommand({ command })
       session.sandboxCommands.clear()
       if (poolKey) this.options.pool?.revokeKey(poolKey)
       if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
+      if (session.childOf) this.contexts.delete(session.id)
       fs.rmSync(systemFile, { force: true })
       fs.rmSync(mcpFile, { force: true })
       fs.rmSync(shellEnvFile, { force: true })
@@ -909,7 +930,7 @@ export class PiBackendProvider implements AgentBackendProvider {
           { type: 'error', sessionId: session.id, error: { name: 'APIError', message: 'Pi process exited mid-turn' } },
           { type: 'status', sessionId: session.id, status: { state: 'idle' } },
           { type: 'idle', sessionId: session.id },
-        ], { type: 'process_exit' })
+        ], { type: 'process_exit' }, session.childOf ?? session.id)
       }
     })
     return session
@@ -954,7 +975,10 @@ export class PiBackendProvider implements AgentBackendProvider {
    * platform has not cached.
    */
   private async sandboxFor(sessionId: string, directory: string): Promise<SessionSandbox | undefined | Error> {
+    const supplied = this.contexts.get(sessionId)?.sandbox
+    if (supplied !== undefined) return supplied ?? undefined
     if (!isChannelPolicyConfigured() && !this.options.resolveSandbox) return undefined
+    if (this.connectBot) return new Error('The bot did not provide this session’s sandbox policy')
     const ids = await Promise.all([
       getThreadIdBySessionId(sessionId),
       resolveTurnAttribution(sessionId).then((turn) => [turn?.threadId, turn?.channelId] as const),
@@ -1000,6 +1024,10 @@ export class PiBackendProvider implements AgentBackendProvider {
   }
 
   private async postFiles(sessionId: string, files: Array<{ name: string; data: Buffer }>): Promise<void | Error> {
+    if (this.connectBot) {
+      const result = await this.connectBot({ kind: 'files', sessionId, files: files.map(file => ({ name: file.name, data: file.data.toString('base64') })) })
+      return result instanceof Error ? result : undefined
+    }
     const threadId = await getThreadIdBySessionId(sessionId)
     // Imported here: the session runtime imports the backend.
     const { getRuntime } = await import('../../session-handler/runtime-registry.js')
@@ -1029,7 +1057,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       this.touch(session)
       this.options.pool?.endTurn?.(session.id)
     }
-    this.emit(session.translator.translate(record), record)
+    this.emit(session.translator.translate(record), record, session.id)
   }
 
   /** `roadie session editors` reads this log; Pi's edit/write take `path`. */
@@ -1095,7 +1123,7 @@ export class PiBackendProvider implements AgentBackendProvider {
       input: call.input,
       cwd: call.cwd || session.directory,
       sandboxed: Boolean(session.sandbox),
-      sandboxSafe: isAgentToolSandboxSafe(session.turnTools, call.tool),
+      sandboxSafe: session.turnTools?.schemas.some(schema => schema.name === call.tool && schema.sandboxSafe),
     })
     if (decision.action !== 'allow') {
       const rules = [...(this.turnAgentRules.get(session.id) ?? []), ...(session.turnPermissions?.rules ?? this.rulesFor(session.id))]
@@ -1220,9 +1248,16 @@ export class PiBackendProvider implements AgentBackendProvider {
    * which registers them when the prompt starts a run. A prompt without a
    * request (a bare resume) names no speaker.
    */
-  private async prepareAgentTools(session: RunningSession, request?: AgentToolRequest): Promise<TurnAgentTools> {
-    const turn = await resolveAgentTools({ directory: session.directory, ...request, sessionId: session.id })
-    const json = JSON.stringify(agentToolSchemas(turn))
+  private async prepareAgentTools(session: RunningSession, request?: AgentToolRequest): Promise<NonNullable<RunningSession['turnTools']>> {
+    const context = { directory: session.directory, ...request, sessionId: session.id }
+    const local = this.connectBot ? undefined : await resolveAgentTools(context)
+    const inherited = session.childOf ? this.sessions.get(session.childOf)?.turnTools?.schemas : undefined
+    const remote = inherited ?? (this.connectBot && request ? await this.connectBot({ kind: 'schemas', request: context }) : undefined)
+    const schemas: ToolSchema[] = local
+      ? agentToolSchemas(local).map(schema => ({ ...schema, sandboxSafe: isAgentToolSandboxSafe(local, schema.name) }))
+      : Array.isArray(remote) ? remote : []
+    const turn = { request: context, schemas, local }
+    const json = JSON.stringify(schemas)
     if (json !== (session.agentToolsJson ?? '[]')) {
       const temp = `${session.agentToolsFile}.${process.pid}.tmp`
       fs.writeFileSync(temp, json, { mode: 0o600 })
@@ -1242,9 +1277,13 @@ export class PiBackendProvider implements AgentBackendProvider {
       return
     }
     const turn = session.turnTools
-    const result = turn?.tools.has(call.tool)
-      ? await runAgentTool({ turn, name: call.tool, args: call.args })
-      : await runRoadieTool({ name: call.tool, args: call.args, context: { sessionId: session.id, directory: session.directory } })
+    const context = { sessionId: session.id, directory: session.directory }
+    const requestForTool = turn?.schemas.some(schema => schema.name === call.tool) ? turn.request : undefined
+    const result = this.connectBot
+      ? await this.connectBot({ kind: 'tool', name: call.tool, args: call.args, context, request: requestForTool })
+      : requestForTool && turn?.local
+        ? await runAgentTool({ turn: turn.local, name: call.tool, args: call.args })
+        : await runRoadieTool({ name: call.tool, args: call.args, context })
     // Forward structured results intact, including image content for the Pi extension.
     const answer = result instanceof Error
       ? { error: result.message }
@@ -1298,7 +1337,16 @@ export class PiBackendProvider implements AgentBackendProvider {
       respond({ error: `Could not start the subagent session: ${child.message}` })
       return
     }
+    if (pending.cancelled || !session.process.running) {
+      await child.process.kill()
+      return
+    }
     child.childOf = session.id
+    const context = this.contexts.get(session.id)
+    if (context) {
+      this.setContext(child.id, context)
+      await this.writeShellEnv(child.shellEnvFile, child.id)
+    }
     // Children run one level deep: the parent's rules plus a task deny, like
     // delegated task children.
     const childRules = [...(session.turnPermissions?.rules ?? this.rulesFor(session.id)), { permission: 'task', pattern: '*', action: 'deny' as const }]
@@ -1313,6 +1361,10 @@ export class PiBackendProvider implements AgentBackendProvider {
     }
     // The child works for the parent turn's speaker.
     child.turnTools = await this.prepareAgentTools(child, parentRequest)
+    if (pending.cancelled || !session.process.running) {
+      await child.process.kill()
+      return
+    }
     const idle = new Promise<void>((resolve) => child.idleWaiters.push(resolve))
     const accepted = await child.process.request({ type: 'prompt', message: prompt })
     if (accepted instanceof Error) {
@@ -1386,7 +1438,7 @@ export class PiBackendProvider implements AgentBackendProvider {
     env[ROADIE_SESSION_ID_ENV] = sessionId
     const shellKey = this.shellPoolKey(sessionId)
     if (shellKey) env[PI_KEY_ENV] = shellKey
-    const attribution = await resolveTurnAttribution(sessionId).catch(() => undefined)
+    const attribution = this.connectBot ? this.contexts.get(sessionId)?.attribution : await resolveTurnAttribution(sessionId).catch(() => undefined)
     applyTurnAttributionEnv({ env, attribution })
     applyShellEnvTemplates({
       env,
@@ -1598,26 +1650,30 @@ export class PiBackendProvider implements AgentBackendProvider {
       })
   }
 
+  async createSession({ directory, permission, title, channelIds }: Parameters<AgentSessionOperations['create']>[0], supplied?: SessionSandbox | null) {
+    const sandbox = supplied === undefined
+      ? await (this.options.resolveSandbox ?? resolveSessionSandbox)({ channelIds: channelIds ?? [], directory })
+      : supplied ?? undefined
+    if (sandbox instanceof Error) return new AgentRequestError({ detail: sandbox.message })
+    const session = await this.start({ directory, extra: [], sandbox, ...(title && { title }) })
+    if (session instanceof Error) return session
+    if (permission) {
+      this.permissionRules.set(session.id, permission)
+      this.persistSessionState(session.id, { permissionRules: permission })
+    }
+    if (title) {
+      this.titles.set(session.id, title)
+      this.persistSessionState(session.id, { title })
+    }
+    const agentSession = this.toAgentSession(session)
+    this.emit([{ type: 'session.created', session: agentSession }], { type: 'session_created' })
+    return agentSession
+  }
+
   private sessionOperations(): AgentSessionOperations {
     return {
       generateTitle: async (input) => this.generateTitle(input),
-      create: async ({ directory, permission, title, channelIds }) => {
-        const sandbox = await (this.options.resolveSandbox ?? resolveSessionSandbox)({ channelIds: channelIds ?? [], directory })
-        if (sandbox instanceof Error) return new AgentRequestError({ detail: sandbox.message })
-        const session = await this.start({ directory, extra: [], sandbox, ...(title && { title }) })
-        if (session instanceof Error) return session
-        if (permission) {
-          this.permissionRules.set(session.id, permission)
-          this.persistSessionState(session.id, { permissionRules: permission })
-        }
-        if (title) {
-          this.titles.set(session.id, title)
-          this.persistSessionState(session.id, { title })
-        }
-        const agentSession = this.toAgentSession(session)
-        this.emit([{ type: 'session.created', session: agentSession }], { type: 'session_created' })
-        return agentSession
-      },
+      create: (input) => this.createSession(input),
       get: async ({ sessionId }) => {
         const running = this.sessions.get(sessionId)
         if (running) return this.toAgentSession(running)
@@ -1756,6 +1812,7 @@ export class PiBackendProvider implements AgentBackendProvider {
         // Aborting a parent stops its running task children too.
         for (const child of this.sessions.values()) {
           if (child.childOf === sessionId && child.process.running) {
+            this.cancelQuestions(child.id, { permissions: true })
             child.translator.markAborting()
             void child.process.request({ type: 'abort' })
           }
@@ -1836,6 +1893,7 @@ export class PiBackendProvider implements AgentBackendProvider {
         const file = this.findSessionFile(sessionId)
         this.sessions.get(sessionId)?.process.kill()
         this.sessions.delete(sessionId)
+        this.contexts.delete(sessionId)
         this.turnAgentRules.delete(sessionId)
         const shellKey = this.shellPoolKeys.get(sessionId)
         if (shellKey) this.options.pool?.revokeKey(shellKey)

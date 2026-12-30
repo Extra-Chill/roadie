@@ -8,7 +8,7 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import module from 'node:module'
-import net from 'node:net'
+import { claimSocket, listenPrivateSocket } from '../local-socket.js'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createLogger, formatErrorChain, LogPrefix } from '../logger.js'
@@ -155,21 +155,6 @@ export function createSessionHostServer(host: SessionHost): http.Server {
   })
 }
 
-/** Refuse a socket another host still answers on; remove a stale one. */
-async function claimSocket(socket: string): Promise<void | Error> {
-  if (!fs.existsSync(socket)) return
-  const live = await new Promise<boolean>((resolve) => {
-    const probe = net.connect(socket)
-    probe.once('connect', () => {
-      probe.destroy()
-      resolve(true)
-    })
-    probe.once('error', () => resolve(false))
-  })
-  if (live) return new Error(`Another process is listening on ${socket}`)
-  fs.rmSync(socket, { force: true })
-}
-
 /** Set by scripts/build-session-host.ts in the standalone bundle, which has no package.json next to it. */
 declare const __ROADIE_VERSION__: string | undefined
 
@@ -219,14 +204,8 @@ export async function serveSessionHost(options: ServeOptions): Promise<RunningSe
   const claimed = await claimSocket(socket)
   if (claimed instanceof Error) return claimed
   const server = createSessionHostServer(host)
-  // listen() creates the socket file as 0777 & ~umask: umask 177 makes it 0600 from the start.
-  const umask = process.umask(0o177)
-  const listening = await new Promise<void | Error>((resolve) => {
-    server.once('error', (error) => resolve(error))
-    server.listen(socket, () => resolve())
-  }).finally(() => process.umask(umask))
+  const listening = await listenPrivateSocket(server, socket).catch((error: Error) => error)
   if (listening instanceof Error) return listening
-  fs.chmodSync(socket, 0o600)
   logger.log(`Session host (Pi ${installed.version} from ${installed.packageDir}) serving ${socket} for ${realCwd}`)
   return {
     host,

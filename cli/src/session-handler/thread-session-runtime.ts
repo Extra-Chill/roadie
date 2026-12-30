@@ -403,7 +403,7 @@ export class ThreadSessionRuntime {
     // directory are demuxed and dispatched through our action queue.
     registerEventListener(this.threadId, (event) => {
       if (this.disposed) return
-      void this.dispatchAction(async () => {
+      return this.dispatchAction(async () => {
         await this.sentPartIdsBootstrap
         await this.handleEvent(event)
       })
@@ -2199,6 +2199,17 @@ export class ThreadSessionRuntime {
       await this.messageQueue.tryDrainQueue({ showIndicator: true })
       return
     }
+  }
+
+  async restoreRunningTurn(sessionId: string): Promise<void> {
+    await this.dispatchAction(async () => {
+      await this.hydrateSessionEventsFromDatabase({ sessionId })
+      // A replay can begin at a tool result or message end, rather than at the
+      // start of the message. Restore the same part state without reposting it.
+      for (const { event } of this.eventBuffer) {
+        if (event.type === 'part') this.storePart(event.part)
+      }
+    })
   }
 
   /** Send the restart continuation prompt and watch its turn until it replies. */

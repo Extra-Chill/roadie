@@ -68,11 +68,12 @@ export async function runChatPlatforms(
     : startAttachmentRetention(path.join(getDataDir(), 'attachments'))
 
   if (!discord) {
-    const [{ recordInterruptedSessions }, { snapshotBusyRuntimes }, { stopAgentBackend }] =
+    const [{ recordInterruptedSessions }, { snapshotBusyRuntimes }, { disconnectAgentBackend }, { flushDebouncedProcessCallbacks }] =
       await Promise.all([
         import('../service-lifecycle.js'),
         import('../session-handler/runtime-registry.js'),
         import('../agent-backend/registry.js'),
+        import('../debounced-process-flush.js'),
       ])
     let stopping = false
     const stop = () => {
@@ -84,8 +85,9 @@ export async function runChatPlatforms(
       const deadline = setTimeout(() => process.exit(1), 15_000)
       void (async () => {
         await stopSharedTaskRunner()
+        await disconnectAgentBackend()
+        await flushDebouncedProcessCallbacks()
         await stopActiveChatPlatforms()
-        await stopAgentBackend()
         await closeDatabase()
         await stopHranaServer()
         clearTimeout(deadline)

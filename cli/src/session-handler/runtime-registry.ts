@@ -1,9 +1,12 @@
 // Registry of live ThreadSessionRuntime instances, plus the registry-wide
 // operations: restart continuation, restored local queues and disposal.
 
+import { getAgentBackendProvider } from '../agent-backend/registry.js'
+import { resolveTurnAttribution } from '../turn-attribution-env.js'
 import { sendStatusNotice } from '../conversation-actions.js'
 import {
   consumeInterruptedSessions,
+  isRestartContinuationEnabled,
   restartContinuationPrompt,
   type InterruptedSession,
 } from '../service-lifecycle.js'
@@ -18,6 +21,7 @@ import { SILENT_MESSAGE_FLAGS, resolveWorkingDirectory } from '../discord-utils.
 import { asSubtext } from '../message-formatting.js'
 import { getThreadSession, listAllThreadQueueItems } from '../database.js'
 import { ThreadSessionRuntime } from './thread-session-runtime.js'
+import { holdAgentEvents } from './global-event-listener.js'
 import { clearThreadIngress } from './thread-ingress.js'
 import { parseQueuedMessagePayload } from './runtime-helpers.js'
 
@@ -188,9 +192,33 @@ export async function resumeInterruptedSessions({
   consume?: typeof consumeInterruptedSessions
 }): Promise<{ resumed: string[]; notified: string[] }> {
   const { resume, stale } = consume()
+  const release = holdAgentEvents()
+  let surviving = new Set<string>()
+  try {
+    const recovery = await getAgentBackendProvider().recover?.()
+    surviving = recovery?.surviving ?? surviving
+    for (const entry of [...resume, ...stale]) {
+      if (recovery?.resident.has(entry.sessionId) && !recovery.interrupted.has(entry.sessionId)) surviving.add(entry.sessionId)
+    }
+    for (const sessionId of new Set([...surviving, ...(recovery?.interrupted ?? [])])) {
+      const attribution = await resolveTurnAttribution(sessionId)
+      if (!attribution?.threadId) continue
+      const { threadId, actor } = attribution
+      if (surviving.has(sessionId)) {
+        const runtime = await ensureRuntimeForThread({ discordClient, resolveRuntime, threadId, appId, purpose: 'live agent reattachment' })
+        if (runtime?.state?.sessionId !== sessionId) continue
+        await runtime.restoreRunningTurn(sessionId)
+        if (actor?.id) threadState.setSessionUserId(threadId, actor.id)
+        if (actor?.name) threadState.setSessionUsername(threadId, actor.name)
+      } else if (isRestartContinuationEnabled() && !resume.some(entry => entry.sessionId === sessionId) && !stale.some(entry => entry.sessionId === sessionId)) {
+        resume.push({ threadId, sessionId, userId: actor?.id, username: actor?.name })
+      }
+    }
+  } finally { release() }
   const resumed: string[] = []
   const notified: string[] = []
   for (const entry of stale) {
+    if (surviving.has(entry.sessionId) && !entry.note) continue
     if (resolveRuntime) {
       const runtime = await resolveRuntime(entry.threadId)
       if (!runtime) continue
@@ -207,6 +235,7 @@ export async function resumeInterruptedSessions({
     notified.push(entry.threadId)
   }
   for (const entry of resume) {
+    if (surviving.has(entry.sessionId) && !entry.note) continue
     const runtime = await ensureRuntimeForThread({
       discordClient,
       resolveRuntime,

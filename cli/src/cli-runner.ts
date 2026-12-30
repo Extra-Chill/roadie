@@ -108,7 +108,12 @@ export async function resolveSubcommandAgentBackendProvider(): Promise<void> {
     process.exit(EXIT_NO_RESTART)
   }
   try {
-    resolveAgentBackendProvider()
+    const { startAgentClient } = await import('./agent-backend/agent-client.js')
+    const client = await startAgentClient({ launch: false })
+    // Offline session commands can still read Pi files. When the service is
+    // live, use its owner of the Pi processes (in particular for abort).
+    if ((await client.snapshots()).some(state => !state.draining)) resolveAgentBackendProvider(client)
+    else resolveAgentBackendProvider()
   } catch (error) {
     // e.g. Pi is the default backend but the pi binary is missing or too old.
     // Only the bot fails fast on that (its own resolution). A subcommand may

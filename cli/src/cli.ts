@@ -3,7 +3,7 @@
 // Handles interactive setup, Discord OAuth, slash command registration,
 // project channel creation, and launching the bot on the Pi agent backend.
 import { loadPlugins, resolvePluginSpecs } from './plugins.js'
-import { assertConfiguredBackend, resolveAgentBackendProvider, setPiPool } from './agent-backend/registry.js'
+import { assertConfiguredBackend, resolveAgentBackendProvider } from './agent-backend/registry.js'
 import { goke } from 'goke'
 import { z } from 'zod'
 import path from 'node:path'
@@ -479,25 +479,11 @@ cli
           cliLogger.error(plugins.message)
           process.exit(EXIT_NO_RESTART)
         }
-        // Pi bills to the credential pools through a loopback proxy.
-        // Registered external pool clients (#171) use the same proxy.
-        if (store.getState().credentialPoolsEnabled) {
-          const { startPiPool } = await import('./agent-backend/pi/pool-startup.js')
-          const pool = await startPiPool()
-          if (pool instanceof Error) cliLogger.warn(`Pi credential pool proxy not started: ${pool.message}`)
-          else {
-            setPiPool(pool)
-            const remotePool = process.env['ROADIE_POOL_URL']?.trim()
-            cliLogger.log(remotePool
-              ? `Credential pool: remote ${remotePool} (relay on ${pool.baseUrl})`
-              : `Credential pool proxy listening on ${pool.baseUrl}`)
-          }
-        }
         let backend
         try {
-          backend = resolveAgentBackendProvider()
+          const { startAgentClient } = await import('./agent-backend/agent-client.js')
+          backend = resolveAgentBackendProvider(await startAgentClient())
         } catch (error) {
-          // e.g. the pi binary is missing or too old.
           cliLogger.error(error instanceof Error ? error.message : String(error))
           process.exit(EXIT_NO_RESTART)
         }

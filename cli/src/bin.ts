@@ -29,7 +29,13 @@ const firstArg = process.argv[2]
 const isSubcommand = firstArg && !firstArg.startsWith('-')
 const isHelpFlag = process.argv.includes('--help')
 
-if (firstArg === 'sessions' && process.argv[3] === 'serve') {
+if (firstArg === 'agents') {
+  const { controlAgents } = await import('./agent-backend/agent-client.js')
+  await controlAgents(process.argv[3] ?? '').catch(error => {
+    console.error(`Roadie agents: ${error.message}`)
+    process.exit(1)
+  })
+} else if (firstArg === 'sessions' && process.argv[3] === 'serve') {
   // The headless session host boots without the bot's CLI setup (#513).
   const { runSessionsServe } = await import('./cli-commands/sessions.js')
   runSessionsServe()

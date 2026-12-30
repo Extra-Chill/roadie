@@ -275,6 +275,8 @@ export type MessagesProxy = {
   /** A fresh key for one client process. `sessionId` is read per request (it can be set after spawn). */
   issueKey(sessionId: () => string | undefined): string
   revokeKey(key: string): void
+  /** Add the configured external listener after the previous generation drains. */
+  listenExternal(host: string | undefined, port: number): Promise<void>
   close(): Promise<void>
 }
 
@@ -632,10 +634,19 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     return { served: true }
   }
 
-  const server = http.createServer((req, res) => {
+  const createServer = () => http.createServer((req, res) => {
     handle(req, res).catch((error: unknown) => {
       if (!res.headersSent) errorResponse(res, 500, error instanceof Error ? error.message : String(error))
       else res.destroy()
+    })
+  })
+  const server = createServer()
+  let external: http.Server | undefined
+  const listen = (target: http.Server, port: number, host: string) => new Promise<void>((resolve, reject) => {
+    target.once('error', reject)
+    target.listen(port, host, () => {
+      target.off('error', reject)
+      resolve()
     })
   })
   const host = options.host ?? '127.0.0.1'
@@ -643,13 +654,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     const { port } = server.address() as AddressInfo
     return `http://${host.includes(':') ? `[${host}]` : host}:${port}`
   }
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(options.port ?? 0, host, () => {
-      server.off('error', reject)
-      resolve()
-    })
-  })
+  await listen(server, options.port ?? 0, host)
   // Listen before cold discovery. A caller preparing a Pi directory gets
   // the first snapshot after a short, bounded warmup, but requests never wait.
   await metadata.warm(storedPoolIds(options.dataDir))
@@ -665,11 +670,18 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     revokeKey(key) {
       keys.delete(key)
     },
-    close: () => new Promise((resolve) => {
+    async listenExternal(host, port) {
+      const target = createServer()
+      await listen(target, port, host ?? '127.0.0.1')
+      external = target
+    },
+    async close() {
       clearInterval(refresh)
-      server.close(() => resolve())
-      const timer = setTimeout(() => server.closeAllConnections(), options.shutdownGraceMs ?? 3_000)
-      timer.unref()
-    }),
+      await Promise.all((external ? [server, external] : [server]).map(target => new Promise<void>(resolve => {
+        target.close(() => resolve())
+        const timer = setTimeout(() => target.closeAllConnections(), options.shutdownGraceMs ?? 3_000)
+        timer.unref()
+      })))
+    },
   }
 }

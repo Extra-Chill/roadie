@@ -39,7 +39,7 @@ import {
   isCurrentThreadSessionBinding,
   setThreadWorkingDirectory,
 } from './database.js'
-import { isRetiredSession, stopAgentBackend } from './agent-backend/registry.js'
+import { isRetiredSession, disconnectAgentBackend } from './agent-backend/registry.js'
 import { resolveSessionWorkingDirectory, git } from './git-utils.js'
 import {
   escapeBackticksInCodeBlocks,
@@ -452,20 +452,20 @@ export async function startDiscordBot({
       )
     })
     await reconcileDeletedDiscordChannels(c)
-    await restorePersistedLocalQueues({
-      discordClient: c,
-      appId: currentAppId,
-    }).catch((error) => {
-      discordLogger.warn(
-        `Failed to restore persisted local queues: ${error instanceof Error ? error.stack : String(error)}`,
-      )
-    })
     await resumeInterruptedSessions({
       discordClient: c,
       appId: currentAppId,
     }).catch((error) => {
       discordLogger.warn(
         `Failed to resume interrupted sessions: ${error instanceof Error ? error.stack : String(error)}`,
+      )
+    })
+    await restorePersistedLocalQueues({
+      discordClient: c,
+      appId: currentAppId,
+    }).catch((error) => {
+      discordLogger.warn(
+        `Failed to restore persisted local queues: ${error instanceof Error ? error.stack : String(error)}`,
       )
     })
     void doAction('ready', {})
@@ -1946,6 +1946,9 @@ async function cleanupBot() {
       )
     })
 
+    // Finish the current event (including its chat send and acknowledgement),
+    // then checkpoint the runtime before closing its database.
+    await disconnectAgentBackend()
     await flushDebouncedProcessCallbacks().catch((error) => {
       discordLogger.warn(
         'Failed to flush debounced process callbacks:',
@@ -1961,7 +1964,8 @@ async function cleanupBot() {
       )
     })
 
-    // Before the agent server stops, so busy runs are still visible.
+    // Keep the fallback for operator requests and service managers that kill
+    // the agent worker along with this bot.
     try {
       recordInterruptedSessions(mergeInterruptedSessions(snapshotBusyRuntimes(), operatorRequestContinuations()))
     } catch (error) {
@@ -1974,9 +1978,6 @@ async function cleanupBot() {
     stopVoiceBridge?.()
     stopVoiceBridge = undefined
     activeDiscordIntake = null
-    voiceLogger.log('[SHUTDOWN] Stopping agent backend')
-    await stopAgentBackend()
-
     discordLogger.log('Closing database...')
     await closeDatabase()
 

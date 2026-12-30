@@ -59,6 +59,8 @@ export function setPickerHiddenRotations(rotations: PoolRotations) {
   pickerHidden = Object.keys(rotations).filter((name) => rotations[name]?.hidden === true)
 }
 
+export function setPickerHiddenRotationNames(names: string[]) { pickerHidden = names }
+
 export function pickerHiddenRotations(): string[] {
   return pickerHidden
 }
