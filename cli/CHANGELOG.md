@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.114.1] - 2026-12-30
+
+### Fixed
+- admit linked peer bots and reuse starter threads
+
 ## [0.114.0] - 2026-12-30
 
 ### Added
