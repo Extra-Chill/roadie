@@ -207,7 +207,7 @@ export async function resumeInterruptedSessions({
       if (surviving.has(sessionId)) {
         const runtime = await ensureRuntimeForThread({ discordClient, resolveRuntime, threadId, appId, purpose: 'live agent reattachment' })
         if (runtime?.state?.sessionId !== sessionId) continue
-        await runtime.restoreRunningTurn(sessionId)
+        await runtime.restoreRunningTurn(sessionId, recovery?.owners.get(sessionId))
         if (actor?.id) threadState.setSessionUserId(threadId, actor.id)
         if (actor?.name) threadState.setSessionUsername(threadId, actor.name)
       } else if (isRestartContinuationEnabled() && !resume.some(entry => entry.sessionId === sessionId) && !stale.some(entry => entry.sessionId === sessionId)) {

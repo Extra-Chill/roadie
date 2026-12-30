@@ -14,12 +14,17 @@ import { startPiPool } from './pi/pool-startup.js'
 import { serveAgents } from './agent-server.js'
 import { AGENT_PROTOCOL, AGENT_SOCKET } from './agent-wire.js'
 import fs from 'node:fs'
+import { createLogger, formatErrorWithStack, setLogFilePath } from '../logger.js'
+
+const logger = createLogger('AGENTS')
 
 export async function runAgentProcess({ generation, protocol = AGENT_PROTOCOL, ephemeral = false }: {
   generation: string; protocol?: number; ephemeral?: boolean
 }) {
   if (!AGENT_SOCKET.test(generation)) throw new Error('Invalid agent generation')
   setDataDir(process.env.ROADIE_DATA_DIR || getDataDir())
+  // The bot starts this process with its output discarded.
+  setLogFilePath(getDataDir())
   assertConfiguredBackend()
   const bin = process.env.ROADIE_PI_BIN || 'pi'
   const version = checkPiVersion(bin)
@@ -34,7 +39,7 @@ export async function runAgentProcess({ generation, protocol = AGENT_PROTOCOL, e
     : undefined
   if (pool instanceof Error) {
     // Existing installations without a configured shared pool use Pi auth.
-    console.error('Roadie agent process could not start the credential pool proxy; using Pi credentials')
+    logger.warn(`Credential pool proxy not started, using Pi credentials: ${pool.message}`)
   } else if (pool) setPiPool(pool)
   provider = buildPiProvider()
   sharePiProcessLimit(getDataDir())
@@ -47,11 +52,16 @@ export async function runAgentProcess({ generation, protocol = AGENT_PROTOCOL, e
   childProcesses.onGroupsChanged = groups => {
     if (guard.connected) guard.send({ groups }, () => {})
   }
-  const capture = setInterval(() => childProcesses.captureDescendants(), 250)
-  capture.unref()
+  // Tools can start their own process groups; tell the guard about them.
+  let capture: ReturnType<typeof setTimeout> | undefined
+  const scheduleCapture = () => {
+    capture = setTimeout(() => { void childProcesses.refreshDescendants().finally(scheduleCapture) }, 1_000)
+    capture.unref()
+  }
+  scheduleCapture()
   let server: Awaited<ReturnType<typeof serveAgents>> | undefined
   const stop = createShutdown({ cleanup: async () => {
-    clearInterval(capture)
+    clearTimeout(capture)
     server?.stopAcceptingWork()
     // Keep the socket bound until Pi has stopped writing session files.
     await provider.dispose()
@@ -61,9 +71,14 @@ export async function runAgentProcess({ generation, protocol = AGENT_PROTOCOL, e
   } })
   process.once('SIGTERM', () => { void stop() })
   process.once('SIGINT', () => { void stop() })
-  process.once('uncaughtException', () => { void stop() })
-  process.once('unhandledRejection', () => { void stop() })
+  const crash = (error: unknown) => {
+    logger.error('Agent process failed:', formatErrorWithStack(error))
+    void stop()
+  }
+  process.once('uncaughtException', crash)
+  process.once('unhandledRejection', crash)
   server = await serveAgents({ socket: path.join(getDataDir(), generation), provider, protocol, version: getCurrentVersion(), hidden: pickerHiddenRotations(), stop })
+  logger.log(`Agent process ${process.pid} ready (${generation}, Roadie ${getCurrentVersion()}, protocol ${protocol})`)
   if (process.connected) process.send?.({ ready: true })
 }
 

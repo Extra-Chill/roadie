@@ -337,7 +337,7 @@ export type AgentBackendProvider = {
   /** Called whenever the backend (re)starts, so event consumers reconnect. */
   onStarted(listener: (info: { description: string }) => void): void
   /** Identify surviving turns and recover turns whose agent service died. */
-  recover?(): Promise<{ surviving: Set<string>; resident: Set<string>; interrupted: Set<string> }>
+  recover?(): Promise<{ surviving: Set<string>; resident: Set<string>; interrupted: Set<string>; owners: Map<string, string> }>
   /** Release this provider during bot shutdown. */
   dispose?(): Promise<void>
 }

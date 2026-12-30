@@ -32,6 +32,8 @@ export type AgentStatusSnapshot = {
   draining: boolean
   sessions: string[]
   busy: string[]
+  /** Whose permissions each running turn has, so a restarted bot knows who may steer it. */
+  owners: Record<string, string>
   turns: string[]
   pending: string[]
   requests: string[]

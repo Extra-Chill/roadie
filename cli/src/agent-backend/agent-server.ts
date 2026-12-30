@@ -97,7 +97,10 @@ export async function serveAgents({ socket, provider, protocol = AGENT_PROTOCOL,
     const methods = operations[group as keyof typeof operations] as readonly string[] | undefined
     if (!methods?.includes(method ?? '')) throw new Error('Unknown agent operation')
     const drainSafe = ['get', 'messages', 'list', 'questions', 'status', 'abort', 'replyPermission', 'replyQuestion', 'replyForm'].includes(method!) || group === 'mcp'
-    if ((draining || client !== protocol) && !drainSafe) throw new Error('This agent process is draining; try again when the running turn finishes')
+    // A turn that outlives an upgrade is still served here: messages,
+    // permission updates and titles for it all reach this process.
+    const runsTurn = client === protocol && provider.liveState().busy.includes(input?.sessionId)
+    if ((draining || client !== protocol) && !drainSafe && !runsTurn) throw new Error('This agent process is draining; try again when the running turn finishes')
     if (context && input?.sessionId) provider.setContext(input.sessionId, context)
     const fn = (backend[group as keyof typeof backend] as Record<string, (arg: unknown) => Promise<unknown>>)[method!]!
     inFlight++

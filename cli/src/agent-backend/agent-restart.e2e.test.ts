@@ -86,6 +86,7 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
     model = await startFakeModelServer({ matchers: [
       { id: 'command', priority: 4, when: { latestUserTextEquals: 'HOLD_COMMAND', lastMessageRole: 'user' }, then: tool('bash', { command: 'touch command-started; while [ ! -f release-command ]; do sleep 0.1; done; printf command-result' }) },
       { id: 'command-return', priority: 5, when: { latestUserTextEquals: 'HOLD_COMMAND', lastMessageRole: 'tool', rawPromptIncludes: 'command-result' }, then: reply('command-survived') },
+      { id: 'steered', priority: 5, when: { latestUserTextEquals: 'ALSO_THIS' }, then: reply('steer-answered') },
       { id: 'delegate', priority: 4, when: { latestUserTextEquals: 'HOLD_TASK', lastMessageRole: 'user' }, then: tool('task', { description: 'delegated work', subagent_type: 'general', prompt: 'HOLD_CHILD' }) },
       { id: 'child', priority: 5, when: { latestUserTextEquals: 'HOLD_CHILD' }, then: reply('child-result', childPaused) },
       { id: 'delegate-return', priority: 5, when: { latestUserTextEquals: 'HOLD_TASK', lastMessageRole: 'tool', rawPromptIncludes: 'child-result' }, then: reply('delegation-survived') },
@@ -145,6 +146,23 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
     await posted(command, 'command-survived')
     await until(async () => !(await live()).some(({ state }) => state.pid === old!.state.pid))
     expect(model.log.some(item => item.matcher === 'continue')).toBe(false)
+  }, 140_000)
+
+  test('a turn that outlives an upgrade still takes messages, while new threads use the new process', async () => {
+    const command = await send('HOLD_COMMAND')
+    await until(() => fs.existsSync(path.join(root, 'command-started')))
+    const [old] = await live()
+    await stopBot()
+    await agentRequest(old!.socket, { op: 'drain' }) // as for a worker of an older release
+    await startBot()
+    await posted(await send('NEW_ANSWER'), 'new-generation-answered')
+    await discord.thread(command.id).user(user).sendMessage({ content: 'ALSO_THIS' })
+    await until(() => log.split('promptAsync accepted').length > 2)
+    fs.writeFileSync(path.join(root, 'release-command'), '')
+    await posted(command, 'steer-answered')
+    await until(async () => !(await live()).some(({ state }) => state.pid === old!.state.pid))
+    expect(await live()).toHaveLength(1)
+    expect(fs.readFileSync(path.join(root, 'roadie.log'), 'utf8')).toContain('Agent process')
   }, 140_000)
 
   test('a dead agent process still gets the continuation prompt', async () => {

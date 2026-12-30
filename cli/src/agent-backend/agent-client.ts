@@ -20,7 +20,9 @@ import { getThreadIdBySessionId } from '../database.js'
 import { AGENT_PROTOCOL, agentRequest, agentSockets, operations, type AgentContext, type AgentStatusSnapshot, type BotCall, type BotCalls, type EventBatch } from './agent-wire.js'
 import { AgentRequestError, type AgentBackend, type AgentBackendProvider } from './types.js'
 
-const status = (socket: string) => agentRequest<AgentStatusSnapshot>(socket, { op: 'status' }, AbortSignal.timeout(1_000))
+// A dead worker's socket refuses at once, so only a busy machine waits this long.
+const RESPONSE_TIMEOUT_MS = 15_000
+const status = (socket: string) => agentRequest<AgentStatusSnapshot>(socket, { op: 'status' }, AbortSignal.timeout(RESPONSE_TIMEOUT_MS))
 const version = getCurrentVersion()
 const entry = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './agent-process.ts' : './agent-process.js', import.meta.url))
 const generationName = () => `agent-${randomBytes(8).toString('hex')}.sock`
@@ -194,7 +196,7 @@ export class RemoteAgentProvider implements AgentBackendProvider {
     if (this.launch) for (const { socket, state } of live) {
       if (socket === this.active || state.draining) continue
       try {
-        this.sources.set(socket, await agentRequest(socket, { op: 'drain' }, AbortSignal.timeout(5_000)))
+        this.sources.set(socket, await agentRequest(socket, { op: 'drain' }, AbortSignal.timeout(RESPONSE_TIMEOUT_MS)))
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
         if (code !== 'ECONNREFUSED' && code !== 'ENOENT' && code !== 'ECONNRESET') throw error
@@ -277,7 +279,8 @@ export class RemoteAgentProvider implements AgentBackendProvider {
         fs.rmSync(file, { force: true })
       } catch {}
     }
-    return { surviving, resident, interrupted }
+    const owners = new Map(live.flatMap(state => Object.entries(state.owners)))
+    return { surviving, resident, interrupted, owners }
   }
 
   private async call(group: string, method: string, input: any): Promise<unknown> {
@@ -342,7 +345,7 @@ export class RemoteAgentProvider implements AgentBackendProvider {
         for (const socket of self.sources.keys()) {
           let batch: EventBatch
           try {
-            batch = await agentRequest(socket, { op: 'poll', input: { replay: !self.replayed.has(socket) } }, AbortSignal.any([signal, AbortSignal.timeout(5_000)]))
+            batch = await agentRequest(socket, { op: 'poll', input: { replay: !self.replayed.has(socket) } }, AbortSignal.any([signal, AbortSignal.timeout(RESPONSE_TIMEOUT_MS)]))
           } catch {
             if (signal.aborted || self.stopped) return
             self.sources.delete(socket)
@@ -361,7 +364,7 @@ export class RemoteAgentProvider implements AgentBackendProvider {
           if (!self.closing) self.replayed.add(socket)
           // An ack can lose its response (including when a drained worker exits).
           // The next poll retries the ack without dispatching these events again.
-          if (batch.events.length) await agentRequest(socket, { op: 'ack', input: { seq } }, AbortSignal.any([signal, AbortSignal.timeout(5_000)])).catch(() => {})
+          if (batch.events.length) await agentRequest(socket, { op: 'ack', input: { seq } }, AbortSignal.any([signal, AbortSignal.timeout(RESPONSE_TIMEOUT_MS)])).catch(() => {})
         }
         if (!received && !self.closing) await delay(80, undefined, { signal })
       } } finally {
@@ -376,7 +379,7 @@ export class RemoteAgentProvider implements AgentBackendProvider {
     // The last event handler can drain a queued prompt that needs tool schemas.
     while (!signal.aborted && !this.stopped) {
       await Promise.all([...this.sources.keys()].map(async socket => {
-        const calls = await agentRequest<BotCalls>(socket, { op: 'calls' }, AbortSignal.any([signal, AbortSignal.timeout(5_000)])).catch(() => undefined)
+        const calls = await agentRequest<BotCalls>(socket, { op: 'calls' }, AbortSignal.any([signal, AbortSignal.timeout(RESPONSE_TIMEOUT_MS)])).catch(() => undefined)
         if (!calls) return
         const pending = new Set(calls.map(({ id }) => `${socket}:${id}`))
         for (const key of this.calls.keys()) {
@@ -399,7 +402,7 @@ export class RemoteAgentProvider implements AgentBackendProvider {
     }
     void result.then(value => {
       if (signal.aborted || this.stopped) return
-      return agentRequest(socket, { op: 'answer', input: { id, ...(value instanceof Error ? { error: value.message } : { value }) } }, AbortSignal.any([signal, AbortSignal.timeout(5_000)]))
+      return agentRequest(socket, { op: 'answer', input: { id, ...(value instanceof Error ? { error: value.message } : { value }) } }, AbortSignal.any([signal, AbortSignal.timeout(RESPONSE_TIMEOUT_MS)]))
     }).catch(() => {}).finally(() => this.answering.delete(key))
   }
 }

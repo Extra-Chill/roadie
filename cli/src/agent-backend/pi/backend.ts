@@ -469,6 +469,7 @@ export class PiBackendProvider implements AgentBackendProvider {
     return {
       sessions: [...this.sessions.keys()],
       busy: [...this.sessions.values()].filter(session => session.busy && !session.childOf).map(session => session.id),
+      owners: Object.fromEntries([...this.sessions.values()].flatMap(session => session.busy && session.turnPermissions?.owner ? [[session.id, session.turnPermissions.owner]] : [])),
       requests: [...this.pendingPermissions.keys(), ...this.pendingQuestions.keys(), ...this.forms.requestIds()],
     }
   }

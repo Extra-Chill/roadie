@@ -2201,8 +2201,9 @@ export class ThreadSessionRuntime {
     }
   }
 
-  async restoreRunningTurn(sessionId: string): Promise<void> {
+  async restoreRunningTurn(sessionId: string, owner?: string): Promise<void> {
     await this.dispatchAction(async () => {
+      this.permissionOwner = owner
       await this.hydrateSessionEventsFromDatabase({ sessionId })
       // A replay can begin at a tool result or message end, rather than at the
       // start of the message. Restore the same part state without reposting it.
