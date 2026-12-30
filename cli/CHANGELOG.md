@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.113.7] - 2026-12-30
+
+### Fixed
+- keep the Claude Code version current
+
 ## [0.113.6] - 2026-12-30
 
 ### Fixed
