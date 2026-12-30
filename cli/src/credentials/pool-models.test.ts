@@ -38,12 +38,8 @@ beforeEach(async () => {
   codexListDelay = 0
   outage = false
   refreshSeen = () => {}
-<<<<<<< HEAD
   registryReply = (res) => res.end(JSON.stringify({ version: '2.10.1' }))
-  upstream = http.createServer((req, res) => {
-=======
   upstream = http.createServer(async (req, res) => {
->>>>>>> fix/issue-595-roadie
     calls.push({ url: req.url!, headers: req.headers })
     res.setHeader('content-type', 'application/json')
     if (req.url === registryPath) {
