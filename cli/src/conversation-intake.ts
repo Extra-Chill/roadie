@@ -30,6 +30,8 @@ export type ConversationIntakeRequest = {
   repliesToBot?: boolean
   isShellCommand?: boolean
   isBot?: boolean
+  /** Discord peer speech without an explicit mention of this bot. */
+  peerWithoutMention?: boolean
   directedElsewhere?: boolean
   /** Existing adapter behavior when no explicit intake policy is selected. */
   legacyOutcome: IntakeOutcome
@@ -49,6 +51,10 @@ export function decideConversationIntake({
 }): IntakeDecision {
   if (!request.eligible || policy === null || policy?.respond === 'never') return ignored
   if (request.createsThread && policy?.threads === 'existing-only') return ignored
+  if (request.peerWithoutMention) {
+    return request.hasSession && (!policy?.intake || policy.intake.other === 'context')
+      ? { outcome: 'context', admit: false } : ignored
+  }
   if (admission?.pausedAt) return request.hasSession ? { outcome: 'context', admit: false } : ignored
   if (!policy?.intake) {
     const outcome = request.directedElsewhere && !request.mentionsBot && request.legacyOutcome === 'respond'
@@ -195,6 +201,9 @@ export async function resolveConversationIntake(
     typeof result.admit !== 'boolean'
   )
     return ignored
+  // Hooks may opt out of peer context, but cannot turn it into a prompt or
+  // override an explicit ignore.
+  if (request.peerWithoutMention) return result.outcome === 'ignore' ? ignored : base
   // Context-only messages neither establish a session nor admit a participant.
   if (result.outcome === 'context' && !request.hasSession) return ignored
   return {

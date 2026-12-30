@@ -77,6 +77,7 @@ export type QueuedMessage = SessionTitleTurn & {
   repliedMessage?: RepliedMessageContext
   judgeResponse?: boolean
   sharedTurn?: boolean
+  peerBot?: boolean
   // Tracking fields for scheduled tasks. Stored in the DB via
   // setSessionStartSource() after the session is created, so the session
   // list can show which sessions were started by scheduled tasks.
