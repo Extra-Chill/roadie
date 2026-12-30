@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.114.0] - 2026-12-30
+
+### Added
+- keep agents running while Roadie restarts
+
 ## [0.113.7] - 2026-12-30
 
 ### Fixed
