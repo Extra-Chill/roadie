@@ -38,7 +38,7 @@ const CATALOG: ModelsDevCatalog = {
   anthropic: { id: 'anthropic' },
   groq: { id: 'groq' },
   'zai-coding-plan': { id: 'zai-coding-plan', api: 'https://api.z.ai/api/coding/paas/v4' },
-  deepseek: { id: 'deepseek', api: 'https://api.deepseek.com' },
+  deepseek: { id: 'deepseek', api: 'https://api.deepseek.com', models: { 'deepseek-chat': { reasoning: false } } },
 }
 
 test('isCatalogProviderRoutable: first-party providers and catalog api URLs are served, the rest need --base-url', () => {
@@ -82,6 +82,21 @@ describe('catalog loading', () => {
     expect(catalog['deepseek']?.api).toBe('https://api.deepseek.com')
   })
 
+  test('an expired models.dev cache is refreshed, or kept if refresh fails', async () => {
+    await resolveCatalog({ dataDir, fetchImpl: stubFetch(async () => Response.json(CATALOG)) })
+    const cache = catalogCachePath({ dataDir })
+    fs.utimesSync(cache, new Date(0), new Date(0))
+    resetCatalogCacheForTests()
+    const failed = stubFetch(async () => new Response(null, { status: 503 }))
+    expect(await resolveCatalog({ dataDir, fetchImpl: failed })).toMatchObject({ deepseek: { models: { 'deepseek-chat': { reasoning: false } } } })
+    expect(failed).toHaveBeenCalledOnce()
+    expect(fs.statSync(cache).mtimeMs).toBe(0)
+    resetCatalogCacheForTests()
+    const updated = stubFetch(async () => Response.json({ deepseek: { models: { 'new-model': { limit: { output: 4000 } } } } }))
+    expect(await resolveCatalog({ dataDir, fetchImpl: updated })).toMatchObject({ deepseek: { models: { 'new-model': { maxTokens: 4000 } } } })
+    expect(updated).toHaveBeenCalledOnce()
+  })
+
   test('a failed fetch clears the memo so a later request can retry', async () => {
     const failing = stubFetch(async () => new Response('nope', { status: 500 }))
     const first = await resolveCatalog({ dataDir, fetchImpl: failing })
@@ -92,9 +107,9 @@ describe('catalog loading', () => {
 })
 
 describe('parseCatalog and validation', () => {
-  test('parseCatalog reduces entries to the routing fields and skips junk', () => {
+  test('parseCatalog reduces entries to routing and model fields and skips junk', () => {
     const catalog = parseCatalog({
-      groq: { id: 'groq', api: 'https://api.groq.com/openai/v1', env: ['GROQ_API_KEY'], name: 'Groq', models: { big: {} } },
+      groq: { id: 'groq', api: 'https://api.groq.com/openai/v1', env: ['GROQ_API_KEY'], name: 'Groq', models: { big: { limit: { context: 50_000, output: 8000 }, reasoning: true, modalities: { input: ['text', 'image'] } } } },
       broken: 'not-an-object',
       'env-not-array': { id: 'x', env: 'GROQ_API_KEY' },
     })
@@ -105,6 +120,7 @@ describe('parseCatalog and validation', () => {
       api: 'https://api.groq.com/openai/v1',
       env: ['GROQ_API_KEY'],
       name: 'Groq',
+      models: { big: { contextWindow: 50_000, maxTokens: 8000, reasoning: true, input: ['text', 'image'] } },
     })
     expect(catalog['broken']).toBeUndefined()
     expect(catalog['env-not-array']?.env).toBeUndefined()

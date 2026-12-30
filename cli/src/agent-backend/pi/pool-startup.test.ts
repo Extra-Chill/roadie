@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { getDataDir, setDataDir } from '../../config.js'
+import { catalogCachePath } from '../../credentials/provider-catalog.js'
 import { setPoolRotation, SHARED_POOL_ID } from '../../credentials/store.js'
 import { clearResolvedDefaultProvider, resolveAgentBackendProvider, setPiPool } from '../registry.js'
 import { startPiPool } from './pool-startup.js'
@@ -38,6 +39,7 @@ describe('Pi pool startup model fallback (#537)', () => {
     for (const [name, hidden] of [['alpha', true], ['sonnet', false], ['zeta', false]] as const) {
       expect(await setPoolRotation({ dataDir: tmp, poolId: SHARED_POOL_ID, name, entries: ['anthropic/claude-sonnet-4'], hidden })).toBe(true)
     }
+    fs.writeFileSync(catalogCachePath({ dataDir: tmp }), JSON.stringify({ anthropic: { models: { 'claude-sonnet-4': { contextWindow: 190_000, maxTokens: 10_000, input: ['text'], reasoning: true, adaptiveThinking: false } } } }))
     credentialsWarn.mockClear()
     clearResolvedDefaultProvider()
   })

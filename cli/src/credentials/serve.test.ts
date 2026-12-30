@@ -58,6 +58,7 @@ describe('servePool', () => {
     if (client instanceof Error) throw client
     const upstreamCalls: string[] = []
     const fetchImpl = async (input: string | URL | Request) => {
+      if (String(input).includes('/models?') || String(input) === 'https://models.dev/api.json') return new Response(null, { status: 503 })
       upstreamCalls.push(String(input))
       return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
     }

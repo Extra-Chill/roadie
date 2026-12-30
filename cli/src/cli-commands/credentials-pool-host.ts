@@ -30,6 +30,7 @@ import { addPoolClient, readPoolClients } from '../credentials/pool-clients.js'
 import { resolvePoolServeAddress, servePool } from '../credentials/serve.js'
 import { writePiPoolAgentDir } from '../agent-backend/pi/pool.js'
 import { poolCatalog } from '../credentials/messages-proxy.js'
+import { poolModelCache } from '../credentials/pool-models.js'
 
 // Same value as EXIT_NO_RESTART in cli-runner.ts, which is too heavy to import here.
 const EXIT_NO_RESTART = 64
@@ -228,7 +229,9 @@ export function poolHostCommands({ guard = async () => {} }: { guard?: () => Pro
       if (!/^https?:\/\/[^\s]+$/.test(baseUrl)) exitWithError('--base-url must be an http(s) URL')
       const dataDir = getDataDir()
       const poolIds = resolvePoolIds(options.pools)
-      const catalog = poolCatalog({ dataDir, poolIds })
+      const metadata = poolModelCache({ dataDir })
+      await metadata.warm(poolIds, { waitForRefresh: true })
+      const catalog = poolCatalog({ dataDir, poolIds, catalog: metadata.fallback() })
       if (Object.keys(catalog.rotations).length === 0) exitWithError(`Pools ${poolIds.join(', ')} have no rotation`)
       writePiPoolAgentDir({ agentDir: dir, baseUrl: baseUrl.replace(/\/+$/, ''), ...catalog })
       cliLogger.log(`Wrote Pi agent dir ${dir} (rotations: ${Object.keys(catalog.rotations).join(', ')})`)

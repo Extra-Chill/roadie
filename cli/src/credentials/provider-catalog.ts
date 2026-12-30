@@ -5,7 +5,7 @@
 // the account's own `baseURL` override or else the catalog's `api` base URL.
 // The catalog also validates free-text provider names (`credentials add-key`).
 //
-// `https://models.dev/api.json` is fetched once per process and cached under
+// `https://models.dev/api.json` is refreshed periodically and cached under
 // `<dataDir>/credentials/models-dev.json`. Nothing here is provider-specific:
 // provider ids stay catalog data. Every function takes the data directory
 // explicitly instead of importing cli/src/config.ts.
@@ -13,18 +13,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import * as errore from 'errore'
+import type { PoolFetch } from './pool-routing.js'
+import { atomicWriteFileSync } from './store.js'
+import { inputModalities, parseModelFields, record, type ModelFields } from './model-fields.js'
 
 export const MODELS_DEV_API_URL = 'https://models.dev/api.json'
 
-export type CatalogFetch = typeof fetch
+export type CatalogFetch = PoolFetch
 
-/** One models.dev provider entry, reduced to the fields routing needs. */
+/** One models.dev provider entry, reduced to routing and model metadata. */
 export type ModelsDevCatalogEntry = {
   id: string
   /** OpenAI-compatible base URL for providers without a dedicated SDK. */
   api?: string
   env?: string[]
   name?: string
+  models?: Record<string, ModelFields>
 }
 
 export type ModelsDevCatalog = Record<string, ModelsDevCatalogEntry>
@@ -36,12 +40,12 @@ export function catalogCachePath({ dataDir }: { dataDir: string }): string {
   return path.join(dataDir, 'credentials', 'models-dev.json')
 }
 
-/** Reduce a parsed models.dev payload to the entries routing needs. */
-export function parseCatalog(json: unknown): ModelsDevCatalog | Error {
+/** Reduce a parsed models.dev payload to routing and model metadata. */
+export function parseCatalog(json: unknown, cached = false): ModelsDevCatalog | Error {
   if (!json || typeof json !== 'object' || Array.isArray(json)) {
     return new Error('models.dev catalog is not a JSON object')
   }
-  const catalog: ModelsDevCatalog = {}
+  const catalog: ModelsDevCatalog = Object.create(null)
   for (const [id, value] of Object.entries(json as Record<string, unknown>)) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue
     const record = value as Record<string, unknown>
@@ -52,9 +56,18 @@ export function parseCatalog(json: unknown): ModelsDevCatalog | Error {
         env: record.env.filter((name): name is string => typeof name === 'string'),
       }),
       ...(typeof record.name === 'string' && { name: record.name }),
+      ...(!!record.models && typeof record.models === 'object' && !Array.isArray(record.models) && {
+        models: Object.fromEntries(Object.entries(record.models).map(([modelId, model]) => [modelId, cached ? parseModelFields(model) : catalogModelFields(model)])),
+      }),
     }
   }
   return catalog
+}
+
+function catalogModelFields(value: unknown): ModelFields {
+  const model = record(value)
+  const limit = record(model.limit)
+  return parseModelFields({ contextWindow: limit.context, maxTokens: limit.output, reasoning: model.reasoning, input: inputModalities(record(model.modalities).input) })
 }
 
 /** Read a catalog JSON file; an Error means "no usable catalog here". */
@@ -71,7 +84,7 @@ export function readCatalogFile(filePath: string): ModelsDevCatalog | Error {
       new Error(`Failed to parse the models.dev catalog at ${filePath}`, { cause }),
   })
   if (parsed instanceof Error) return parsed
-  const catalog = parseCatalog(parsed)
+  const catalog = parseCatalog(parsed, true)
   if (catalog instanceof Error) {
     return new Error(`Failed to parse the models.dev catalog at ${filePath}: ${catalog.message}`)
   }
@@ -81,10 +94,7 @@ export function readCatalogFile(filePath: string): ModelsDevCatalog | Error {
 function writeCatalogCache({ filePath, catalog }: { filePath: string; catalog: ModelsDevCatalog }): void {
   // Best-effort: losing the cache write only means the next process fetches again.
   const write = errore.try({
-    try: () => {
-      fs.mkdirSync(path.dirname(filePath), { recursive: true })
-      fs.writeFileSync(filePath, JSON.stringify(catalog))
-    },
+    try: () => atomicWriteFileSync({ filePath, data: JSON.stringify(catalog) }),
     catch: () => null,
   })
   void write
@@ -97,7 +107,7 @@ async function fetchCatalog({
   dataDir: string
   fetchImpl: CatalogFetch
 }): Promise<ModelsDevCatalog | Error> {
-  const response = await fetchImpl(MODELS_DEV_API_URL, { headers: { accept: 'application/json' } }).catch(
+  const response = await fetchImpl(MODELS_DEV_API_URL, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(1500) }).catch(
     (cause: unknown) =>
       new Error(`Failed to fetch ${MODELS_DEV_API_URL}`, { cause }),
   )
@@ -116,18 +126,27 @@ async function fetchCatalog({
   if (parsed instanceof Error) return parsed
   const catalog = parseCatalog(parsed)
   if (catalog instanceof Error) return catalog
+  if (!Object.keys(catalog).length) return new Error('models.dev returned an empty catalog')
   writeCatalogCache({ filePath: catalogCachePath({ dataDir }), catalog })
   return catalog
 }
 
-// Memoized per process so concurrent requests share one load
-// and the fetch runs at most once. A failed load clears the memo so a later
-// request can retry (e.g. after the network comes back).
-let catalogLoad: Promise<ModelsDevCatalog | Error> | null = null
+export const MODEL_CATALOG_REFRESH_MS = 60 * 60 * 1000
 
-/** Test hook: drop the memoized catalog so the next resolve starts over, or preset it. */
+export function hasCatalogModels(catalog: ModelsDevCatalog | Error): boolean {
+  return !(catalog instanceof Error) && Object.values(catalog).some((provider) => Object.keys(provider.models ?? {}).length > 0)
+}
+
+function catalogModifiedAt(file: string): number {
+  try { return fs.statSync(file).mtimeMs } catch { return 0 }
+}
+const catalogLoads = new Map<string, { until: number; load: Promise<ModelsDevCatalog | Error> }>()
+let testCatalog: ModelsDevCatalog | undefined
+
+/** Test hook: drop the memoized catalogs or preset the result. */
 export function resetCatalogCacheForTests(catalog?: ModelsDevCatalog): void {
-  catalogLoad = catalog ? Promise.resolve(catalog) : null
+  catalogLoads.clear()
+  testCatalog = catalog
 }
 
 export async function resolveCatalog({
@@ -137,16 +156,34 @@ export async function resolveCatalog({
   dataDir: string
   fetchImpl?: CatalogFetch
 }): Promise<ModelsDevCatalog | Error> {
-  if (!catalogLoad) {
-    catalogLoad = (async () => {
-      const cached = readCatalogFile(catalogCachePath({ dataDir }))
-      if (!(cached instanceof Error)) return cached
-      const fetched = await fetchCatalog({ dataDir, fetchImpl })
-      if (fetched instanceof Error) catalogLoad = null
+  if (testCatalog) return testCatalog
+  const memo = catalogLoads.get(dataDir)
+  if (memo && memo.until > Date.now()) return memo.load
+  const entry = { until: Infinity, load: Promise.resolve().then(async () => {
+    const file = catalogCachePath({ dataDir })
+    const cached = readCatalogFile(file)
+    const age = Date.now() - catalogModifiedAt(file)
+    if (!(cached instanceof Error) && hasCatalogModels(cached) && age < MODEL_CATALOG_REFRESH_MS) {
+      entry.until = Date.now() + MODEL_CATALOG_REFRESH_MS - age
+      return cached
+    }
+    const fetched = await fetchCatalog({ dataDir, fetchImpl })
+    if (!(fetched instanceof Error)) {
+      entry.until = Date.now() + MODEL_CATALOG_REFRESH_MS
       return fetched
-    })()
+    }
+    if (!(cached instanceof Error)) {
+      entry.until = Date.now() + 60_000
+      return cached
+    }
+    return fetched
+  }) }
+  catalogLoads.set(dataDir, entry)
+  try {
+    return await entry.load
+  } finally {
+    if (entry.until === Infinity && catalogLoads.get(dataDir) === entry) catalogLoads.delete(dataDir)
   }
-  return catalogLoad
 }
 
 // ── Validation (credentials add-key) ─────────────────────────────

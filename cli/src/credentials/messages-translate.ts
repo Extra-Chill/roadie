@@ -34,6 +34,7 @@ import type {
   Usage,
 } from '@earendil-works/pi-ai'
 import { getModel } from '@earendil-works/pi-ai/compat'
+import type { ModelFields } from './model-fields.js'
 
 type Json = Record<string, unknown>
 type Block = Json & { type?: unknown }
@@ -159,24 +160,26 @@ export function anthropicRequestToContext(payload: Json, now: number = Date.now(
  * knows the provider and model (its compat is exact), otherwise a generic
  * model whose compat pi-ai detects from the base URL.
  */
-export function piModelFor({ api, provider, modelId, baseUrl }: { api: Api; provider: string; modelId: string; baseUrl: string }): Model<Api> {
+export function piModelFor({ api, provider, modelId, baseUrl, fields }: { api: Api; provider: string; modelId: string; baseUrl: string; fields: ModelFields }): Model<Api> {
   let known: Model<Api> | undefined
   try {
     known = getModel(provider as never, modelId as never) as Model<Api> | undefined
   } catch {}
-  if (known && known.api === api) return { ...known, baseUrl }
+  // The raw pi-ai adapters accept an explicit request budget; unknown limits
+  // are not advertised or invented here. Keep pi-ai's wire compatibility.
+  const { adaptiveThinking: _adaptive, ...metadata } = fields
   return {
     id: modelId,
     name: modelId,
     api,
     provider,
     baseUrl,
-    reasoning: true,
-    input: ['text', 'image'],
-    contextWindow: 200_000,
-    maxTokens: 32_000,
+    reasoning: false,
+    input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  }
+    ...(known?.api === api && { compat: known.compat, thinkingLevelMap: known.thinkingLevelMap }),
+    ...metadata,
+  } as Model<Api>
 }
 
 /** pi-ai's Anthropic tool id rule, applied to ids from any format. */

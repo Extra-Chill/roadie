@@ -33,6 +33,8 @@ async function poolHost() {
   if (client instanceof Error) throw client
   const upstream: Array<{ url: string; headers: Headers }> = []
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).includes('/models?')) return Response.json({ data: [{ id: 'claude-opus-4-8', capabilities: { thinking: { supported: true, types: { adaptive: { supported: true } } } } }] })
+    if (String(input) === 'https://models.dev/api.json') return Response.json({})
     upstream.push({ url: String(input), headers: new Headers(init?.headers) })
     return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } })
   }
@@ -83,7 +85,7 @@ describe('pool host client endpoints', () => {
   test('the catalog lists what the client pools serve, for client keys only', async () => {
     const { key, host } = await poolHost()
     // Adaptive thinking travels with the rotation: only the host knows its entries.
-    expect(await fetchRemotePoolCatalog({ config: { url: host.baseUrl, key } })).toEqual({ rotations: { 'claude-best': { entries: ['anthropic/claude-opus-4-8'], description: 'Hard tasks' } }, adaptiveRotations: ['claude-best'] })
+    expect(await fetchRemotePoolCatalog({ config: { url: host.baseUrl, key } })).toEqual({ rotations: { 'claude-best': { entries: ['anthropic/claude-opus-4-8'], description: 'Hard tasks' } }, adaptiveRotations: ['claude-best'], models: { 'claude-best': { reasoning: true, adaptiveThinking: true } } })
     expect(await fetchRemotePoolCatalog({ config: { url: host.baseUrl, key: 'wrong' } })).toBeInstanceOf(Error)
     // A Pi process's session key is not a client key.
     const sessionKey = host.issueKey(() => 'sess')
@@ -110,7 +112,7 @@ describe('remote catalog to Pi models', () => {
     await setPoolRotation({ dataDir, poolId: SHARED_POOL_ID, name: 'subagent', entries: ['anthropic/claude-haiku-4-5'], hidden: true })
     const client = addPoolClient({ dataDir, name: 'mac-bot' })
     if (client instanceof Error) throw client
-    host = await startMessagesProxy({ dataDir, resolvePools: async () => new Error('no sessions') })
+    host = await startMessagesProxy({ dataDir, resolvePools: async () => new Error('no sessions'), fetchImpl: async () => new Response(null, { status: 503 }) })
     const catalog = await fetchRemotePoolCatalog({ config: { url: host.baseUrl, key: client.key } })
     if (catalog instanceof Error) throw catalog
     expect(catalog.rotations['subagent']).toEqual({ entries: ['anthropic/claude-haiku-4-5'], hidden: true })
@@ -123,8 +125,16 @@ describe('remote catalog to Pi models', () => {
   })
 
   test('drops malformed records and ignores adaptive names outside the catalog', async () => {
-    const fetchImpl = async () => new Response(JSON.stringify({ rotations: { tier: { entries: ['a/m', 42], description: 'Routine', hidden: true }, empty: { entries: [] }, broken: ['a/m'], phony: { entries: ['a/m'], hidden: 'yes' } }, adaptiveRotations: ['tier', 'missing'] }), { status: 200 })
-    expect(await fetchRemotePoolCatalog({ config: { url: 'http://pool', key: 'k' }, fetchImpl })).toEqual({ rotations: { tier: { entries: ['a/m'], description: 'Routine', hidden: true }, phony: { entries: ['a/m'] } }, adaptiveRotations: ['tier'] })
+    const fetchImpl = async () => Response.json({
+      rotations: { tier: { entries: ['a/m', 42], description: 'Routine', hidden: true }, empty: { entries: [] }, broken: ['a/m'], phony: { entries: ['a/m'], hidden: 'yes' } },
+      adaptiveRotations: ['tier', 'missing'],
+      models: { tier: { contextWindow: 5000, maxTokens: -1, input: ['image', 42], reasoning: 'yes', adaptiveThinking: true }, missing: { contextWindow: 1000 } },
+    })
+    expect(await fetchRemotePoolCatalog({ config: { url: 'http://pool', key: 'k' }, fetchImpl })).toEqual({
+      rotations: { tier: { entries: ['a/m'], description: 'Routine', hidden: true }, phony: { entries: ['a/m'] } },
+      adaptiveRotations: ['tier'],
+      models: { tier: { contextWindow: 5000, adaptiveThinking: true } },
+    })
   })
 })
 

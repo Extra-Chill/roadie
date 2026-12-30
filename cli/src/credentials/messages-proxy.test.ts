@@ -26,6 +26,7 @@ async function setup(responses: Array<() => Response>) {
   await setPoolRotation({ dataDir, poolId: SHARED_POOL_ID, name: 'claude-best', entries: ['anthropic/claude-opus-4-8'] })
   const seen: Seen[] = []
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).includes('/models?') || String(input) === 'https://models.dev/api.json') return Response.json({}, { status: 503 })
     seen.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) })
     return responses.shift()!()
   }
@@ -160,6 +161,7 @@ test.each([
       resolvePools: async () => SHARED_POOL_ID,
       catalog: {},
       fetchImpl: async (input, init) => {
+        if (String(input).includes('/models?') || String(input) === 'https://models.dev/api.json') return Response.json({}, { status: 503 })
         calls.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) })
         return calls.length === 1
           ? Response.json({ error: { message } }, { status, headers: { 'retry-after': '120' } })
@@ -213,6 +215,7 @@ async function mixedSetup(responses: Array<() => Response>, {
   await setPoolRotation({ dataDir, poolId: SHARED_POOL_ID, name: 'subagent', entries: rotation })
   const seen: Call[] = []
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).includes('/models?') || String(input) === 'https://models.dev/api.json') return Response.json({}, { status: 503 })
     seen.push({ url: String(input instanceof Request ? input.url : input), headers: new Headers(init?.headers), body: typeof init?.body === 'string' ? init.body : init?.body instanceof Uint8Array ? zlib.zstdDecompressSync(init.body).toString('utf8') : String(init?.body ?? '') })
     const next = responses.shift()
     if (!next) throw new Error(`unexpected upstream call ${String(input)}`)
@@ -507,6 +510,7 @@ describe('messages proxy: pool exhaustion (#532)', () => {
       now: () => clock,
       fetchImpl: async (input) => {
         const url = String(input)
+        if (url.includes('/models?') || url === 'https://models.dev/api.json') return Response.json({}, { status: 503 })
         urls.push(url)
         if (url.includes('/oauth/token')) return Response.json({ error: 'invalid_grant' }, { status: 400 })
         return new Response('{}', { status: 429, headers: { 'retry-after': '60' } })
