@@ -1,5 +1,5 @@
 import { fork } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { runtimeEntry } from '../runtime-layout.js'
 import path from 'node:path'
 import { getDataDir, setDataDir } from '../config.js'
 import { childProcesses, createShutdown } from '../child-process-lifecycle.js'
@@ -44,7 +44,7 @@ export async function runAgentProcess({ generation, protocol = AGENT_PROTOCOL, e
   provider = buildPiProvider()
   sharePiProcessLimit(getDataDir())
   clearStalePiSlots(getDataDir())
-  const guard = fork(fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './agent-guard.ts' : './agent-guard.js', import.meta.url)), [], {
+  const guard = fork(runtimeEntry('agent-backend/agent-guard'), [], {
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: {},
   })
   guard.on('error', () => process.exit(1))
@@ -83,7 +83,7 @@ export async function runAgentProcess({ generation, protocol = AGENT_PROTOCOL, e
 }
 
 // A direct entry point lets the bot spawn just the agent service, not the CLI.
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === runtimeEntry('agent-backend/agent-process')) {
   const [generation, protocol, ephemeral] = process.argv.slice(2)
   void runAgentProcess({ generation: generation ?? '', protocol: Number(protocol), ephemeral: ephemeral === 'ephemeral' }).catch(error => {
     // Startup errors are relayed to the spawning bot over IPC, never argv.

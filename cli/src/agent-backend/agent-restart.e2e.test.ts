@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { fork, type ChildProcess } from 'node:child_process'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { chooseAvailableLockPort } from '../test-utils.js'
+import { fork, spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ChannelType } from 'discord.js'
@@ -12,6 +13,9 @@ import { fakeModelsJson, startFakeModelServer, type FakeMatcher, type FakePart }
 import { agentRequest, agentSockets, type AgentStatusSnapshot } from './agent-wire.js'
 
 const bin = findPi()
+const installed = process.env.ROADIE_PACKED_INSTALL
+const botId = '200000000000001062'
+const botToken = `${Buffer.from(botId).toString('base64url')}.test.token`
 const channel = '200000000000001060'
 const user = '200000000000001061'
 const cli = fileURLToPath(new URL('../../', import.meta.url))
@@ -36,24 +40,32 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
   let discord: DigitalDiscord
   let bot: ChildProcess | undefined
   let log: string
+  let lockPort: number
   let releaseAnswer: () => void
   let releaseChild: () => void
   async function startBot(protocol = 1) {
     log = ''
-    const child = bot = fork('src/agent-backend/agent-bot-fixture.ts', [], {
-      cwd: cli, execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: { ...process.env, ROADIE_DATA_DIR: root, ROADIE_PI_BIN: bin, ROADIE_PI_MODEL: 'fake/fake-1', PI_CODING_AGENT_DIR: root, PI_OFFLINE: '1',
-        ROADIE_TEST_LOGS: '1', TEST_PROTOCOL: String(protocol), TEST_REST: discord.restUrl, TEST_APP: discord.botUserId, TEST_TOKEN: discord.botToken, TEST_PROJECT: root, TEST_CHANNEL: channel },
-    })
+    const env = { ...process.env, ROADIE_DATA_DIR: root, ROADIE_PI_BIN: bin, ROADIE_PI_MODEL: 'fake/fake-1', PI_CODING_AGENT_DIR: root, PI_OFFLINE: '1',
+      ROADIE_TEST_LOGS: '1', TEST_PROTOCOL: String(protocol), TEST_REST: discord.restUrl, TEST_APP: discord.botUserId, TEST_TOKEN: discord.botToken, TEST_PROJECT: root, TEST_CHANNEL: channel }
+    const child = bot = installed
+      ? spawn(path.join(installed, 'node_modules/.bin/roadie'), ['--no-auto-upgrade', '--data-dir', root, '--channels-config', path.join(root, 'channels.json')], {
+        cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...env, HOME: root, ROADIE_VITEST: undefined, ROADIE_NO_DEFAULT_CHANNEL: '1', ROADIE_LOCK_PORT: String(lockPort), ROADIE_BOT_TOKEN: botToken, ROADIE_CREDENTIAL_POOLS: '0', ROADIE_PLUGINS: path.join(root, 'plugin.mjs') },
+      })
+      : fork('src/agent-backend/agent-bot-fixture.ts', [], {
+        cwd: cli, execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env,
+      })
     child.stdout!.on('data', chunk => { log += String(chunk) })
     child.stderr!.on('data', chunk => { log += String(chunk) })
+    const readyFile = path.join(root, 'ready')
+    fs.rmSync(readyFile, { force: true })
     let ready = false
     child.on('message', (message: { ready?: boolean }) => {
       ready ||= !!message.ready
     })
     await until(() => {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`Bot exited (${child.exitCode ?? child.signalCode})`)
-      return ready
+      return installed ? fs.existsSync(readyFile) : ready
     }, 90_000).catch(error => { throw new Error(`Bot did not become ready (protocol ${protocol}):\n${log}`, { cause: error }) })
   }
   async function stopBot() {
@@ -75,7 +87,9 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
   }
   async function posted(thread: { id: string }, text: string) {
     const get = () => discord.thread(thread.id).text()
-    await until(async () => (await get()).includes(text)).catch(error => { throw new Error(log, { cause: error }) })
+    await until(async () => (await get()).includes(text)).catch(error => {
+      throw new Error(`${log}\n${JSON.stringify(model.log.map(({ matcher, messages, tools }) => ({ matcher, tools: tools.map(tool => (tool as { function?: { name?: string } }).function?.name), last: messages.at(-1) })), null, 2)}`, { cause: error })
+    })
     expect((await get()).split(text)).toHaveLength(2)
   }
   beforeEach(async () => {
@@ -84,6 +98,10 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
     const answerPaused = new Promise<void>(resolve => { releaseAnswer = resolve })
     const childPaused = new Promise<void>(resolve => { releaseChild = resolve })
     model = await startFakeModelServer({ matchers: [
+      { id: 'roadie-tool', priority: 4, when: { latestUserTextEquals: 'ROADIE_TOOL', lastMessageRole: 'user' }, then: tool('roadie_thread_lookup', { query: 'test' }) },
+      { id: 'roadie-tool-return', priority: 5, when: { latestUserTextEquals: 'ROADIE_TOOL', lastMessageRole: 'tool', rawPromptIncludes: `<#${channel}>` }, then: reply('roadie-tool-answered') },
+      { id: 'packed-tool', priority: 4, when: { latestUserTextEquals: 'PACKED_TOOL', lastMessageRole: 'user' }, then: tool('packed_probe', {}) },
+      { id: 'packed-tool-return', priority: 5, when: { latestUserTextEquals: 'PACKED_TOOL', lastMessageRole: 'tool', rawPromptIncludes: 'packed-tool-result' }, then: reply('packed-tool-answered') },
       { id: 'command', priority: 4, when: { latestUserTextEquals: 'HOLD_COMMAND', lastMessageRole: 'user' }, then: tool('bash', { command: 'touch command-started; while [ ! -f release-command ]; do sleep 0.1; done; printf command-result' }) },
       { id: 'command-return', priority: 5, when: { latestUserTextEquals: 'HOLD_COMMAND', lastMessageRole: 'tool', rawPromptIncludes: 'command-result' }, then: reply('command-survived') },
       { id: 'steered', priority: 5, when: { latestUserTextEquals: 'ALSO_THIS' }, then: reply('steer-answered') },
@@ -95,8 +113,31 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
       { id: 'continue', priority: 6, when: { latestUserTextIncludes: 'Roadie restarted while you were working' }, then: reply('continuation-seen') },
     ] })
     fs.writeFileSync(path.join(root, 'models.json'), fakeModelsJson(model.baseUrl))
-    discord = new DigitalDiscord({ guild: { name: 'Restart', ownerId: user }, channels: [{ id: channel, name: 'test', type: ChannelType.GuildText }], users: [{ id: user, username: 'tester' }], dbUrl: `file:${path.join(root, 'twin.db')}` })
+    discord = new DigitalDiscord({ ...(installed && { botUser: { id: botId }, botToken }), guild: { name: 'Restart', ownerId: user }, channels: [{ id: channel, name: 'test', type: ChannelType.GuildText }], users: [{ id: user, username: 'tester' }], dbUrl: `file:${path.join(root, 'twin.db')}` })
     await discord.start()
+    if (installed) {
+      lockPort = await chooseAvailableLockPort({ key: root })
+      const dist = pathToFileURL(path.join(installed, 'node_modules/@extrachill/roadie/dist/')).href
+      fs.writeFileSync(path.join(root, 'channels.json'), JSON.stringify({ channels: {
+        [channel]: { directory: root, respond: 'always', threads: 'per-message', who: 'everyone' },
+      } }))
+      // This plugin is outside both Roadie and the repository. Use the actual
+      // installed store and hooks, not copies from a separate compilation.
+      fs.writeFileSync(path.join(root, 'plugin.mjs'), `
+import fs from 'node:fs'
+import { store } from '${dist}store.js'
+import { addAction } from '${dist}hooks.js'
+export function register(roadie) {
+  store.setState({ discordBaseUrl: process.env.TEST_REST })
+  addAction('ready', () => fs.writeFileSync('ready', ''))
+  roadie.addFilter('agent_tools', tools => [...tools, {
+    name: 'packed_probe', description: 'Verify the installed plugin tool',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    execute: async () => 'packed-tool-result',
+  }])
+}
+`)
+    }
     await startBot()
   }, 100_000)
   afterEach(async () => {
@@ -109,6 +150,10 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
   }, 30_000)
 
   test('command, subagent and streamed answer all finish and each reply posts once', async () => {
+    if (installed) {
+      await posted(await send('PACKED_TOOL'), 'packed-tool-answered')
+      await posted(await send('ROADIE_TOOL'), 'roadie-tool-answered')
+    }
     const command = await send('HOLD_COMMAND')
     const [task, answer] = await Promise.all([send('HOLD_TASK'), send('HOLD_ANSWER')])
     await until(() => fs.existsSync(path.join(root, 'command-started')) && model.log.some(item => item.matcher === 'child') && model.log.some(item => item.matcher === 'answer'))
@@ -134,7 +179,9 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
     expect(model.log.some(item => item.matcher === 'continue')).toBe(false)
   }, 140_000)
 
-  test('an incompatible generation drains while new turns use the new process', async () => {
+  // The installed CLI does not expose a protocol override. Keep the
+  // synthetic generation/upgrade scenarios on the source fixture.
+  test.skipIf(!!installed)('an incompatible generation drains while new turns use the new process', async () => {
     const command = await send('HOLD_COMMAND')
     await until(() => fs.existsSync(path.join(root, 'command-started')))
     const [old] = await live()
@@ -148,7 +195,7 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
     expect(model.log.some(item => item.matcher === 'continue')).toBe(false)
   }, 140_000)
 
-  test('a turn that outlives an upgrade still takes messages, while new threads use the new process', async () => {
+  test.skipIf(!!installed)('a turn that outlives an upgrade still takes messages, while new threads use the new process', async () => {
     const command = await send('HOLD_COMMAND')
     await until(() => fs.existsSync(path.join(root, 'command-started')))
     const [old] = await live()

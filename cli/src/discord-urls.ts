@@ -11,6 +11,10 @@
 import { REST } from 'discord.js'
 import { store } from './store.js'
 
+// Named exports survive the bundle's lazy boundary; importing discord.js
+// itself dynamically gives esbuild a CommonJS namespace with only default.
+export { ChannelType, RESTJSONErrorCodes, Routes } from 'discord.js'
+
 /**
  * Base URL for Discord (default: https://discord.com).
  * All REST API and raw fetch calls derive their URLs from this.

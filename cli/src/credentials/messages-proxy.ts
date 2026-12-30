@@ -26,7 +26,7 @@ import crypto from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import zlib from 'node:zlib'
-import { stream as piStream } from '@earendil-works/pi-ai/compat'
+import { registerApiProvider, stream as piStream } from '@earendil-works/pi-ai/compat'
 import type { Api, Context, Model } from '@earendil-works/pi-ai'
 import { accountServesProvider, markCooldown, parseRotationEntry, type PoolCandidate } from './router.js'
 import { isExpiredExternallyRefreshed, markUsed, needsRelogin, readPoolAccounts, readPoolRotationRecords, readPoolRotations, readPoolState, type PoolRotations, type PoolAccount, type PoolState } from './store.js'
@@ -310,7 +310,22 @@ export function uncompressedBody(init?: RequestInit): RequestInit | undefined {
   return { ...init, headers, body: zlib.zstdDecompressSync(init.body).toString('utf8') }
 }
 
+/**
+ * pi-ai imports its adapters on first use. A proxy can outlive an upgrade that
+ * replaces its files on disk, where that import fails, so load the adapters the
+ * pool uses at startup and register the loaded modules.
+ */
+async function loadModelAdapters(): Promise<void> {
+  const [codex, completions] = await Promise.all([
+    import('@earendil-works/pi-ai/api/openai-codex-responses'),
+    import('@earendil-works/pi-ai/api/openai-completions'),
+  ])
+  registerApiProvider({ api: 'openai-codex-responses', stream: codex.stream, streamSimple: codex.streamSimple })
+  registerApiProvider({ api: 'openai-completions', stream: completions.stream, streamSimple: completions.streamSimple })
+}
+
 export async function startMessagesProxy(options: MessagesProxyOptions): Promise<MessagesProxy> {
+  await loadModelAdapters()
   const keys = new Map<string, () => string | undefined>()
   const fetchImpl = options.fetchImpl ?? fetch
   const upstreamUrl = options.upstreamUrl ?? ANTHROPIC_MESSAGES_URL
@@ -562,7 +577,7 @@ export async function startMessagesProxy(options: MessagesProxyOptions): Promise
     return {
       model: piModelFor({ api: 'openai-completions', provider: candidate.provider, modelId: candidate.modelId, baseUrl: baseUrl.replace(/\/+$/, ''), fields: modelFields }),
       apiKey: account.type === 'oauth' ? account.access : account.key,
-      headers: candidate.provider === 'opencode-go' ? { 'x-opencode-session': cacheKey } : {},
+      headers: candidate.provider === 'opencode' || candidate.provider === 'opencode-go' ? { 'x-opencode-session': cacheKey } : {},
     }
   }
 

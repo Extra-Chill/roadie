@@ -27,7 +27,7 @@ pnpm run generate
 (cd discord-digital-twin && pnpm build)
 (cd cli && pnpm build)
 
-tarball="$(cd cli && pnpm exec tsx scripts/pack-release.ts --out "$root/cli/release" | tail -n 1)"
+tarball="$(cd cli && pnpm --silent run pack:release --out "$root/cli/release" | tail -n 1)"
 [[ -f "$tarball" ]] || { echo "pack-release did not produce a tarball" >&2; exit 1; }
 
 session_host="$(cd cli && pnpm exec tsx scripts/build-session-host.ts --out "$root/cli/release" | tail -n 1)"

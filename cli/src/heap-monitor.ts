@@ -6,7 +6,7 @@
 // Snapshots use v8.getHeapSnapshot() streaming API piped through gzip for ~5-10x
 // size reduction (heap snapshots are JSON, so they compress very well).
 //
-// Only active in development (detected by import.meta.filename ending in .ts).
+// Only active when running from source.
 // In production (compiled .js from npm), the monitor is a no-op to avoid filling
 // user disks with multi-GB snapshot files.
 //
@@ -17,7 +17,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
-import { fileURLToPath } from 'node:url'
+import { isSourceRuntime } from './runtime-layout.js'
 import { getDataDir } from './config.js'
 import { createLogger, LogPrefix } from './logger.js'
 
@@ -30,7 +30,6 @@ const SNAPSHOT_COOLDOWN_MS = 5 * 60 * 1000
 
 // Development detection: if this file is .ts we're running from source (tsx/ts-node).
 // Compiled npm package runs from .js files.
-const isDevelopment = fileURLToPath(import.meta.url).endsWith('.ts')
 
 let lastSnapshotTime = 0
 let monitorInterval: ReturnType<typeof setInterval> | null = null
@@ -120,7 +119,7 @@ async function checkHeapUsage(): Promise<void> {
  * (compiled .js from npm), this is a no-op to avoid filling user disks.
  */
 export function startHeapMonitor(): void {
-  if (!isDevelopment) {
+  if (!isSourceRuntime) {
     return
   }
   if (monitorInterval) {

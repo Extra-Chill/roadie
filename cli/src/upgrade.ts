@@ -6,6 +6,8 @@
 
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { packageManifest } from './runtime-layout.js'
 import { createLogger, LogPrefix } from './logger.js'
 import { execAsync } from './git-utils.js'
 
@@ -73,7 +75,7 @@ type PackageJson = { name: string; version: string; repository?: string | { url?
 
 function readPackageJson(): PackageJson {
   const require = createRequire(import.meta.url)
-  return require('../package.json') as PackageJson
+  return require(fileURLToPath(packageManifest)) as PackageJson
 }
 
 export function getPackageName(): string {

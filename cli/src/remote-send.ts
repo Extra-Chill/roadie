@@ -17,7 +17,8 @@ import path from 'node:path'
 import type http from 'node:http'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
+import { releaseChildExecArgv, runtimeEntry } from './runtime-layout.js'
 import { getDataDir, readRoadieSecret } from './config.js'
 
 type OptionKind = 'string' | 'boolean' | 'strings'
@@ -200,7 +201,7 @@ export type RemoteSendRunner = (args: string[], emit: (event: RemoteSendEvent) =
  * when running from source.
  */
 function roadieCliEntry(): string {
-  return fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url))
+  return runtimeEntry('cli')
 }
 
 /**
@@ -254,7 +255,7 @@ export const spawnRoadieSend: RemoteSendRunner = (args, emit, shellEnv) => {
   delete env.ROADIE_VITEST
   return new Promise((resolve) => {
     const entry = roadieCliEntry()
-    const child = spawn(process.execPath, [...roadieCliChildExecArgv({ execArgv: process.execArgv, entry }), entry, ...args], {
+    const child = spawn(process.execPath, [...roadieCliChildExecArgv({ execArgv: releaseChildExecArgv(), entry }), entry, ...args], {
       env,
       cwd: os.homedir(),
       stdio: ['ignore', 'pipe', 'pipe'],

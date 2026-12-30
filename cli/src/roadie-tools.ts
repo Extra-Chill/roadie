@@ -198,8 +198,7 @@ export type UserLookupDeps = {
  * commands.
  */
 async function guildLookupClient() {
-  const { Routes } = await import('discord.js')
-  const { createDiscordRest } = await import('./discord-urls.js')
+  const { Routes, createDiscordRest } = await import('./discord-urls.js')
   const { readRoadieSecret } = await import('./config.js')
   const { getThreadIdBySessionId, getBotToken } = await loadDatabaseModule()
   let rest: ReturnType<typeof createDiscordRest> | undefined
@@ -402,7 +401,7 @@ const DISCORD_SNOWFLAKE = /^\d{1,20}$/
 const DISCORD_THREAD_ONLY = 'This tool is only available in a Discord thread session'
 
 async function threadReadClient() {
-  const { ChannelType } = await import('discord.js')
+  const { ChannelType } = await import('./discord-urls.js')
   const { Routes, getRest, getThreadId } = await guildLookupClient()
   return {
     Routes,
@@ -491,7 +490,7 @@ export const roadieThreadAttachment = defineTool({
     if (!threadId || !DISCORD_SNOWFLAKE.test(threadId)) return DISCORD_THREAD_ONLY
     const rest = await getThreadRest(threadId)
     if (rest instanceof Error) return `Thread read failed: ${rest.message}`
-    const { RESTJSONErrorCodes } = await import('discord.js')
+    const { RESTJSONErrorCodes } = await import('./discord-urls.js')
     const { openThreadAttachment, openDeletedThreadAttachment } = await import('./thread-attachment.js')
     const scope = { sessionId, threadId }
     let payload: unknown
