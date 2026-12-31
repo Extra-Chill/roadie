@@ -49,30 +49,46 @@ afterEach(async () => {
 })
 
 test.each([
-  { name: 'leading', text: '<@1> hello', outcome: 'ignore' },
-  { name: 'middle', text: 'hey <@1>, what’s up?', outcome: 'ignore' },
-  { name: 'role', text: 'hey <@&3>', outcome: 'ignore' },
-  { name: 'self role wins', text: 'hey <@1> and <@&4>', outcome: 'respond' },
-  { name: 'silent reply', text: 'what’s up?', reply: '1', outcome: 'ignore' },
-  { name: 'self mention wins', text: 'hey <@1> and <@2>', reply: '1', outcome: 'respond' },
-  { name: 'self reply', text: 'what’s up?', reply: '2', outcome: 'respond' },
-  { name: 'unaddressed', text: 'what’s up?', outcome: 'respond' },
-])('Discord always intake: $name', async ({ text, reply, outcome }) => {
-  const users = [...text.matchAll(/<@(\d+)>/g)].map(([, id]) => [id!, { id }] as const)
+  { name: 'leading human', text: ' \t<@!1> hello', reason: 'opens with a mention of someone else' },
+  { name: 'leading role', text: '<@&3> hello', reason: 'opens with a mention of someone else' },
+  { name: 'mid-sentence human', text: 'hey <@1>, what’s up?' },
+  { name: 'mid-sentence role', text: 'hey <@&3>' },
+  { name: 'leading bot', text: '<@5> hello', reason: 'opens with a mention of someone else' },
+  { name: 'mid-sentence bot', text: 'hey <@5>', reason: 'mentions another bot' },
+  { name: 'mid-sentence managed bot role', text: 'hey <@&6>', reason: 'mentions another bot' },
+  { name: 'self role wins', text: '<@5> and <@&4>', directedAtBot: true },
+  { name: 'silent reply to another bot', text: 'what’s up?', reply: '5', reason: 'replies to another bot' },
+  { name: 'reply to human', text: 'what’s up?', reply: '1' },
+  { name: 'self mention wins', text: '<@!1> and <@5> and <@2>', reply: '5', directedAtBot: true },
+  { name: 'self reply with human mention', text: 'me and <@1> discussed this', reply: '2', directedAtBot: true },
+  { name: 'self reply with other bot mention', text: 'me and <@5> discussed this', reply: '2', reason: 'mentions another bot' },
+  { name: 'unaddressed', text: 'what’s up?' },
+])('Discord always intake: $name', async ({ text, reply, reason, directedAtBot }) => {
+  const users = [...text.matchAll(/<@!?(\d+)>/g)].map(([, id]) => [id!, { id, bot: id !== '1' }] as const)
   const message = {
+    content: text,
     mentions: {
       parsedUsers: new Collection(users),
-      roles: [...text.matchAll(/<@&(\d+)>/g)].map(([, id]) => ({ members: [{ id: id === '3' ? '1' : '2' }] })),
-      has: (id: string) => users.some(([userId]) => id === userId) || (id === '2' && text.includes('<@&4>')),
+      roles: [...text.matchAll(/<@&(\d+)>/g)].map(([, id]) => ({
+        tags: id === '3' ? null : { botId: id === '4' ? '2' : '5' },
+        members: new Collection([['5', { id: '5', user: { bot: true } }]]),
+      })),
     },
     reference: reply && { type: MessageReferenceType.Default, messageId: '100' },
-    fetchReference: async () => ({ author: { id: reply, bot: true } }),
+    fetchReference: async () => ({ author: { id: reply, bot: reply !== '1' } }),
   } as unknown as Message
   const direction = await discordMessageDirection(message, '2')
+  expect(direction.directionReason).toBe(reason)
+  expect(direction.directedElsewhere).toBe(Boolean(reason))
+  expect(direction.mentionsBot).toBe(Boolean(directedAtBot))
   expect(decideConversationIntake({
     policy: { respond: 'always' }, admission: null,
-    request: { ...request, text, ...direction, hasSession: false, isNewConversation: true },
-  }).outcome).toBe(outcome)
+    request: { ...request, text, ...direction, threadId: undefined, hasSession: false, isNewConversation: true, createsThread: true },
+  }).outcome).toBe(reason ? 'ignore' : 'respond')
+  expect(decideConversationIntake({
+    policy: { respond: 'always' }, admission,
+    request: { ...request, text, ...direction },
+  }).outcome).toBe(reason ? 'context' : 'respond')
 })
 
 test('provider mentioned policy overrides always; a failing command falls back', async () => {

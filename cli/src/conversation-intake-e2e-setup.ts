@@ -35,6 +35,7 @@ import { slackThreadId } from './chat-platform/slack-api.js'
 import { initTestGitRepo, chooseLockPort } from './test-utils.js'
 import { startPiTestBackend, type PiTestBackend } from './pi-test-backend.js'
 import { store } from './store.js'
+import { initLogFile } from './logger.js'
 import type { ConversationIntakeRequest } from './conversation-intake.js'
 
 type Message = { id: string; text: string; bot: boolean }
@@ -76,6 +77,7 @@ export function setupConversationIntakeSuite(platform: Platform) {
     fs.mkdirSync(project)
     initTestGitRepo(project)
     setDataDir(path.join(root, 'data'))
+    initLogFile(path.join(root, 'data'))
     process.env.ROADIE_LOCK_PORT = String(
       chooseLockPort({ key: `conversation-intake-${platform}` }),
     )
@@ -168,7 +170,10 @@ export function setupConversationIntakeSuite(platform: Platform) {
         workspaceId: 'TINTAKE',
         botUser: { id: 'UINTAKEBOT' },
         channels: [{ id: channelId, name: 'shared' }],
-        users: Object.entries(actors).map(([name, id]) => ({ id, name })),
+        users: [
+          ...Object.entries(actors).map(([name, id]) => ({ id, name })),
+          { id: 'UOTHERBOT', name: 'worker', isBot: true },
+        ],
         dbUrl: `file:${path.join(root, 'slack.db')}`,
         webhookConfig: { signingSecret: 'intake-secret' },
       })
@@ -274,6 +279,16 @@ export function setupConversationIntakeSuite(platform: Platform) {
     }
     throw new Error(`Intake scenario timed out on ${platform}`)
   }
+  async function expectDirectionLog(id: string, reason: string, context = false) {
+    const lines = () => fs.readFileSync(path.join(root, 'data', 'roadie.log'), 'utf8')
+      .split('\n').filter((line) => line.includes('[IGNORED]') && line.includes(`message=${id}:`))
+    await wait(async () => lines().length > 0)
+    const thread = context ? ` thread=${threadId}` : ''
+    const disposition = context ? ' (saved as context)' : ''
+    expect(lines().map((line) => line.slice(line.indexOf('[IGNORED]')))).toEqual([
+      `[IGNORED] channel=${channelId}${thread} message=${id}: ${reason}${disposition}`,
+    ])
+  }
   const answer = (message: Message) => message.bot && message.text.includes('intake-answer')
   async function waitReply(id: string) {
     await wait(async () =>
@@ -292,7 +307,8 @@ export function setupConversationIntakeSuite(platform: Platform) {
 
   return async function scenario() {
     await sendRoot(actors.alice, 'INTAKE_ANSWER unmentioned root')
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    const directedRoot = await sendRoot(actors.alice, `<@${actors.bob}> INTAKE_ANSWER directed root`)
+    await expectDirectionLog(directedRoot, 'opens with a mention of someone else')
     expect((await channelMessages()).filter((message) => message.bot)).toHaveLength(0)
     const starter = await sendRoot(actors.alice, `<@${botId}> INTAKE_ANSWER start`)
     if (platform === 'slack') {
@@ -312,7 +328,9 @@ export function setupConversationIntakeSuite(platform: Platform) {
     }
     await waitReply(starter)
     const sessionId = await getThreadSession(threadId)
-    await waitReply(await sendThread(actors.alice, 'INTAKE_ANSWER starter follow-up'))
+    const followUp = `INTAKE_ANSWER starter follow-up about <@${actors.bob}>` +
+      (platform === 'slack' ? ' and <@UMISSING>' : '')
+    await waitReply(await sendThread(actors.alice, followUp))
 
     const before = (await threadMessages()).filter(answer).length
     if (!sessionId) throw new Error('Missing conversation session')
@@ -322,7 +340,12 @@ export function setupConversationIntakeSuite(platform: Platform) {
       reason: 'context-only must preserve wake',
     })
     const beforeModel = await getSessionModel(sessionId)
-    await sendThread(actors.charlie, 'CONTEXT_ONLY_NOTE')
+    const beforeContexts = contexts.length
+    const directedThread = await sendThread(actors.alice, platform === 'slack'
+      ? 'CONTEXT_ONLY_NOTE for <@UOTHERBOT|worker>'
+      : `<@${actors.bob}> CONTEXT_ONLY_NOTE`)
+    await expectDirectionLog(directedThread, platform === 'slack'
+      ? 'mentions another bot' : 'opens with a mention of someone else', true)
     await wait(async () =>
       (await history()).some((entry) =>
         entry.parts.some((part) => part.kind === 'text' && part.text.includes('CONTEXT_ONLY_NOTE')),
@@ -332,9 +355,7 @@ export function setupConversationIntakeSuite(platform: Platform) {
     expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
     expect(await getSessionModel(sessionId)).toEqual(beforeModel)
     expect((await getSessionTurnAttribution(sessionId))?.actor?.id).toBe(actors.alice)
-    expect(
-      contexts.some((request) => request.event === 'turn' && request.actor?.id === actors.charlie),
-    ).toBe(false)
+    expect(contexts.slice(beforeContexts).some((request) => request.event === 'turn')).toBe(false)
     expect(getRuntime(threadId)?.state?.sessionUserId).toBe(actors.alice)
     // Even command-shaped context is data. It cannot change model/agent
     // preferences or invoke a backend command through the noReply route.

@@ -6,20 +6,22 @@
 // call to look a name up. Unknown or ambiguous names stay plain text.
 
 import { MessageReferenceType, type Message } from 'discord.js'
+import { messageDirection } from './message-direction.js'
 
 export async function discordMessageDirection(message: Message, botId: string) {
-  const explicitlyMentionsBot = message.mentions.parsedUsers.has(botId) ||
-    message.mentions.has(botId, { ignoreEveryone: true, ignoreRepliedUser: true })
+  const { parsedUsers, roles, repliedUser } = message.mentions
+  const explicitlyMentionsBot = parsedUsers.has(botId) || roles.some((role) => role.tags?.botId === botId)
   // A silent reply may not put the referenced user in the mentions payload.
-  const replied = message.mentions.repliedUser ?? (message.reference?.type === MessageReferenceType.Default && message.reference.messageId
+  const replied = repliedUser ?? (message.reference?.type === MessageReferenceType.Default && message.reference.messageId
     ? (await message.fetchReference().catch(() => undefined))?.author : undefined)
-  const directedElsewhere = !explicitlyMentionsBot && (
-    message.mentions.parsedUsers.some((user) => user.id !== botId) ||
-    message.mentions.roles.some((role) => role.members.some((member) => member.id !== botId)) ||
-    Boolean(replied?.bot && replied.id !== botId)
-  )
-  const repliesToBot = replied?.id === botId
-  return { mentionsBot: explicitlyMentionsBot || (repliesToBot && !directedElsewhere), explicitlyMentionsBot, repliesToBot, directedElsewhere }
+  return messageDirection({
+    explicitlyMentionsBot,
+    opensWithMention: /^\s*<@[!&]?\d+>/.test(message.content),
+    mentionsOtherBot: parsedUsers.some((user) => user.id !== botId && user.bot) ||
+      roles.some((role) => Boolean(role.tags?.botId && role.tags.botId !== botId)),
+    repliesToBot: replied?.id === botId,
+    repliesToOtherBot: Boolean(replied?.bot && replied.id !== botId),
+  })
 }
 
 export type MentionResolver = (name: string) => string | undefined

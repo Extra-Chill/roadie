@@ -181,6 +181,7 @@ import {
 import { createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
 import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, emitThreadRenamed } from './conversation-actions.js'
 import { discordMessageDirection, discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
+import { logDirectedElsewhere } from './message-direction.js'
 import { claimParkedForward, isBareForward, parkForward } from './forward-pairing.js'
 import { postForwardedSnapshot } from './forward-thread-snapshot.js'
 import { readConversationAdmission, resetConversationAdmission, resolveConversationIntake, recordConversationAdmission, withProvidedResponse, type IntakeDecision } from './conversation-intake.js'
@@ -750,16 +751,22 @@ export async function startDiscordBot({
       }
       const botId = discordClient.user?.id
       if (!botId) return
-      const { explicitlyMentionsBot, ...direction } = spoken || isCliInjectedPrompt
-        ? { mentionsBot: Boolean(spoken), explicitlyMentionsBot: false, repliesToBot: false, directedElsewhere: false }
+      const { explicitlyMentionsBot, directionReason, ...direction } = spoken || isCliInjectedPrompt
+        ? { mentionsBot: Boolean(spoken), explicitlyMentionsBot: false, repliesToBot: false, directedElsewhere: false, directionReason: undefined }
         : await discordMessageDirection(message, botId)
       if (isPeerBot && !message.guild) return
-      // A reply reference alone is only context, even in always mode.
+      const parentId = channel.isThread() ? channel.parentId ?? channel.id : channel.id
+      const logDirection = (outcome: 'ignore' | 'context') => logDirectedElsewhere(discordLogger, directionReason, outcome, {
+        channelId: parentId, messageId: message.id, threadId: channel.isThread() ? channel.id : undefined,
+      })
+      // A peer's reply reference alone is only context, even in always mode.
       const peerWithoutMention = isPeerBot && !explicitlyMentionsBot
-      if (peerWithoutMention && !channel.isThread() && !channelUsesChannelConversation(channel.id)) return
+      if (peerWithoutMention && !channel.isThread() && !channelUsesChannelConversation(channel.id)) {
+        logDirection('ignore')
+        return
+      }
       const { directedElsewhere, mentionsBot: botMentioned } = direction
       const localPolicy = resolveChannelPolicy(channel.id)
-      const parentId = channel.isThread() ? channel.parentId ?? channel.id : channel.id
       const provided = !isCliInjectedPrompt && localPolicy !== null && policyProviderCommand()
         ? await requestPolicy({
           platform: 'discord', guild_id: message.guildId, channel_id: parentId,
@@ -770,7 +777,10 @@ export async function startDiscordBot({
       const explicitIntake = Boolean(policy?.intake)
       // Inline conversations with explicit intake can still record traffic aimed elsewhere.
       if (!peerWithoutMention && channel.type === ChannelType.GuildText && directedElsewhere &&
-        (!explicitIntake || policy?.threads !== 'none')) return
+        (!explicitIntake || policy?.threads !== 'none')) {
+        logDirection('ignore')
+        return
+      }
 
       const order = discordTurnOrder(localPolicy, provided, botId)
       const position = order.indexOf(botId)
@@ -806,7 +816,8 @@ export async function startDiscordBot({
         if (!peerWithoutMention && !explicitIntake && mentionRequired && (channel.type === ChannelType.GuildText || isDm)) {
           const isShellCommand = content?.startsWith('!')
           if (!botMentioned && !isShellCommand) {
-            voiceLogger.log(`[IGNORED] Mention required in this channel, bot not mentioned`)
+            if (directedElsewhere) logDirection('ignore')
+            else voiceLogger.log(`[IGNORED] Mention required in this channel, bot not mentioned`)
             return
           }
         }
@@ -955,9 +966,8 @@ export async function startDiscordBot({
           !isCliInjectedPrompt &&
           !botCreatedThread
         ) {
-          discordLogger.log(
-            `Ignoring thread ${thread.id}: no existing session and bot not mentioned`,
-          )
+          if (directedElsewhere) logDirection('ignore')
+          else discordLogger.log(`Ignoring thread ${thread.id}: no existing session and bot not mentioned`)
           return
         }
 
@@ -972,7 +982,10 @@ export async function startDiscordBot({
           isShellCommand: !spoken && content.startsWith('!'),
           legacyOutcome: 'respond',
         }, policy)
-        if (intake.outcome === 'ignore') return
+        if (intake.outcome === 'ignore') {
+          logDirection('ignore')
+          return
+        }
 
         const parent = thread.parent as TextChannel | null
         let projectDirectory: string | undefined
@@ -1175,6 +1188,7 @@ export async function startDiscordBot({
             },
           }),
         })
+        if (intake.outcome === 'context') logDirection('context')
       }
 
       if (channel.type === ChannelType.GuildText || channel.type === ChannelType.DM) {
@@ -1282,7 +1296,10 @@ export async function startDiscordBot({
             isBot: author.bot,
             legacyOutcome: 'respond',
           }, policy)
-          if (intake.outcome === 'ignore') return
+          if (intake.outcome === 'ignore') {
+            logDirection('ignore')
+            return
+          }
 
           if (isNewConversation) {
             emitThreadCreated({
@@ -1351,6 +1368,7 @@ export async function startDiscordBot({
               },
             }),
           })
+          if (intake.outcome === 'context') logDirection('context')
           return
         }
 
@@ -1369,7 +1387,10 @@ export async function startDiscordBot({
           ...direction,
           isCommand: content.trimStart().startsWith('/'), legacyOutcome: 'respond',
         }, policy)
-        if (intake.outcome !== 'respond') return
+        if (intake.outcome !== 'respond') {
+          logDirection('ignore')
+          return
+        }
 
         const threadName =
           stripMentions(await getStarterMessageText(message))

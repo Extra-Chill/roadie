@@ -41,9 +41,17 @@ the existing project/channel/category/default policy lookup.
 Explicit commands and native interactions are directed to the agent, so they
 can satisfy mention-style start/join rules. `command`-only initiation still
 requires a command. Messages directed elsewhere take the `other` path rather
-than starting a judged turn. On Discord, mentions anywhere in the message,
-including resolved role mentions, and replies to other bots establish
-direction. An explicit mention of this bot wins.
+than starting a judged turn. On Discord and Slack, a message is directed
+elsewhere if it opens with a user or role mention (a user group on Slack),
+mentions another bot anywhere, or replies to another bot. On Discord, a
+bot's managed role counts as a mention of that bot. Later mentions of humans
+or ordinary roles do not establish direction. An explicit mention of Roadie
+wins, and a reply to Roadie still counts as directed at it when it mentions
+a human mid-sentence. Slack uses `users.info` when it needs to determine
+whether a user is a bot; a failed lookup does not establish bot direction.
+When Roadie leaves a message unanswered because of its direction, it logs
+`[IGNORED]` with the identifiers and reason, noting if it saved the message
+as context. The log does not include the message text.
 
 The default continuation is `eligible`, join is `mention`, and other is
 `ignore`. Start defaults to the channel's existing response rule. Without an

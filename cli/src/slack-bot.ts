@@ -76,6 +76,8 @@ import { doAction, type RoadieActions } from './hooks.js'
 import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, sendStatusNotice } from './conversation-actions.js'
 import { readConversationAdmission, resolveConversationIntake, recordConversationAdmission, withProvidedResponse } from './conversation-intake.js'
 import { policyProviderCommand, requestPolicy } from './policy-provider.js'
+import { logDirectedElsewhere } from './message-direction.js'
+import { slackMessageDirection, stripSlackSelfMentions } from './slack-mentions.js'
 import { startRuntimeIdleSweeper } from './runtime-idle-sweeper.js'
 import {
   handleSlackConnectAction,
@@ -604,19 +606,7 @@ export class NativeSlackBot {
         return null
       return { actor, person, isBot: true }
     }
-    const info = await this.api.call(
-      'users.info',
-      { user: userId },
-      z.object({
-        user: z.object({
-          id: z.string(),
-          name: z.string().optional(),
-          is_bot: z.boolean().optional(),
-          is_owner: z.boolean().optional(),
-          is_admin: z.boolean().optional(),
-        }),
-      }),
-    )
+    const info = await this.userInfo(userId)
     if (info instanceof Error) return info
     const actor = { platform: 'slack', id: userId, name: info.user.name ?? userId }
     const person = await resolvePerson({ actor, context: { guildId: this.workspaceId, channelId } })
@@ -642,6 +632,22 @@ export class NativeSlackBot {
     )
       return null
     return { actor, person, isBot: info.user.is_bot ?? false }
+  }
+
+  private userInfo(userId: string) {
+    return this.api.call(
+      'users.info',
+      { user: userId },
+      z.object({
+        user: z.object({
+          id: z.string(),
+          name: z.string().optional(),
+          is_bot: z.boolean().optional(),
+          is_owner: z.boolean().optional(),
+          is_admin: z.boolean().optional(),
+        }),
+      }),
+    )
   }
 
   /** First contact with an admitted person: one private welcome DM. */
@@ -1034,8 +1040,6 @@ export class NativeSlackBot {
     // A host-relayed root may repeat its own ts as thread_ts. That is still a
     // new platform thread, not a continuation that bypasses start policy.
     const reply = Boolean(message.thread_ts && message.thread_ts !== message.ts)
-    const repliesToBot = reply && message.parent_user_id === this.botUserId
-    const mentioned = message.text.includes(`<@${this.botUserId}>`)
     const threadTs = reply ? message.thread_ts! : message.ts
     const threadId = slackThreadId({ workspaceId: this.workspaceId, channelId: message.channel, threadTs })
     const scope = { platform: 'slack', spaceId: this.workspaceId, threadId }
@@ -1048,18 +1052,30 @@ export class NativeSlackBot {
     if (!provided?.policy && decision === 'ignore') return
     const hasSession = Boolean(await getThreadSession(threadId))
     const admission = await readConversationAdmission(scope)
-    const legacyOutcome = (decision === 'needs-mention' || decision === 'builtin' && store.getState().defaultMentionMode) && !mentioned ? 'ignore' : 'respond'
+    const { directionReason, explicitlyMentionsBot, ...direction } = await slackMessageDirection(
+      message.text, this.botUserId, reply ? message.parent_user_id : undefined,
+      async (id) => {
+        if (id === identity.actor.id) return identity.isBot
+        const info = await this.userInfo(id)
+        return !(info instanceof Error) && Boolean(info.user.is_bot)
+      },
+    )
+    const legacyOutcome = (decision === 'needs-mention' || decision === 'builtin' && store.getState().defaultMentionMode) && !direction.mentionsBot ? 'ignore' : 'respond'
+    const logDirection = (outcome: 'ignore' | 'context') => logDirectedElsewhere(logger, directionReason, outcome, {
+      channelId: message.channel, messageId: message.ts, threadId: reply ? threadId : undefined,
+    })
     const intake = await resolveConversationIntake({
       actor: identity.actor, spaceId: this.workspaceId, channelId: message.channel, threadId,
       personId: identity.person?.personId, messageId: message.ts, text: message.text,
       eligible: true, isNewConversation: !hasSession && !admission, createsThread: !reply,
-      hasSession, mentionsBot: mentioned, isCommand: message.text.trimStart().startsWith('/'),
-      directedElsewhere: /<@[A-Z0-9]+>/.test(message.text) && !mentioned,
-      repliesToBot,
+      hasSession, ...direction, isCommand: message.text.trimStart().startsWith('/'),
       isBot: Boolean(message.bot_id || message.subtype === 'bot_message'),
       legacyOutcome,
     }, withProvidedResponse(local, provided?.policy))
-    if (intake.outcome === 'ignore') return
+    if (intake.outcome === 'ignore') {
+      logDirection('ignore')
+      return
+    }
     await recordConversationAdmission({ scope, actor: identity.actor, starter: !hasSession && !admission, decision: intake, humanMessage: Boolean(message.user && !message.bot_id && message.subtype !== 'bot_message') })
     const runtime = await this.runtimeFor(message.channel, threadTs)
     if (runtime instanceof Error) return runtime
@@ -1075,7 +1091,7 @@ export class NativeSlackBot {
         createdAt: Number(threadTs) * 1000,
       })
     }
-    const prompt = message.text.replaceAll(`<@${this.botUserId}>`, '').trim()
+    const prompt = (explicitlyMentionsBot ? stripSlackSelfMentions(message.text, this.botUserId) : message.text).trim()
     const attached: Array<{ name: string; mimetype: string; bytes: Buffer }> = []
     for (const file of message.files ?? []) {
       const downloaded = await this.api.downloadFile(file.id)
@@ -1115,6 +1131,7 @@ export class NativeSlackBot {
       contextOnly: intake.outcome === 'context',
       judgeResponse: intake.judge,
     })
+    if (intake.outcome === 'context') logDirection('context')
   }
 
   // Slack slash commands do not carry a thread timestamp. Require an explicit
