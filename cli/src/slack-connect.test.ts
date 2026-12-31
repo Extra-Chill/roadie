@@ -511,7 +511,7 @@ describe('NativeSlackBot routing', () => {
     addFilter('conversation_intake', (decision, { request }) => {
       observe(decision, request)
       // Assert intake without starting a backend turn in this routing test.
-      return { outcome: 'ignore', admit: false }
+      return { outcome: 'ignore' as const, admit: false }
     })
     expect(await dispatch({
       kind: 'message',
