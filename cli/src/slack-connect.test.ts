@@ -9,7 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest'
 import { setDataDir } from './config.js'
-import { closeDatabase } from './database.js'
+import { closeDatabase, setThreadSession } from './database.js'
 import { addFilter, resetHooks } from './hooks.js'
 import { clearIdentityCache, type Capability, type Person } from './identity.js'
 import { setChannelsConfigPath } from './channel-policy.js'
@@ -21,7 +21,7 @@ import {
 } from './credentials/mcp-device-connect.js'
 import { connectButtonCustomId, setConnectFetchForTests } from './person-connect.js'
 import { resetWelcomeCache } from './person-welcome.js'
-import { isTrustedResponseUrl } from './chat-platform/slack-api.js'
+import { isTrustedResponseUrl, slackThreadId } from './chat-platform/slack-api.js'
 import {
   CONNECT_LINK_ACTION_ID,
   buildSlackConnectButtons,
@@ -486,6 +486,42 @@ describe('NativeSlackBot routing', () => {
       },
     })
     await vi.waitFor(() => expect(sent.at(-1)).toMatchObject({ kind: 'respond', text: 'That service is not available for your account.' }))
+  })
+
+  test.each([
+    { parent: 'UALERTBOT', respond: 'always', outcome: 'respond' },
+    { parent: 'B123', respond: 'always', outcome: 'respond' },
+    { parent: 'UROADIE', respond: 'mention', outcome: 'ignore' },
+    { parent: 'UROADIE', respond: 'always', intake: { continue: 'mention' }, outcome: 'ignore' },
+  ])('Slack thread rooted by $parent with respond: $respond, intake: $intake', async ({ parent, respond, intake, outcome }) => {
+    people({ UALICE: person() })
+    const config = path.join(dataDir, 'intake.json')
+    fs.writeFileSync(config, JSON.stringify({ channels: { '*': { directory: dataDir, respond, intake } } }))
+    setChannelsConfigPath(config)
+    const { instance, dispatch } = bot()
+    instance.botUserId = 'UROADIE'
+    const call = vi.fn(async (_operation: string, { user }: { user: string }) => ({
+      user: { id: user, is_bot: user === 'UALERTBOT' },
+    }))
+    Object.assign(instance.api, { call })
+    const threadTs = '100.1'
+    const threadId = slackThreadId({ workspaceId: WORKSPACE, channelId: CHANNEL, threadTs })
+    await setThreadSession(threadId, 'intake-test-session')
+    const observe = vi.fn()
+    addFilter('conversation_intake', (decision, { request }) => {
+      observe(decision, request)
+      // Assert intake without starting a backend turn in this routing test.
+      return { outcome: 'ignore' as const, admit: false }
+    })
+    expect(await dispatch({
+      kind: 'message',
+      event: { type: 'message', channel: CHANNEL, ts: '100.2', thread_ts: threadTs, parent_user_id: parent, user: 'UALICE', text: 'hello' },
+    })).toBeUndefined()
+    expect(observe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome }), expect.objectContaining({
+      hasSession: true, mentionsBot: false, directedElsewhere: false,
+      repliesToBot: parent === 'UROADIE', legacyOutcome: respond === 'mention' ? 'ignore' : 'respond',
+    }))
+    expect(call.mock.calls).toEqual([['users.info', { user: 'UALICE' }, expect.anything()]])
   })
 
   test('an admitted person’s first message triggers one welcome DM; denied speakers get none', async () => {

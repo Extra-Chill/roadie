@@ -27,6 +27,7 @@ import { initTestGitRepo, chooseLockPort } from './test-utils.js'
 import { findPi } from './agent-backend/pi/find-pi.js'
 import { startPiTestBackend, type PiTestBackend } from './pi-test-backend.js'
 import { store } from './store.js'
+import { initLogFile } from './logger.js'
 
 const alice = '200000000000003101'
 const bob = '200000000000003102'
@@ -48,6 +49,7 @@ describe.skipIf(!findPi())('threads: none on Discord', () => {
     fs.mkdirSync(project)
     initTestGitRepo(project)
     setDataDir(path.join(root, 'data'))
+    initLogFile(path.join(root, 'data'))
     process.env.ROADIE_LOCK_PORT = String(chooseLockPort({ key: 'threads-none-discord' }))
     const config = path.join(root, 'channels.json')
     fs.writeFileSync(
@@ -55,7 +57,10 @@ describe.skipIf(!findPi())('threads: none on Discord', () => {
       JSON.stringify({
         projects: { shared: { directory: project } },
         channels: {
-          [channelId]: { project: 'shared', respond: 'mention', who: 'everyone', threads: 'none' },
+          [channelId]: {
+            project: 'shared', respond: 'mention', who: 'everyone', threads: 'none',
+            intake: { continue: 'mention', other: 'context' },
+          },
         },
       }),
     )
@@ -161,6 +166,14 @@ describe.skipIf(!findPi())('threads: none on Discord', () => {
     const sessionId = await getThreadSession(channelId)
     expect(sessionId).toBeTruthy()
 
+    const directed = await send(alice, `<@${bob}> directed inline note`)
+    const directionLogs = () => fs.readFileSync(path.join(root, 'data', 'roadie.log'), 'utf8')
+      .split('\n').filter((line) => line.includes('[IGNORED]') && line.includes(`message=${directed.id}:`))
+    await wait(async () => directionLogs().length > 0)
+    expect(directionLogs().map((line) => line.slice(line.indexOf('[IGNORED]')))).toEqual([
+      `[IGNORED] channel=${channelId} message=${directed.id}: opens with a mention of someone else (saved as context)`,
+    ])
+
     const second = await send(bob, `<@${discord.botUserId}> INLINE_ANSWER second`)
     await wait(async () => Boolean(await answerTo(second.id)))
 
@@ -180,6 +193,7 @@ describe.skipIf(!findPi())('threads: none on Discord', () => {
       .join('\n')
     expect(userTexts).toContain('INLINE_ANSWER first')
     expect(userTexts).toContain('INLINE_ANSWER second')
+    expect(userTexts).toContain('directed inline note')
     expect(userTexts).not.toContain('chatter without a mention')
   }, 60_000)
 })
