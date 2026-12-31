@@ -16,19 +16,31 @@
 
 import { createLogger, LogPrefix } from '../logger.js'
 import type { TaskDelivery } from '../task-runner.js'
+import type { ThreadSessionRuntime } from '../session-handler/thread-session-runtime.js'
 
 const logger = createLogger(LogPrefix.CLI)
+
+export type ChatRecoveryResult = {
+  reattached: readonly string[]
+  resumed: readonly string[]
+}
 
 /** What a running platform hands back so the process can stop it. */
 export type ChatPlatformHandle = {
   stop(): Promise<void>
   /** Delivery bound to the running platform; takes precedence over the definition. */
   delivery?: TaskDelivery
+  /** Rebuild the runtime for an owned thread during startup recovery. */
+  resolveRuntime?(threadId: string): Promise<ThreadSessionRuntime | Error | undefined>
+  /** Reconcile persisted runs after startup recovery has finished. */
+  onRecoveryComplete?(result: ChatRecoveryResult): void | Promise<void>
 }
 
 export type ChatPlatformStartContext = {
   /** Every platform id starting in this process, in start order. */
   platformIds: string[]
+  /** When provided by the shared service runner, adapters must not recover independently. */
+  sessionRecovery?: Promise<void>
   /** Startup options from the `roadie` command that platforms may honor. */
   options: {
     restartOnboarding?: boolean
@@ -108,6 +120,23 @@ export function getChatPlatform(id: string): ChatPlatformDefinition | undefined 
 export function threadPlatformId(threadId: string): string {
   const separator = threadId.indexOf(':')
   return separator < 0 ? 'discord' : threadId.slice(0, separator)
+}
+
+export function getActiveChatPlatform(id: string): ChatPlatformHandle | undefined {
+  return activeHandles.get(id)
+}
+
+export async function notifyChatRecoveryComplete({ reattached, resumed }: ChatRecoveryResult): Promise<void> {
+  for (const [id, handle] of activeHandles) {
+    try {
+      await handle.onRecoveryComplete?.({
+        reattached: reattached.filter((threadId) => threadPlatformId(threadId) === id),
+        resumed: resumed.filter((threadId) => threadPlatformId(threadId) === id),
+      })
+    } catch (error) {
+      logger.warn(`[PLATFORM] ${id} recovery completion callback failed:`, error)
+    }
+  }
 }
 
 export function getTaskDelivery(id: string): TaskDelivery | Error {

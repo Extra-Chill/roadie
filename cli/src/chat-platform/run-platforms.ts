@@ -17,6 +17,7 @@ import { createLogger, LogPrefix } from '../logger.js'
 import { startSharedTaskRunner, stopSharedTaskRunner } from '../task-runner.js'
 import {
   getFailedChatPlatforms,
+  notifyChatRecoveryComplete,
   startChatPlatforms,
   stopActiveChatPlatforms,
   type ChatPlatformStartContext,
@@ -47,8 +48,15 @@ export async function runChatPlatforms(
   if (hrana instanceof Error) return hrana
   await initDatabase()
 
-  const started = await startChatPlatforms(context)
+  const { resumeInterruptedSessions, restorePersistedLocalQueues } = await import('../session-handler/runtime-registry.js')
+  const { holdAgentEvents } = await import('../session-handler/global-event-listener.js')
+  const { promise: sessionRecovery, resolve: finishRecovery } = Promise.withResolvers<void>()
+  // A runtime built during platform startup can start the replay stream.
+  const releaseStartupEvents = holdAgentEvents()
+  const started = await startChatPlatforms({ ...context, sessionRecovery })
   if (started instanceof Error) {
+    releaseStartupEvents()
+    finishRecovery()
     await closeDatabase()
     await stopHranaServer()
     return started
@@ -56,6 +64,25 @@ export async function runChatPlatforms(
 
   const discord = context.platformIds.includes('discord') && !getFailedChatPlatforms().some(({ id }) => id === 'discord')
   const discordClient = discord ? (await import('../discord-bot.js')).getActiveDiscordClient() : null
+  try {
+    const recoveryOptions = {
+      discordClient: discordClient ?? undefined,
+      appId: discordClient?.application?.id ?? discordClient?.user?.id,
+    }
+    // The reattachment pass installs its own event hold before yielding.
+    const recovery = resumeInterruptedSessions(recoveryOptions)
+    releaseStartupEvents()
+    const recovered = await recovery.catch((error) => {
+      logger.warn('[RUNTIME] Startup session recovery failed:', error)
+      return undefined
+    })
+    await restorePersistedLocalQueues(recoveryOptions)
+    if (recovered) await notifyChatRecoveryComplete(recovered)
+  } catch (error) {
+    logger.warn('[RUNTIME] Startup queue recovery failed:', error)
+  } finally {
+    finishRecovery()
+  }
   startSharedTaskRunner({ token: discordClient?.token ?? undefined })
   // Agent tool requests (buttons, uploads) resolve through the live runtime,
   // so plugin platforms need no resolver of their own.

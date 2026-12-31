@@ -97,7 +97,7 @@ describe.skipIf(!findPi())('restart continuation', () => {
       appId: ctx.discord.botUserId,
       consume: () => ({ resume: [], stale: [{ threadId: thread.id, sessionId: 'old' }] }),
     })
-    expect(result).toEqual({ resumed: [], notified: [thread.id] })
+    expect(result).toEqual({ reattached: [], resumed: [], notified: [thread.id] })
     expect(await ctx.discord.thread(thread.id).text()).toContain('too long ago to resume automatically')
   }, 15_000)
 })

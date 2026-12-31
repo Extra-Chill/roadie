@@ -110,7 +110,7 @@ import {
 } from './channel-management.js'
 import { store } from './store.js'
 import { claimThreadMessage, runThreadBackfill } from './discord-thread-backfill.js'
-import { backfillNote } from './thread-backfill.js'
+import { backfillNote, isSnowflake } from './thread-backfill.js'
 import { formatMessageEditNote, type MessageEditSnapshot } from './session-handler/message-edit-note.js'
 
 export {
@@ -365,7 +365,8 @@ export async function startDiscordBot({
   appId,
   discordClient,
   sharedTaskRunner = false,
-}: StartOptions & { discordClient?: Client; sharedTaskRunner?: boolean }) {
+  sessionRecovery,
+}: StartOptions & { discordClient?: Client; sharedTaskRunner?: boolean; sessionRecovery?: Promise<void> }) {
   if (!discordClient) {
     discordClient = await createDiscordClient()
   }
@@ -405,6 +406,7 @@ export async function startDiscordBot({
   const reconcileDeletedDiscordChannels = async (c: Client<true>) => {
     const mappings = await findChannelsByDirectory({})
     for (const mapping of mappings) {
+      if (!isSnowflake(mapping.channel_id)) continue
       const channel = await c.channels
         .fetch(mapping.channel_id, { force: true })
         .catch((error) => {
@@ -457,26 +459,25 @@ export async function startDiscordBot({
       )
     })
     await reconcileDeletedDiscordChannels(c)
-    await resumeInterruptedSessions({
-      discordClient: c,
-      appId: currentAppId,
-    }).catch((error) => {
-      discordLogger.warn(
-        `Failed to resume interrupted sessions: ${error instanceof Error ? error.stack : String(error)}`,
-      )
-    })
-    await restorePersistedLocalQueues({
-      discordClient: c,
-      appId: currentAppId,
-    }).catch((error) => {
-      discordLogger.warn(
-        `Failed to restore persisted local queues: ${error instanceof Error ? error.stack : String(error)}`,
-      )
-    })
-    void doAction('ready', {})
-    backfillReady = true
-    // Messages posted while Roadie was down never reach MessageCreate.
-    void runThreadBackfill({ client: c, intake: backfillIntake })
+    const afterRecovery = () => {
+      if (global.shuttingDown || !c.isReady()) return
+      void doAction('ready', {})
+      backfillReady = true
+      // Messages posted while Roadie was down never reach MessageCreate.
+      void runThreadBackfill({ client: c, intake: backfillIntake })
+    }
+    if (sessionRecovery) {
+      void sessionRecovery.then(afterRecovery)
+    } else {
+      const options = { discordClient: c, appId: currentAppId }
+      await resumeInterruptedSessions(options).catch((error) => {
+        discordLogger.warn('Failed to resume interrupted sessions:', error)
+      })
+      await restorePersistedLocalQueues(options).catch((error) => {
+        discordLogger.warn('Failed to restore persisted local queues:', error)
+      })
+      afterRecovery()
+    }
 
     // Channel logging is informational only; do it in background so startup stays responsive.
     void (async () => {
@@ -616,6 +617,8 @@ export async function startDiscordBot({
   // queueing and attribution are identical. `source` is the Discord message
   // that carries the words (for voice, the posted transcript).
   const handleDiscordIntake = async (incoming: DiscordIntake) => {
+    if (sessionRecovery && !backfillReady) await sessionRecovery
+    if (global.shuttingDown) return
     const { source: message, author, member: speakerMember, text, spoken = false, backfill } = incoming
     // Dedupe by message ID: a live event racing the startup backfill (or the
     // reverse) must not deliver the same message twice. Spoken intake reuses
