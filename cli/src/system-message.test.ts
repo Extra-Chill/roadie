@@ -207,6 +207,20 @@ describe('system-message', () => {
     expect(context).not.toContain('<system-reminder>')
   })
 
+  test.each(['wordpress'])('uses neutral prompt and turn context for %s', (platform) => {
+    const ids = { platform, sessionId: 'ses_plugin', channelId: 'chan_plugin', threadId: 'thread_plugin' }
+    const systemPrompt = getSystemMessage(ids)
+    const context = getPromptContext({ ...ids, systemPrompt, username: 'Tommy' })
+    const combined = systemPrompt + context
+
+    expect(combined).not.toMatch(/discord|slack/i)
+    expect(systemPrompt).toContain(`Your current platform is: ${platform}`)
+    expect(systemPrompt).toContain('Your current channel ID is: chan_plugin')
+    expect(combined.split(ids.threadId)).toHaveLength(2)
+    expect(context).not.toContain(ids.threadId)
+    expect(getPromptContext(ids)).toContain(`Your current thread ID is: ${ids.threadId}\n`)
+  })
+
   test('decides session and thread IDs separately, matching whole IDs', () => {
     const systemPrompt = getSystemMessage({ platform: 'slack', sessionId: 'ses_1', threadId: 'C1:22' })
     expect(getPromptContext({ platform: 'slack', sessionId: 'ses_1', threadId: 'C1:2', systemPrompt }))
