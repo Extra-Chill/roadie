@@ -186,6 +186,7 @@ const SESSION_ID_LINE_PREFIX = 'Your current session ID is: '
 const PARENT_SESSION_ID_LINE_PREFIX = 'Your parent session ID is: '
 const DISCORD_THREAD_ID_LINE_PREFIX = 'Your current Discord thread ID is: '
 const SLACK_THREAD_ID_LINE_PREFIX = 'Roadie thread: '
+const THREAD_ID_LINE_PREFIX = 'Your current thread ID is: '
 
 function getParentSessionInstructions(parentSessionId: string) {
   return `${PARENT_SESSION_ID_LINE_PREFIX}${parentSessionId}\nYou can send a message back to the parent session with:\nroadie send --session ${parentSessionId} --prompt 'your update here' --agent <current_agent>\nMessage the parent session only when the user explicitly asks you to.`
@@ -451,12 +452,15 @@ export function getPromptContext({
   const namesSession = pinnedLines.includes(`${SESSION_ID_LINE_PREFIX}${sessionId}`)
   // A fork reuses the source session's prompt. Managed prompts may name no session.
   const namesOtherSession = !namesSession && pinnedLines.some((line) => line.startsWith(SESSION_ID_LINE_PREFIX))
-  const namesThread = [DISCORD_THREAD_ID_LINE_PREFIX, SLACK_THREAD_ID_LINE_PREFIX]
+  const namesThread = [DISCORD_THREAD_ID_LINE_PREFIX, SLACK_THREAD_ID_LINE_PREFIX, THREAD_ID_LINE_PREFIX]
     .some((prefix) => pinnedLines.includes(`${prefix}${threadId}`))
+  const threadLinePrefix = platform === 'discord' ? DISCORD_THREAD_ID_LINE_PREFIX
+    : platform === 'slack' ? 'Your current Slack thread ID is: '
+    : THREAD_ID_LINE_PREFIX
   const identityLines = [
     ...(sessionId && !namesSession ? [`${SESSION_ID_LINE_PREFIX}${sessionId}`] : []),
     ...(threadId && !namesThread
-      ? [`${platform === 'discord' ? DISCORD_THREAD_ID_LINE_PREFIX : 'Your current Slack thread ID is: '}${threadId}`]
+      ? [`${threadLinePrefix}${threadId}`]
       : []),
     ...(forkOrigin ? [getForkOriginNotice(forkOrigin)] : []),
     ...(namesOtherSession && sessionId
@@ -528,7 +532,7 @@ export function getSystemMessage({
   channelId?: string
   /** Discord server/guild ID for discord_list_users tool */
   guildId?: string
-  /** Discord thread ID (the thread this session runs in) */
+  /** Chat thread ID (the thread this session runs in) */
   threadId?: string
   channelTopic?: string
   agents?: AgentInfo[]
@@ -551,36 +555,38 @@ export function getSystemMessage({
   backend?: string
 }) {
   const sessionLines = `${SESSION_ID_LINE_PREFIX}${sessionId}${backend ? `\nYour agent backend is: ${backend}` : ''}`
+  const isBuiltInPlatform = platform === 'discord' || platform === 'slack'
   // Session start reads the live catalog (local or remote) through sessionPoolCatalog().
   const rotationsSection: SystemPromptSection = { id: 'model-rotations', text: renderModelRotations(modelCatalog) }
   const commandsSection: SystemPromptSection = { id: 'commands', text: `
 ## Roadie command reference
 
 Agent shells supply the current session and platform through the environment. Replace angle-bracket placeholders with actual arguments; keep shell variables as written.
-${platform === 'slack' ? '' : '- To talk to another Discord bot, write your normal reply in the shared thread. When you need an answer, @mention the other bot with `<@USER_ID>` once, on the last line, then end your turn. Its answer arrives as your next message. Leave the mention out when you need no answer, including in the final result, so the conversation ends.\n'}- \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Upload local images as attachments so they render in chat.
+${platform === 'discord' ? '- To talk to another Discord bot, write your normal reply in the shared thread. When you need an answer, @mention the other bot with `<@USER_ID>` once, on the last line, then end your turn. Its answer arrives as your next message. Leave the mention out when you need no answer, including in the final result, so the conversation ends.\n' : ''}${isBuiltInPlatform ? `- \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Upload local images as attachments so they render in chat.
 - Discord thread history: call \`roadie_thread_messages\` (optional \`limit\` and \`before\`) to check current text and attachments, including after edits. Open files with \`roadie_thread_attachment\` (\`messageId\` and \`attachmentId\` or exact \`filename\`). Both tools read directly from this session's thread only.
 - \`roadie thread messages [--limit N] [--before <message_id>] [--json] [--download-attachments]\`: read this thread's recent messages; \`--download-attachments\` saves their files locally and prints the paths. Recover missed messages and attachments directly from thread history (for example, items posted while Roadie was down).
 - \`roadie session archive\`: archive the current thread only when the user asks, after your final message.
-- \`roadie session title 'Short title'\`: rename the current session when its scope changes.
+` : `- \`roadie send --thread "$ROADIE_THREAD_ID" --prompt 'Artifact' --notify-only --file <path>\`: share an artifact in the current thread.
+`}- \`roadie session title 'Short title'\`: rename the current session when its scope changes.
 - \`roadie send --thread "$ROADIE_THREAD_ID" --prompt 'Message'\`: continue this thread; substitute another thread ID to contact it. Add \`--wait\` to collect the result.
 - \`roadie send --channel "$ROADIE_CHANNEL_ID" --prompt 'Task'\`: start a new thread in this channel; substitute another channel ID for another project. Optional \`--agent <name>\`, \`--parent-session "$ROADIE_SESSION_ID"\`, \`--cwd <directory>\`, and repeatable \`--file <path>\`.
 - \`roadie send --channel "$ROADIE_CHANNEL_ID" --prompt 'Notice' --notify-only\`: post a standalone notification.
 - \`roadie send --thread "$ROADIE_THREAD_ID" --prompt 'Reminder' --send-at '<UTC ISO time or cron>'\`: schedule a follow-up in this thread; use \`--channel\` to schedule a new thread (optionally \`--notify-only\`).
 - \`roadie session search 'query' [--all] [--days 0]\`: find past sessions (text or /regex/flags); defaults to this project and recent history.
 - \`roadie session read <session_id> > ./session.md\`: read a session transcript; \`--thinking\` / \`--verbose\` include full details.
-- \`roadie session fork --prompt 'Task' [--channel <channel_id>] [--json]\`: copy this conversation into a new thread; omit the channel for the same project.
-- \`roadie session wait <session_id>\`: wait for a session's result and print its transcript (agent tokens can wait only on their own session; use send's --wait for delegated work).
+${isBuiltInPlatform ? `- \`roadie session fork --prompt 'Task' [--channel <channel_id>] [--json]\`: copy this conversation into a new thread; omit the channel for the same project.
+` : ''}- \`roadie session wait <session_id>\`: wait for a session's result and print its transcript (agent tokens can wait only on their own session; use send's --wait for delegated work).
 - \`roadie task list\`: discover scheduled task IDs and settings.
 - \`roadie task edit <id> --prompt 'Task' [--send-at '<UTC ISO time or cron>']\`: update an existing task; \`--agent\`, \`--model\`, \`--pre-run\`, \`--allow-concurrency\`, and \`--user\` change its settings.
 - \`roadie task delete <id>\`: remove a scheduled task.
 - \`roadie project list [--all] [--json]\`: discover project directories and channel IDs, including remote channels with \`--all\`.
 - \`roadie session list [--all] [--active] [--json]\`: discover local session IDs and status.
 - \`roadie session abort <session_id>\`: stop a mistakenly started session and keep its thread visible.
-- Channel and thread lookup by name: call the \`roadie_thread_lookup\` tool (searches this server's channels and active threads directly). \`roadie thread list --channel <channel_id> --json\` is the shell fallback and also lists archived threads.
+${isBuiltInPlatform ? `- Channel and thread lookup by name: call the \`roadie_thread_lookup\` tool (searches this server's channels and active threads directly). \`roadie thread list --channel <channel_id> --json\` is the shell fallback and also lists archived threads.
 - Reporting bugs or tooling gaps: call \`roadie_report_issue\` with a title and body to open a report directly in the configured intake channel.
 - \`roadie channel list [--guild <guild_id>] [--json]\`: find a channel ID by name (id, name, type, parent category); \`roadie send --channel '#name'\` also resolves a unique name.
 - Discord user lookup: prefer IDs from chat metadata; otherwise call the \`roadie_user_lookup\` tool (searches this thread's server directly). \`roadie user list --guild <guild_id> --query 'name'\` is the shell fallback.
-- \`roadie upgrade [--skip-restart]\`: update Roadie only when explicitly asked; isolated shells require operator approval.
+` : ''}- \`roadie upgrade [--skip-restart]\`: update Roadie only when explicitly asked; isolated shells require operator approval.
 - Debug log: \`${getDataDir()}/roadie.log\` (current bot run); see \`docs/debugging-roadie.md\` for bug-report evidence.
 ` }
   if (platform === 'slack') {
@@ -598,6 +604,15 @@ ${platform === 'slack' ? '' : '- To talk to another Discord bot, write your norm
     ]
     return applyPromptConfig({ intro: '', sections: applyFilters('system_prompt_sections', sections, { sessionId }), config: getPromptConfig() }) + '\n'
   }
+  const sleepSection: SystemPromptSection = { id: 'sleep', text: `
+## sleeping the session
+
+Use \`roadie_sleep\` to pause this session for hours or days, then continue when the time is reached. The sleep is stored in SQLite and survives bot restarts.
+Pass exactly one timing argument: \`duration\` (\`30s\`, \`2h\`, \`1d\`) or \`until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`).
+You MUST call \`roadie_sleep\` LAST, after ALL text. End the turn immediately after the call. Roadie shows a compact sleep notice on success.
+A new user message cancels the sleep. If you still need to wake later after answering, call \`roadie_sleep\` again with \`until\` set to the original UTC time.
+Treat the sleep result as confirmation that the wait is pending. Resume the waited work only on a later ${platform === 'discord' ? 'Discord' : 'chat'} message that starts with \`Woke after sleeping until\`.
+${scheduledTask ? getScheduledTaskSection(scheduledTask) : ''}` }
   const topicContext = channelTopic?.trim()
     ? `\n\n<channel-topic>\n${channelTopic.trim()}\n</channel-topic>`
     : ''
@@ -614,6 +629,38 @@ ${platform === 'slack' ? '' : '- To talk to another Discord bot, write your norm
   const parentSessionContext = parentSessionId
     ? `\n${getParentSessionInstructions(parentSessionId)}`
     : ''
+  if (platform !== 'discord') {
+    const sections: SystemPromptSection[] = [
+      { id: 'chat-output', text: 'The user is reading your messages in a chat via Roadie. Be concise and include original source links.\n' },
+      { id: 'session', text: `
+## session
+
+Your current platform is: ${platform}
+${sessionLines}${channelId ? `\nYour current channel ID is: ${channelId}` : ''}${threadId ? `\n${THREAD_ID_LINE_PREFIX}${threadId}` : ''}${parentSessionContext}
+` },
+      commandsSection,
+      { id: 'interaction', text: `
+## interaction tools
+
+Use \`question\` to ask the user a question and \`roadie_action_buttons\` for quick choices. Put the complete user-visible explanation in the \`message\` argument for \`roadie_action_buttons\`. Call either tool last.
+` },
+      { id: 'file-upload', text: `
+## sharing artifacts
+
+Share screenshots and artifacts as attachments. Use \`roadie_file_upload\` to request files from the user. Call it last, after all text.
+` },
+      sleepSection,
+      { id: 'scheduled-sends', text: `
+## scheduling guidance
+
+All scheduling uses UTC. Use a confirmed timezone or UTC equivalent; ask the user when it is unspecified. Edit an existing recurring task instead of creating a duplicate.
+` },
+      rotationsSection,
+      { id: 'channel-topic', text: topicContext },
+      { id: 'agents', text: availableAgentsContext },
+    ]
+    return applyPromptConfig({ intro: '', sections: applyFilters('system_prompt_sections', sections, { sessionId }), config: getPromptConfig() }) + '\n'
+  }
   const intro = `
 The user is reading your messages from inside Discord, via Roadie
 `
@@ -662,15 +709,7 @@ Share screenshots, generated images, visual steps, and long files as attachments
 To ask the user to upload files from their device, use \`roadie_file_upload\`. This shows a native file picker dialog in Discord. The files are downloaded to the project's \`uploads/\` directory and the tool returns the local file paths.
 You MUST call \`roadie_file_upload\` LAST, after ALL text.
 ` },
-    { id: 'sleep', text: `
-## sleeping the session
-
-Use \`roadie_sleep\` to pause this session for hours or days, then continue when the time is reached. The sleep is stored in SQLite and survives bot restarts.
-Pass exactly one timing argument: \`duration\` (\`30s\`, \`2h\`, \`1d\`) or \`until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`).
-You MUST call \`roadie_sleep\` LAST, after ALL text. End the turn immediately after the call. Roadie shows a compact sleep notice on success.
-A new user message cancels the sleep. If you still need to wake later after answering, call \`roadie_sleep\` again with \`until\` set to the original UTC time.
-Treat the sleep result as confirmation that the wait is pending. Resume the waited work only on a later Discord message that starts with \`Woke after sleeping until\`.
-${scheduledTask ? getScheduledTaskSection(scheduledTask) : ''}` },
+    sleepSection,
     { id: 'archive', text: `
 ## archiving the current thread
 
