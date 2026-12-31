@@ -459,7 +459,7 @@ export function getLatestUserMessage({
       continue
     }
     const info = event.message
-    if (info.sessionId !== sessionId || info.role !== 'user') {
+    if (info.sessionId !== sessionId || info.role !== 'user' || info.contextOnly) {
       continue
     }
     if (isInternalUserMessageId({

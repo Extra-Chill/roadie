@@ -557,7 +557,7 @@ export function getSystemMessage({
 ## Roadie command reference
 
 Agent shells supply the current session and platform through the environment. Replace angle-bracket placeholders with actual arguments; keep shell variables as written.
-- \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Upload local images as attachments so they render in chat.
+${platform === 'slack' ? '' : '- To talk to another Discord bot, write your normal reply in the shared thread. When you need an answer, @mention the other bot with `<@USER_ID>` once, on the last line, then end your turn. Its answer arrives as your next message. Leave the mention out when you need no answer, including in the final result, so the conversation ends.\n'}- \`roadie upload-to-chat <file> [files...]\` (alias: \`roadie upload-to-discord\`): share artifacts in the current thread. Upload local images as attachments so they render in chat.
 - Discord thread history: call \`roadie_thread_messages\` (optional \`limit\` and \`before\`) to check current text and attachments, including after edits. Open files with \`roadie_thread_attachment\` (\`messageId\` and \`attachmentId\` or exact \`filename\`). Both tools read directly from this session's thread only.
 - \`roadie thread messages [--limit N] [--before <message_id>] [--json] [--download-attachments]\`: read this thread's recent messages; \`--download-attachments\` saves their files locally and prints the paths. Recover missed messages and attachments directly from thread history (for example, items posted while Roadie was down).
 - \`roadie session archive\`: archive the current thread only when the user asks, after your final message.

@@ -87,6 +87,8 @@ export type AgentMessage = {
   /** Compaction summary message. */
   summary?: boolean
   finish?: string
+  /** Recorded user context that did not start a turn. */
+  contextOnly?: boolean
   /** Per-message system prompt, user messages only. */
   system?: string
   /** Ids and types of the message's parts, when the backend reports them inline. */

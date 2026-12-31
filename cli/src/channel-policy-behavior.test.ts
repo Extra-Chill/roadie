@@ -7,6 +7,8 @@ import { DigitalDiscord } from 'discord-digital-twin/src'
 import { setDataDir } from './config.js'
 import { closeDb } from './db.js'
 import { initDatabase, setChannelDirectory } from './database.js'
+import { startPiTestBackend, type PiTestBackend } from './pi-test-backend.js'
+import { disposeGlobalEventListener } from './session-handler/global-event-listener.js'
 import { startDiscordBot } from './discord-bot.js'
 import { addFilter, resetHooks } from './hooks.js'
 import { clearIdentityCache, resolvePerson, type Person } from './identity.js'
@@ -79,6 +81,7 @@ describe('Discord peer conversation intake', () => {
   let client: Client
   let intake: (message: Message) => Promise<void>
   let runDirectory: string
+  let pi: PiTestBackend | undefined
   const runtimeIds = new Set<string>()
 
   beforeEach(async () => {
@@ -121,12 +124,17 @@ describe('Discord peer conversation intake', () => {
       await this.chat.sendMessage('test answer')
       return { queued: false }
     })
-  })
+  }, 20_000)
 
   afterEach(async () => {
     for (const id of runtimeIds) disposeRuntime(id)
     runtimeIds.clear()
     vi.restoreAllMocks()
+    if (pi) {
+      disposeGlobalEventListener()
+      await pi.dispose()
+      pi = undefined
+    }
     resetHooks()
     clearIdentityCache()
     await client?.destroy()
@@ -176,6 +184,81 @@ describe('Discord peer conversation intake', () => {
     expect(await discord.channel(channelId).getThreads()).toHaveLength(0)
     expect((await discord.channel(channelId).getMessages()).filter((message) => message.author.id === discord.botUserId).map(({ id }) => id)).toEqual([botMessage.id])
   })
+
+  async function startPeerTurns(other?: 'context' | 'ignore', inline = false) {
+    vi.mocked(ThreadSessionRuntime.prototype.enqueueIncoming).mockRestore()
+    const config = path.join(runDirectory, 'peer-turns.json')
+    fs.writeFileSync(config, JSON.stringify({ channels: {
+      [channelId]: {
+        ...resolveChannelPolicy(channelId),
+        ...(inline && { threads: 'none', respond: 'mention' }),
+        ...(other && { intake: { other } }),
+      },
+    } }))
+    setChannelsConfigPath(config)
+    const busy = Promise.withResolvers<void>()
+    pi = await startPiTestBackend({
+      root: runDirectory, dataDir: runDirectory,
+      matchers: ['hold this turn', 'peer last part', 'peer queued first', 'peer queued second'].map((text) => ({
+        id: text,
+        when: { latestUserTextIncludes: text },
+        then: {
+          parts: [
+            { type: 'text-start', id: 'answer' },
+            { type: 'text-delta', id: 'answer', delta: 'peer test answer' },
+            { type: 'text-end', id: 'answer' },
+            { type: 'finish', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ],
+          ...(text === 'hold this turn' && { pause: { beforePart: 0, until: busy.promise } }),
+        },
+      })),
+    })
+    const starter = await receive(human, `<@${discord.botUserId}> hold this turn`)
+    const destination = inline ? channelId : starter.id
+    runtimeIds.add(destination)
+    await intake(starter)
+    const requests = () => pi!.modelServer.log.filter(({ messages }) =>
+      !JSON.stringify(messages[0]).includes('Generate a concise descriptive chat title'))
+    await vi.waitFor(() => expect(requests().map(({ matcher }) => matcher)).toEqual(['hold this turn']), { timeout: 10_000 })
+    const sendPeer = async (text: string) => intake(await receive(peer, text, { destination }))
+    const finish = () => busy.resolve()
+    const chat = inline ? discord.channel(destination) : discord.thread(destination)
+    const answers = async () => (await chat.getMessages()).filter(({ content }) => content === 'peer test answer')
+    return { sendPeer, requests, finish, answers }
+  }
+
+  test.each([
+    { other: undefined, inline: false },
+    { other: 'context', inline: false },
+    { other: 'ignore', inline: false },
+    { other: undefined, inline: true },
+  ] as const)('handles a split peer reply (other: $other, inline: $inline)', async ({ other, inline }) => {
+    const { sendPeer, requests, finish, answers } = await startPeerTurns(other, inline)
+    if (other !== 'context') {
+      finish()
+      await vi.waitFor(async () => expect(await answers()).toHaveLength(1), { timeout: 10_000 })
+    }
+    await sendPeer('peer untagged first part')
+    expect(requests()).toHaveLength(1)
+    await sendPeer(`peer last part\n<@${discord.botUserId}>`)
+    finish()
+    await vi.waitFor(() => expect(requests().map(({ matcher }) => matcher)).toEqual(['hold this turn', 'peer last part']), { timeout: 10_000 })
+    await vi.waitFor(async () => expect(await answers()).toHaveLength(2), { timeout: 10_000 })
+    const prompt = JSON.stringify(requests()[1]?.messages)
+    if (other === 'ignore') expect(prompt).not.toContain('peer untagged first part')
+    else expect(prompt).toMatch(/peer untagged first part.*peer last part/)
+  }, 30_000)
+
+  test('tagged messages queued by one peer arrive in a single following turn', async () => {
+    const { sendPeer, requests, finish, answers } = await startPeerTurns()
+    await sendPeer(`peer queued first\n<@${discord.botUserId}>`)
+    await sendPeer(`peer queued second\n<@${discord.botUserId}>`)
+    expect(requests()).toHaveLength(1)
+    finish()
+    await vi.waitFor(async () => expect(await answers()).toHaveLength(2), { timeout: 10_000 })
+    expect(requests().map(({ matcher }) => matcher)).toEqual(['hold this turn', 'peer queued first'])
+    expect(JSON.stringify(requests()[1]?.messages)).toMatch(/peer queued first.*peer queued second/)
+  }, 30_000)
 
   test.each(['already exists', 'creation race'])('joins the shared starter thread without turnOrder: %s', async (scenario) => {
     const message = await receive(human, `<@${discord.botUserId}> please talk to <@${peer}>`)

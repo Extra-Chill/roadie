@@ -122,6 +122,8 @@ export type IngressInput = {
   // isHostNotice). A busy session takes it at its next step boundary under
   // the running turn's rules instead of queueing it until the turn ends.
   hostNotice?: boolean
+  /** Authenticated Discord peer; wait for the next turn instead of steering. */
+  peerBot?: boolean
   // Opaque host person id resolved by the person filter for this turn.
   personId?: string
   // Credential pool override from the person filter (`credentialPool`),

@@ -44,19 +44,29 @@ export type MessageQueueOptions = {
 // Source metadata may differ within a turn; dispatch-affecting overrides may
 // not. Even identical commands/overrides keep their original per-item dispatch.
 function canShareTurn(first: QueuedMessage, next: QueuedMessage): boolean {
-  const hasOverrides = (item: QueuedMessage): boolean => Boolean(
-    item.command || item.agent || item.model || item.variant
-    || item.permissions || item.images?.length || item.injectionGuardPatterns
-    || item.parentSessionId || item.sessionStartScheduleKind
+  const hasBoundary = (item: QueuedMessage): boolean => Boolean(
+    item.command || item.parentSessionId || item.sessionStartScheduleKind
     || item.sessionStartScheduledTaskId || item.titlePrompt || item.noReply
     || item.contextOnly || item.sharedTurn || item.judgeResponse || item.isSleepWake || item.isRestartContinuation,
   )
+  if (hasBoundary(first) || hasBoundary(next)
+    || Boolean(first.peerBot) !== Boolean(next.peerBot)
+    || first.userId !== next.userId || first.personId !== next.personId
+    || first.actorVia !== next.actorVia || first.appId !== next.appId
+    || first.sourceThreadId !== next.sourceThreadId) return false
+
+  // Peer messages from the same speaker can share their resolved settings.
+  // Keep the original batching rules for people and explicit queue workflows.
+  if (first.peerBot) {
+    return first.agent === next.agent && first.model === next.model && first.variant === next.variant
+      && first.personMcpScope === next.personMcpScope
+      && JSON.stringify(first.permissions) === JSON.stringify(next.permissions)
+      && JSON.stringify(first.injectionGuardPatterns) === JSON.stringify(next.injectionGuardPatterns)
+  }
+  const hasOverrides = (item: QueuedMessage) => Boolean(
+    item.agent || item.model || item.variant || item.permissions || item.images?.length || item.injectionGuardPatterns,
+  )
   return !hasOverrides(first) && !hasOverrides(next)
-    && first.userId === next.userId
-    && first.personId === next.personId
-    && first.actorVia === next.actorVia
-    && first.appId === next.appId
-    && first.sourceThreadId === next.sourceThreadId
 }
 
 export class MessageQueue {
@@ -108,6 +118,7 @@ export class MessageQueue {
       contextOnly: input.contextOnly,
       judgeResponse: input.judgeResponse,
       sharedTurn: input.sharedTurn,
+      peerBot: input.peerBot,
       isSleepWake: input.isSleepWake,
       isRestartContinuation: input.isRestartContinuation,
     }
@@ -403,6 +414,7 @@ export class MessageQueue {
     }
     const input = batch.length === 1 ? next : {
       ...next,
+      ...(batch.some((item) => item.images?.length) ? { images: batch.flatMap((item) => item.images ?? []) } : {}),
       prompt: batch.map((item) => {
         const attribution = getPromptContext({
           platform: this.opts.chat.platform,

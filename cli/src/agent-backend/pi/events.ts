@@ -171,7 +171,7 @@ export function toAgentMessage({
 }): AgentMessage | undefined {
   const id = piMessageId(message)
   if (message.role === 'user' || isContextMessage(message)) {
-    return { id, sessionId, role: 'user', createdAt: message.timestamp }
+    return { id, sessionId, role: 'user', createdAt: message.timestamp, ...(isContextMessage(message) && { contextOnly: true }) }
   }
   if (message.role !== 'assistant') return undefined
   const assistant = message as PiAssistantMessage
@@ -277,7 +277,7 @@ export function toAgentHistory({
   return messages.flatMap((message) => {
     const agentMessage = toAgentMessage({ message, sessionId, parentId: lastUserId, completed: true })
     if (!agentMessage) return []
-    if (message.role === 'user' || isContextMessage(message)) lastUserId = agentMessage.id
+    if (message.role === 'user') lastUserId = agentMessage.id
     // History has no completion time; the creation time is the closest stable value.
     if (agentMessage.role === 'assistant') agentMessage.completedAt = message.timestamp
     return [{ message: agentMessage, parts: toAgentParts({ message, sessionId, toolResults }) }]
@@ -423,7 +423,7 @@ export class PiEventTranslator {
     const sessionId = this.sessionId
     if (message.role === 'user' || isContextMessage(message)) {
       const agentMessage = toAgentMessage({ message, sessionId, completed: true })!
-      this.lastUserId = agentMessage.id
+      if (message.role === 'user') this.lastUserId = agentMessage.id
       return [
         { type: 'message', message: agentMessage },
         ...toAgentParts({ message, sessionId }).map((part): AgentEvent => ({ type: 'part', part })),

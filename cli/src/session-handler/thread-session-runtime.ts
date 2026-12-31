@@ -2877,9 +2877,10 @@ export class ThreadSessionRuntime {
       // A host notice (a Cook completion, a CI alert) names no speaker, so
       // it steers too: queued behind a long turn it arrives after the agent
       // already acted on the event it reports.
-      const otherSpeakerMidTurn = this.isBusy() &&
-        (input.personId ?? input.userId) !== this.permissionOwner
-      if (!input.noReply && (this.judgedTurn || otherSpeakerMidTurn && !input.hostNotice)) {
+      const busy = this.isBusy()
+      const otherSpeakerMidTurn = busy && (input.personId ?? input.userId) !== this.permissionOwner
+      // Even a peer who owns the current turn gets a distinct follow-up.
+      if (!input.noReply && (this.judgedTurn || (otherSpeakerMidTurn && !input.hostNotice) || (busy && input.peerBot))) {
         deferPiTurn = true
         return
       }

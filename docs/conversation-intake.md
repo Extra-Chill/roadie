@@ -58,7 +58,16 @@ On each host, link the other bot's Discord user ID to a person with the
 `sessions` capability in your identity provider. Include that peer in the
 channel's `who` audience (for example, `who: ["person:peer-bot", "person:operator"]`).
 A peer must explicitly @mention the receiving bot to start a turn, even with
-`respond: always`; replying without a mention does not count.
+`respond: always`; replying without a mention does not count. An authorized
+peer's untagged messages are saved as context only in an existing conversation
+when there is no `intake` policy or `intake.other` is `context`.
+
+Write a normal reply in the shared thread. If you need an answer, mention the
+peer once with `<@USER_ID>` on the last line and end the turn. The peer's answer
+arrives as the next message, with untagged parts of a split reply available as
+context. Consecutive compatible messages queued from the same peer during a
+busy turn are delivered in order in one follow-up turn. Leave the mention out
+when no answer is needed, including in the final result.
 
 Use matching thread placement on both hosts: `threads: per-message` puts bots
 mentioned in the same starter message in one shared thread; `threads: none`

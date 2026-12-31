@@ -753,8 +753,10 @@ export async function startDiscordBot({
       const { explicitlyMentionsBot, ...direction } = spoken || isCliInjectedPrompt
         ? { mentionsBot: Boolean(spoken), explicitlyMentionsBot: false, repliesToBot: false, directedElsewhere: false }
         : await discordMessageDirection(message, botId)
-      // A reply reference alone must not start a peer turn, even in always mode.
-      if (isPeerBot && (!message.guild || !explicitlyMentionsBot)) return
+      if (isPeerBot && !message.guild) return
+      // A reply reference alone is only context, even in always mode.
+      const peerWithoutMention = isPeerBot && !explicitlyMentionsBot
+      if (peerWithoutMention && !channel.isThread() && !channelUsesChannelConversation(channel.id)) return
       const { directedElsewhere, mentionsBot: botMentioned } = direction
       const localPolicy = resolveChannelPolicy(channel.id)
       const parentId = channel.isThread() ? channel.parentId ?? channel.id : channel.id
@@ -767,7 +769,7 @@ export async function startDiscordBot({
       const policy = withProvidedResponse(localPolicy, provided?.policy)
       const explicitIntake = Boolean(policy?.intake)
       // Inline conversations with explicit intake can still record traffic aimed elsewhere.
-      if (channel.type === ChannelType.GuildText && directedElsewhere &&
+      if (!peerWithoutMention && channel.type === ChannelType.GuildText && directedElsewhere &&
         (!explicitIntake || policy?.threads !== 'none')) return
 
       const order = discordTurnOrder(localPolicy, provided, botId)
@@ -801,7 +803,7 @@ export async function startDiscordBot({
           (respond === 'builtin' && channel.type === ChannelType.GuildText &&
             store.getState().defaultMentionMode)
         // Mentions only gate new conversations in channels; threads continue.
-        if (!explicitIntake && mentionRequired && (channel.type === ChannelType.GuildText || isDm)) {
+        if (!peerWithoutMention && !explicitIntake && mentionRequired && (channel.type === ChannelType.GuildText || isDm)) {
           const isShellCommand = content?.startsWith('!')
           if (!botMentioned && !isShellCommand) {
             voiceLogger.log(`[IGNORED] Mention required in this channel, bot not mentioned`)
@@ -964,7 +966,7 @@ export async function startDiscordBot({
           personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
           channelId: thread.parentId ?? thread.id, threadId: thread.id, eligible: true,
           isNewConversation: !hasExistingSession && !admission, createsThread: false,
-          hasSession: Boolean(hasExistingSession), ...direction,
+          hasSession: Boolean(hasExistingSession), ...direction, peerWithoutMention,
           isCommand: content.trimStart().startsWith('/'),
           isBot: author.bot,
           isShellCommand: !spoken && content.startsWith('!'),
@@ -990,6 +992,7 @@ export async function startDiscordBot({
 
         if (projectDirectory && !fs.existsSync(projectDirectory)) {
           discordLogger.error(`Directory does not exist: ${projectDirectory}`)
+          if (peerWithoutMention) return
           await message.reply({
             content: `✗ Directory does not exist: ${JSON.stringify(projectDirectory).slice(0, 1900)}`,
             flags: NOTIFY_MESSAGE_FLAGS,
@@ -1036,6 +1039,7 @@ export async function startDiscordBot({
         }
 
         if (!promptCard && isMissingReadableMessageContent(message)) {
+          if (peerWithoutMention) return
           await message.reply({
             content: MISSING_MESSAGE_CONTENT_REPLY,
             flags: SILENT_MESSAGE_FLAGS,
@@ -1100,7 +1104,7 @@ export async function startDiscordBot({
         // being posted, so the superseded wake is dropped instead of starting a
         // turn the user already replaced. Cancellation for every other kind of
         // message happens inside runtime.enqueueIncoming().
-        const isSleepWake = Boolean(promptMarker?.sleepWake)
+        const isSleepWake = isCliInjectedPrompt && Boolean(promptMarker?.sleepWake)
         if (isSleepWake) {
           const claimedWake = promptMarker?.sleepId
             ? await consumeSessionSleepWake({ deliveryId: promptMarker.sleepId })
@@ -1121,6 +1125,7 @@ export async function startDiscordBot({
         const replies = coordinate ? await earlierReplies(async () => thread) : []
         await runtime.enqueueIncoming({
           sharedTurn: coordinate,
+          peerBot: isPeerBot,
           received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName }),
           prompt: '',
           personId: cliInjectedPersonId,
@@ -1216,6 +1221,7 @@ export async function startDiscordBot({
 
         if (!fs.existsSync(projectDirectory)) {
           discordLogger.error(`Directory does not exist: ${projectDirectory}`)
+          if (peerWithoutMention) return
           await message.reply({
             content: `✗ Directory does not exist: ${JSON.stringify(projectDirectory).slice(0, 1900)}`,
             flags: NOTIFY_MESSAGE_FLAGS,
@@ -1224,6 +1230,7 @@ export async function startDiscordBot({
         }
 
         if (isMissingReadableMessageContent(message)) {
+          if (peerWithoutMention) return
           await message.reply({
             content: MISSING_MESSAGE_CONTENT_REPLY,
             flags: SILENT_MESSAGE_FLAGS,
@@ -1232,7 +1239,7 @@ export async function startDiscordBot({
         }
 
         // ! prefix runs a shell command instead of starting a session
-        if (!spoken && !directedElsewhere && (provided?.policy !== 'mentioned' || botMentioned) && content?.startsWith('!')) {
+        if (!peerWithoutMention && !spoken && !directedElsewhere && (provided?.policy !== 'mentioned' || botMentioned) && content?.startsWith('!')) {
           const shellCmd = content.slice(1).trim()
           if (shellCmd) {
             threadIngressSlot?.release()
@@ -1270,7 +1277,7 @@ export async function startDiscordBot({
             personId: getCachedPerson({ platform: 'discord', id: author.id })?.personId, messageId: message.id, text: content,
             channelId: channel.id, threadId: channel.id, eligible: true,
             isNewConversation, createsThread: false,
-            hasSession: Boolean(hasExistingSession), ...direction,
+            hasSession: Boolean(hasExistingSession), ...direction, peerWithoutMention,
             isCommand: content.trimStart().startsWith('/'),
             isBot: author.bot,
             legacyOutcome: 'respond',
@@ -1317,6 +1324,7 @@ export async function startDiscordBot({
           const replies = coordinate ? await earlierReplies(async () => channel) : []
           await runtime.enqueueIncoming({
             sharedTurn: coordinate,
+            peerBot: isPeerBot,
             received: discordReceivedMessage({ message, text: content, displayName: speakerMember?.displayName }),
             prompt: '',
             personId: cliInjectedPersonId,

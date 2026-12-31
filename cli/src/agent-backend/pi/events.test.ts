@@ -143,7 +143,7 @@ describe('history', () => {
       ...translator.translate({ type: 'message_end', message: appended }),
     ]
     const streamed = events.find((e) => e.type === 'message')
-    expect(streamed?.type === 'message' && streamed.message.role).toBe('user')
+    expect(streamed).toMatchObject({ type: 'message', message: { role: 'user', contextOnly: true } })
     expect(events.some((e) => e.type === 'part' && e.part.kind === 'text' && e.part.messageId === 'pi-custom-50')).toBe(true)
     expect(events.filter((e) => e.type === 'message')).toHaveLength(1)
 
