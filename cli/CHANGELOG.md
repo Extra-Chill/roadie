@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.115.3] - 2026-12-31
+
+### Fixed
+- give other chat platforms a neutral system prompt
+
 ## [0.115.2] - 2026-12-31
 
 ### Fixed
