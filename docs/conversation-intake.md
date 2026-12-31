@@ -42,13 +42,18 @@ Explicit commands and native interactions are directed to the agent, so they
 can satisfy mention-style start/join rules. `command`-only initiation still
 requires a command. Messages directed elsewhere take the `other` path rather
 than starting a judged turn. On Discord and Slack, a message is directed
-elsewhere if it opens with a user or role mention (a user group on Slack),
-mentions another bot anywhere, or replies to another bot. On Discord, a
-bot's managed role counts as a mention of that bot. Later mentions of humans
-or ordinary roles do not establish direction. An explicit mention of Roadie
-wins, and a reply to Roadie still counts as directed at it when it mentions
-a human mid-sentence. Slack uses `users.info` when it needs to determine
-whether a user is a bot; a failed lookup does not establish bot direction.
+elsewhere if it opens with a user or role mention (a user group on Slack)
+or mentions another bot anywhere. Later mentions of humans or ordinary roles
+that do not include Roadie do not establish direction. An explicit mention of
+Roadie always wins, including through a Discord role it belongs to.
+
+On Discord, another bot's managed role counts as a mention of that bot. A
+reply to another bot is directed elsewhere, and a reply to Roadie still counts
+as directed at it when it mentions a human mid-sentence. On Slack, the thread's
+root author does not establish direction or count as a mention. Slack uses
+`users.info` when it needs to determine whether a user is a bot; a failed
+lookup does not establish bot direction.
+
 When Roadie leaves a message unanswered because of its direction, it logs
 `[IGNORED]` with the identifiers and reason, noting if it saved the message
 as context. The log does not include the message text.
@@ -155,8 +160,10 @@ In an existing session, an untagged message from a human can be judged once
 another eligible human has spoken in the conversation. The current speaker
 counts, even on their first message. Roadie counts recorded chat messages,
 including context-only messages, not channel membership or bot/CLI posts.
-Mentions, commands, replies to Roadie, and one-human conversations do not
-use the judge instruction. Start rules and `/off` still apply.
+Mentions, commands, and one-human conversations do not use the judge
+instruction. Discord replies to Roadie also bypass the judge. Slack retains
+its existing judge bypass for follow-ups in Roadie-rooted threads. Start
+rules and `/off` still apply.
 
 A judged message runs a normal model turn with conversation history. If the
 model returns exactly `<roadie:skip/>` without calling a tool, Roadie logs the

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, test } from 'vitest'
-import { Collection, MessageReferenceType, type Message } from 'discord.js'
+import { Collection, MessageMentions, MessageReferenceType, type Message } from 'discord.js'
 import { discordMessageDirection } from './discord-mentions.js'
 import { requestPolicy, setPolicyProviderCommand } from './policy-provider.js'
 import {
@@ -57,22 +57,29 @@ test.each([
   { name: 'mid-sentence bot', text: 'hey <@5>', reason: 'mentions another bot' },
   { name: 'mid-sentence managed bot role', text: 'hey <@&6>', reason: 'mentions another bot' },
   { name: 'self role wins', text: '<@5> and <@&4>', directedAtBot: true },
+  { name: 'leading ordinary role including Roadie', text: '<@&7> hello', directedAtBot: true, selfMembership: true },
+  { name: 'mid-sentence ordinary role including Roadie', text: 'hey <@&7>', directedAtBot: true, selfMembership: true },
   { name: 'silent reply to another bot', text: 'what’s up?', reply: '5', reason: 'replies to another bot' },
   { name: 'reply to human', text: 'what’s up?', reply: '1' },
   { name: 'self mention wins', text: '<@!1> and <@5> and <@2>', reply: '5', directedAtBot: true },
   { name: 'self reply with human mention', text: 'me and <@1> discussed this', reply: '2', directedAtBot: true },
   { name: 'self reply with other bot mention', text: 'me and <@5> discussed this', reply: '2', reason: 'mentions another bot' },
   { name: 'unaddressed', text: 'what’s up?' },
-])('Discord always intake: $name', async ({ text, reply, reason, directedAtBot }) => {
+])('Discord always intake: $name', async ({ text, reply, reason, directedAtBot, selfMembership }) => {
   const users = [...text.matchAll(/<@!?(\d+)>/g)].map(([, id]) => [id!, { id, bot: id !== '1' }] as const)
   const message = {
     content: text,
     mentions: {
       parsedUsers: new Collection(users),
-      roles: [...text.matchAll(/<@&(\d+)>/g)].map(([, id]) => ({
-        tags: id === '3' ? null : { botId: id === '4' ? '2' : '5' },
-        members: new Collection([['5', { id: '5', user: { bot: true } }]]),
-      })),
+      roles: new Collection([...text.matchAll(/<@&(\d+)>/g)].map(([, id]) => [id!, {
+        id, tags: id === '4' ? { botId: '2' } : id === '6' ? { botId: '5' } : null,
+      }])),
+      has: MessageMentions.prototype.has,
+      client: { users: { resolve: () => undefined }, channels: { resolve: () => undefined } },
+      guild: {
+        roles: { resolve: () => undefined },
+        members: { resolve: (id: string) => id === '2' ? { roles: { cache: new Set(['4', '7']) } } : undefined },
+      },
     },
     reference: reply && { type: MessageReferenceType.Default, messageId: '100' },
     fetchReference: async () => ({ author: { id: reply, bot: reply !== '1' } }),
@@ -89,6 +96,15 @@ test.each([
     policy: { respond: 'always' }, admission,
     request: { ...request, text, ...direction },
   }).outcome).toBe(reason ? 'context' : 'respond')
+  if (selfMembership) {
+    expect(direction.explicitlyMentionsBot).toBe(true)
+    const policy = { respond: 'mention', intake: { continue: 'mention' } } as const
+    expect(decideConversationIntake({
+      policy, admission: null,
+      request: { ...request, text, ...direction, threadId: undefined, hasSession: false, isNewConversation: true, createsThread: true },
+    }).outcome).toBe('respond')
+    expect(decideConversationIntake({ policy, admission, request: { ...request, text, ...direction } }).outcome).toBe('respond')
+  }
 })
 
 test('provider mentioned policy overrides always; a failing command falls back', async () => {

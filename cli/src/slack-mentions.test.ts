@@ -11,15 +11,11 @@ test.each([
   { text: 'hey <@U123|teammate> and <@U123>', lookups: ['U123'] },
   { text: 'hey <@UMISSING>', lookups: ['UMISSING'] },
   { text: 'hey <@UBOT|worker> and <@U123>', reason: 'mentions another bot', lookups: ['UBOT'] },
-  { text: '<@U123> and <@UBOT> and <@UROADIE|roadie>', parent: 'UBOT', directedAtBot: true, lookups: [] },
-  { text: 'hey <@U123>', parent: 'UROADIE', directedAtBot: true, lookups: ['U123'] },
-  { text: 'hello', parent: 'UBOT', reason: 'replies to another bot', lookups: ['UBOT'] },
-  { text: 'hello', parent: 'U123', lookups: ['U123'] },
-  { text: 'hey <@U123>', parent: 'U123', lookups: ['U123'] },
-  { text: 'hey <@U123>', parent: 'B123', reason: 'replies to another bot', lookups: [] },
-])('Slack direction: $text (parent: $parent)', async ({ text, parent, reason, lookups, directedAtBot }) => {
+  { text: 'hey <@B123>', reason: 'mentions another bot', lookups: [] },
+  { text: '<@U123> and <@UBOT> and <@UROADIE|roadie>', directedAtBot: true, lookups: [] },
+])('Slack direction: $text', async ({ text, reason, lookups, directedAtBot }) => {
   const isBotUser = vi.fn(async (id: string) => id === 'UBOT')
-  const direction = await slackMessageDirection(text, 'UROADIE', parent, isBotUser)
+  const direction = await slackMessageDirection(text, 'UROADIE', isBotUser)
   expect(direction.directionReason).toBe(reason)
   expect(direction.directedElsewhere).toBe(Boolean(reason))
   expect(direction.mentionsBot).toBe(Boolean(directedAtBot))

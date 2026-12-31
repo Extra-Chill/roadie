@@ -1052,15 +1052,18 @@ export class NativeSlackBot {
     if (!provided?.policy && decision === 'ignore') return
     const hasSession = Boolean(await getThreadSession(threadId))
     const admission = await readConversationAdmission(scope)
-    const { directionReason, explicitlyMentionsBot, ...direction } = await slackMessageDirection(
-      message.text, this.botUserId, reply ? message.parent_user_id : undefined,
+    // Slack reports the root author, not a reply target. Keep the legacy
+    // judge hint, but only mentions in the text establish direction.
+    const repliesToBot = reply && message.parent_user_id === this.botUserId
+    const { directionReason, mentionsBot, directedElsewhere } = await slackMessageDirection(
+      message.text, this.botUserId,
       async (id) => {
         if (id === identity.actor.id) return identity.isBot
         const info = await this.userInfo(id)
         return !(info instanceof Error) && Boolean(info.user.is_bot)
       },
     )
-    const legacyOutcome = (decision === 'needs-mention' || decision === 'builtin' && store.getState().defaultMentionMode) && !direction.mentionsBot ? 'ignore' : 'respond'
+    const legacyOutcome = (decision === 'needs-mention' || decision === 'builtin' && store.getState().defaultMentionMode) && !mentionsBot ? 'ignore' : 'respond'
     const logDirection = (outcome: 'ignore' | 'context') => logDirectedElsewhere(logger, directionReason, outcome, {
       channelId: message.channel, messageId: message.ts, threadId: reply ? threadId : undefined,
     })
@@ -1068,7 +1071,7 @@ export class NativeSlackBot {
       actor: identity.actor, spaceId: this.workspaceId, channelId: message.channel, threadId,
       personId: identity.person?.personId, messageId: message.ts, text: message.text,
       eligible: true, isNewConversation: !hasSession && !admission, createsThread: !reply,
-      hasSession, ...direction, isCommand: message.text.trimStart().startsWith('/'),
+      hasSession, mentionsBot, directedElsewhere, repliesToBot, isCommand: message.text.trimStart().startsWith('/'),
       isBot: Boolean(message.bot_id || message.subtype === 'bot_message'),
       legacyOutcome,
     }, withProvidedResponse(local, provided?.policy))
@@ -1091,7 +1094,7 @@ export class NativeSlackBot {
         createdAt: Number(threadTs) * 1000,
       })
     }
-    const prompt = (explicitlyMentionsBot ? stripSlackSelfMentions(message.text, this.botUserId) : message.text).trim()
+    const prompt = (mentionsBot ? stripSlackSelfMentions(message.text, this.botUserId) : message.text).trim()
     const attached: Array<{ name: string; mimetype: string; bytes: Buffer }> = []
     for (const file of message.files ?? []) {
       const downloaded = await this.api.downloadFile(file.id)

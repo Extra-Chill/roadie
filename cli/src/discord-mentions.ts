@@ -10,7 +10,8 @@ import { messageDirection } from './message-direction.js'
 
 export async function discordMessageDirection(message: Message, botId: string) {
   const { parsedUsers, roles, repliedUser } = message.mentions
-  const explicitlyMentionsBot = parsedUsers.has(botId) || roles.some((role) => role.tags?.botId === botId)
+  const explicitlyMentionsBot = message.mentions.parsedUsers.has(botId) ||
+    message.mentions.has(botId, { ignoreEveryone: true, ignoreRepliedUser: true })
   // A silent reply may not put the referenced user in the mentions payload.
   const replied = repliedUser ?? (message.reference?.type === MessageReferenceType.Default && message.reference.messageId
     ? (await message.fetchReference().catch(() => undefined))?.author : undefined)
