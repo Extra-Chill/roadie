@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.115.2] - 2026-12-31
+
+### Fixed
+- preserve split peer replies and batch queued turns
+
 ## [0.115.1] - 2026-12-30
 
 ### Fixed
