@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.115.4] - 2026-12-31
+
+### Fixed
+- keep messages with incidental human mentions
+
 ## [0.115.3] - 2026-12-31
 
 ### Fixed
