@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.115.6] - 2027-01-01
+
+### Changed
+- run chat sessions without Discord dependencies
+
 ## [0.115.5] - 2027-01-01
 
 ### Fixed
