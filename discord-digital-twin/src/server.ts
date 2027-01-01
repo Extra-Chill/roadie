@@ -111,18 +111,22 @@ export type TypingEventRecord = {
   timestamp: number
 }
 
+export type MessageCreateFault = (channelId: string) => 'unavailable' | 'accepted-but-unavailable' | undefined
+
 export function createServer({
   prisma,
   botUserId,
   botToken,
   loadGatewayState,
   gatewayUrlOverride,
+  messageCreateFault,
 }: {
   prisma: PrismaClient
   botUserId: string
   botToken: string
   loadGatewayState: () => Promise<GatewayState>
   gatewayUrlOverride?: string
+  messageCreateFault?: MessageCreateFault
 }): ServerComponents {
   const state = { port: 0 }
   const typingEvents: TypingEventRecord[] = []
@@ -439,6 +443,8 @@ export function createServer({
       path: '/channels/:channel_id/messages',
       async handler({ params, request }): Promise<APIMessage> {
         const { body, form } = await readMessageBody<RESTPostAPIChannelMessageJSONBody>(request)
+        const fault = messageCreateFault?.(params.channel_id)
+        if (fault === 'unavailable') throw Response.json({}, { status: 503 })
         if ((body.content?.length ?? 0) > 2000 || String(body.nonce ?? '').length > 25) {
           throw new Response(JSON.stringify({
             code: 50035,
@@ -520,6 +526,7 @@ export function createServer({
           member ?? undefined,
         )
         gateway.broadcastMessageCreate(apiMessage, guildId ?? '')
+        if (fault === 'accepted-but-unavailable') throw Response.json({}, { status: 503 })
         return apiMessage
       },
     })
