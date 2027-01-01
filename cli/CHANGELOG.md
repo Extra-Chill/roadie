@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.116.0] - 2027-01-01
+
+### Added
+- expose waits, turn steps, and aborts to chat platforms
+
 ## [0.115.6] - 2027-01-01
 
 ### Changed
