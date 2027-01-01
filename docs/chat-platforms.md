@@ -41,6 +41,10 @@ transport it supplies for wakes and sends:
 Identity is platform-tagged, not platform-specific: the `person` filter and
 turn attribution see `actor.platform` set to the platform's registered id.
 
+The CI import guard keeps new `discord.js` imports in the Discord adapter.
+`src/chat-platform/discord-import-exceptions.txt` records older imports that
+have not moved yet. Remove entries as those imports go away; do not add new ones.
+
 ## Registering a platform from a plugin
 
 A plugin registers a platform in `register(roadie)` — the same path Discord
@@ -76,8 +80,9 @@ Inside `start()`, a platform wires its ingress to the shared runtime:
 
 1. resolve policy and admission with `resolveConversationIntake` /
    `recordConversationAdmission` (`src/conversation-intake.ts`),
-2. get a runtime with `getOrCreateRuntime({ threadId, chat })`, where `chat`
-   is its `ChatThread` (`src/chat-platform/types.ts`), and feed it with
+2. wrap the native conversation in a `ChatThread` (`src/chat-platform/types.ts`)
+   before calling `getOrCreateRuntime({ threadId, chat, projectDirectory, sdkDirectory })`.
+   The runtime requires `chat`; it never accepts a native thread. Feed it with
    `runtime.enqueueIncoming(...)`; pass the admitted platform message as
    `received` so the runtime reports it as `message_received`,
 3. register a parent resolver (`setChannelParentResolver(resolver, { key: id })`)
@@ -88,7 +93,13 @@ Conversation actions (see the README's hook tables) are shared too. The
 runtime reports `message_received` from `received` and `message_sent` for
 whatever it posts through the `ChatThread`. Return the platform's message id
 from `sendMessage`/`sendPart`, and `parts` when one call posts several
-messages. The platform calls `emitThreadCreated` (`src/conversation-actions.ts`)
+messages. If the platform distinguishes intermediate narration from answers,
+provide `formatNarration(text)`. Return `undefined` when the text should stay
+plain, for example if quoting would split it across messages. The runtime uses
+the same formatter to recognize narration it can turn back into plain text.
+`interactions.dispose()` cleans up native prompts when the runtime is disposed;
+`interactions.retireForm`, if provided, retires a form whose answer has settled.
+The platform calls `emitThreadCreated` (`src/conversation-actions.ts`)
 when it starts or adopts a thread. Pass the channel's display name, kind
 (`channel` or `direct`), and server/workspace (`{ id, name? }`) when known,
 without fetching metadata just for the hook. Omit `server` for direct
@@ -128,8 +139,11 @@ The adapter owns native destination validation and any credentials or setup
 required to write outside a user turn. Deliveries can return an `Error` or
 throw; these follow the scheduler's existing failure handling (including cron
 retries). The adapter also owns title updates through its `ChatThread`:
-Roadie calls `rename` for threads with the rename capability, or `syncTitle`
-if provided for a surface without that capability.
+Roadie calls `rename(title, { automatic: true })` for threads with the rename
+capability, or `syncTitle` if provided for a surface without that capability.
+The adapter owns naming rules and rate limits. On an automatic rename, return
+the actual name if it differs from the supplied title, `false` to skip it, or
+nothing if the supplied title was used.
 
 `roadie send --thread <platform>:…` and the same command with `--send-at`
 use the running bot rather than loading plugins in the CLI process. For an
@@ -139,11 +153,12 @@ persists scheduled sends and calls `execute` when they come due.
 
 ## Restart recovery
 
-To recover a plugin conversation after a bot restart, return an optional
+To recover a conversation after a bot restart, return an optional
 `resolveRuntime(threadId)` on the platform's start handle. Roadie waits for
 all requested platform starts to settle, then routes each thread by the prefix
 before its first colon. Use `<platform-id>:…` for your thread IDs. Only the
-owning running platform is asked; plugin IDs are never sent to Discord.
+owning running platform is asked. Discord resolves its unprefixed IDs through
+the same handle; prefixed plugin IDs are never sent to Discord.
 
 Before returning the handle, load any saved state needed to write to old
 conversations or runs. The resolver should find the existing conversation and
@@ -153,7 +168,8 @@ from `getThreadSession(threadId)`. It should not create a new conversation or
 start a turn. Return `undefined` if the conversation is gone, or return/throw
 an `Error` on failure. Roadie logs the platform and thread and continues.
 The same resolver is used for live reattachment, restart continuation, stale
-notices and saved local queues.
+notices and saved local queues. An adapter can supply `staleRestartNotice` on
+its `ChatThread` to override the default stale-turn notice.
 
 Optionally return `onRecoveryComplete({ reattached, resumed })` on the same
 handle. After Roadie finishes those recovery passes, it calls this once at

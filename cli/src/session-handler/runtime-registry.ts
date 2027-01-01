@@ -10,18 +10,14 @@ import {
   restartContinuationPrompt,
   type InterruptedSession,
 } from '../service-lifecycle.js'
-import { ChannelType, type Client, type ThreadChannel } from 'discord.js'
 import type { ChatThread } from '../chat-platform/types.js'
-import { createDiscordChatChannel } from '../chat-platform/discord.js'
+import type { ChatPlatformHandle } from '../chat-platform/registry.js'
 import * as threadState from './thread-runtime-state.js'
 import type { QueuedMessage } from './thread-runtime-state.js'
-import { channelUsesChannelConversation } from '../channel-policy.js'
 import { createLogger, LogPrefix } from '../logger.js'
-import { resolveWorkingDirectory } from '../discord-utils.js'
 import { getActiveChatPlatform, threadPlatformId } from '../chat-platform/registry.js'
-import { isSnowflake } from '../thread-backfill.js'
 import { asSubtext } from '../message-formatting.js'
-import { getThreadSession, listAllThreadQueueItems } from '../database.js'
+import { listAllThreadQueueItems } from '../database.js'
 import { ThreadSessionRuntime } from './thread-session-runtime.js'
 import { holdAgentEvents } from './global-event-listener.js'
 import { clearThreadIngress } from './thread-ingress.js'
@@ -48,7 +44,8 @@ export type RuntimeOptions = {
   channelId?: string
   appId?: string
   sessionId?: string
-} & ({ thread: ThreadChannel; chat?: never } | { chat: ChatThread; thread?: never })
+  chat: ChatThread
+}
 
 export function getOrCreateRuntime(
   opts: RuntimeOptions,
@@ -97,9 +94,8 @@ function groupQueueRowsByThread(
 }
 
 type RecoveryOptions = {
-  discordClient?: Client
-  resolveRuntime?: (threadId: string) => Promise<ThreadSessionRuntime | Error | undefined>
-  appId?: string
+  // Standalone adapter starts have no registry handle (e.g. the digital twin).
+  standalone?: { platformId: string; resolveRuntime: NonNullable<ChatPlatformHandle['resolveRuntime']> }
 }
 
 async function recoverThread(threadId: string, purpose: string, recover: () => Promise<void>): Promise<void> {
@@ -111,66 +107,19 @@ async function recoverThread(threadId: string, purpose: string, recover: () => P
 }
 
 /** Existing runtime for a thread, or one rebuilt by its platform after a restart. */
-async function ensureRuntimeForThread({
-  discordClient,
-  resolveRuntime,
-  threadId,
-  appId,
-  purpose,
-}: RecoveryOptions & { threadId: string; purpose: string }): Promise<ThreadSessionRuntime | undefined> {
+async function ensureRuntimeForThread(threadId: string, standalone: RecoveryOptions['standalone']): Promise<ThreadSessionRuntime> {
   const existing = runtimes.get(threadId)
   if (existing) {
     return existing
   }
   const platformId = threadPlatformId(threadId)
-  if (platformId !== 'discord') {
-    const platform = getActiveChatPlatform(platformId)
-    const runtime = platform?.resolveRuntime
-      ? await platform.resolveRuntime(threadId)
-      : platformId === 'slack' ? await resolveRuntime?.(threadId) : undefined
-    if (runtime instanceof Error) throw runtime
-    if (runtime?.threadId === threadId) return runtime
-    throw new Error('No runtime resolved by platform')
-  }
-  if (!isSnowflake(threadId)) throw new Error('Not a Discord snowflake')
-  if (!discordClient) return undefined
-  const fetched = await discordClient.channels.fetch(threadId)
-  // An inline channel conversation (`threads: none`) is keyed by its channel.
-  if (fetched?.type === ChannelType.GuildText && channelUsesChannelConversation(fetched.id)) {
-    const resolvedChannel = await resolveWorkingDirectory({ channel: fetched })
-    if (!resolvedChannel) {
-      logger.warn(`[RUNTIME] Skipping ${purpose} for channel ${threadId}: no project directory`)
-      return undefined
-    }
-    return getOrCreateRuntime({
-      threadId,
-      chat: createDiscordChatChannel(fetched),
-      projectDirectory: resolvedChannel.projectDirectory,
-      sdkDirectory: resolvedChannel.workingDirectory,
-      channelId: fetched.id,
-      appId,
-      sessionId: await getThreadSession(threadId),
-    })
-  }
-  if (!fetched?.isThread()) {
-    logger.warn(`[RUNTIME] Skipping ${purpose} for missing thread ${threadId}`)
-    return undefined
-  }
-  const resolved = await resolveWorkingDirectory({ channel: fetched })
-  if (!resolved) {
-    logger.warn(`[RUNTIME] Skipping ${purpose} for thread ${threadId}: no project directory`)
-    return undefined
-  }
-  const sessionId = await getThreadSession(threadId)
-  return getOrCreateRuntime({
-    threadId,
-    thread: fetched,
-    projectDirectory: resolved.projectDirectory,
-    sdkDirectory: resolved.workingDirectory,
-    channelId: fetched.parentId || fetched.id,
-    appId,
-    sessionId,
-  })
+  const platform = getActiveChatPlatform(platformId)
+  const runtime = platform?.resolveRuntime
+    ? await platform.resolveRuntime(threadId)
+    : standalone?.platformId === platformId ? await standalone.resolveRuntime(threadId) : undefined
+  if (runtime instanceof Error) throw runtime
+  if (runtime?.threadId === threadId) return runtime
+  throw new Error('No runtime resolved by platform')
 }
 
 /** Threads whose main session has a run in progress right now. */
@@ -196,11 +145,9 @@ export function snapshotBusyRuntimes(): InterruptedSession[] {
  * get a continuation turn; stale ones only get a notice in their thread.
  */
 export async function resumeInterruptedSessions({
-  discordClient,
-  resolveRuntime,
-  appId,
+  standalone,
   consume = consumeInterruptedSessions,
-}: RecoveryOptions & { consume?: typeof consumeInterruptedSessions }): Promise<{
+}: RecoveryOptions & { consume?: typeof consumeInterruptedSessions } = {}): Promise<{
   reattached: string[]; resumed: string[]; notified: string[]
 }> {
   const { resume, stale } = consume()
@@ -223,8 +170,7 @@ export async function resumeInterruptedSessions({
       if (surviving.has(sessionId)) {
         const purpose = 'live agent reattachment'
         await recoverThread(threadId, purpose, async () => {
-          const runtime = await ensureRuntimeForThread({ discordClient, resolveRuntime, threadId, appId, purpose })
-          if (!runtime) return
+          const runtime = await ensureRuntimeForThread(threadId, standalone)
           if (runtime.state?.sessionId !== sessionId) throw new Error(`Thread is not bound to surviving session ${sessionId}`)
           await runtime.restoreRunningTurn(sessionId, recovery?.owners.get(sessionId))
           if (actor?.id) threadState.setSessionUserId(threadId, actor.id)
@@ -243,11 +189,9 @@ export async function resumeInterruptedSessions({
     const { threadId } = entry
     const purpose = 'stale restart notice'
     await recoverThread(threadId, purpose, async () => {
-      const runtime = await ensureRuntimeForThread({ discordClient, resolveRuntime, threadId, appId, purpose })
-      if (!runtime) return
-      const content = threadPlatformId(threadId) === 'discord'
-        ? asSubtext('Roadie restarted while this session was running. It was too long ago to resume automatically; send a message to continue.')
-        : 'Roadie restarted while this session was running. Send a message to continue.'
+      const runtime = await ensureRuntimeForThread(threadId, standalone)
+      const content = runtime.chat.staleRestartNotice
+        ?? 'Roadie restarted while this session was running. Send a message to continue.'
       const sent = await sendStatusNotice(runtime.chat, content)
       if (sent instanceof Error) throw sent
       notified.push(threadId)
@@ -258,8 +202,7 @@ export async function resumeInterruptedSessions({
     const { threadId, sessionId } = entry
     const purpose = 'restart continuation'
     await recoverThread(threadId, purpose, async () => {
-      const runtime = await ensureRuntimeForThread({ discordClient, resolveRuntime, threadId, appId, purpose })
-      if (!runtime) return
+      const runtime = await ensureRuntimeForThread(threadId, standalone)
       // A thread rebound since the snapshot does not own the old run.
       if (runtime.state?.sessionId !== sessionId) {
         logger.log(`[RUNTIME] Thread ${threadId} moved to another session since the restart; not resuming`)
@@ -286,10 +229,8 @@ export async function resumeInterruptedSessions({
 }
 
 export async function restorePersistedLocalQueues({
-  discordClient,
-  resolveRuntime,
-  appId,
-}: RecoveryOptions): Promise<void> {
+  standalone,
+}: RecoveryOptions = {}): Promise<void> {
   const rows = await listAllThreadQueueItems()
   if (rows.length === 0) {
     return
@@ -302,8 +243,8 @@ export async function restorePersistedLocalQueues({
     }
     const purpose = 'restored queue'
     await recoverThread(threadId, purpose, async () => {
-      const runtime = await ensureRuntimeForThread({ discordClient, resolveRuntime, threadId, appId, purpose })
-      if (runtime) await runtime.dispatchAction(() => runtime.mergeRestoredQueueAndDrain(items))
+      const runtime = await ensureRuntimeForThread(threadId, standalone)
+      await runtime.dispatchAction(() => runtime.mergeRestoredQueueAndDrain(items))
     })
   }
 }
@@ -317,7 +258,7 @@ export function disposeRuntime(
     return
   }
   if (abortActiveRun) {
-    runtime.abortDeletedDiscordResource()
+    runtime.abortDeletedResource()
   }
   runtime.dispose()
   runtimes.delete(threadId)

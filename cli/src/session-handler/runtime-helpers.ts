@@ -25,24 +25,6 @@ export function delay(ms: number): Promise<void> {
   })
 }
 
-export function getTimestampFromSnowflake(snowflake: string): number | undefined {
-  const discordEpochMs = 1_420_070_400_000n
-  const snowflakeIdResult = errore.try(
-    { try: () => {
-      return BigInt(snowflake)
-    }, catch: () => {
-      return new Error('Invalid Discord snowflake')
-    } },
-  )
-  if (snowflakeIdResult instanceof Error) return undefined
-  const timestampBigInt = (snowflakeIdResult >> 22n) + discordEpochMs
-  const timestampMs = Number(timestampBigInt)
-  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
-    return undefined
-  }
-  return timestampMs
-}
-
 export function toPromptFilePart(file: DiscordFileAttachment): AgentPromptPart {
   return {
     kind: 'file',

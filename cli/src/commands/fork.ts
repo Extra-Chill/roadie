@@ -43,6 +43,7 @@ import type { DiscordFileAttachment } from '../message-formatting.js'
 import { createLogger, formatErrorChain, LogPrefix } from '../logger.js'
 import { copySessionPreferences } from './model.js'
 import { copySessionSystemPrompt } from '../system-message.js'
+import { createDiscordChatThread } from '../chat-platform/discord.js'
 import { getOrCreateRuntime } from '../session-handler/runtime-registry.js'
 import { AgentBackendError, DiscordOperationError } from '../errors.js'
 import { resolveForkWorkspace } from '../fork-workspace.js'
@@ -354,7 +355,7 @@ export async function forkSessionToThread({
 
   const runtime = getOrCreateRuntime({
     threadId: thread.id,
-    thread,
+    chat: createDiscordChatThread(thread),
     projectDirectory: forkProjectDirectory,
     sdkDirectory: forkDirectory,
     channelId,

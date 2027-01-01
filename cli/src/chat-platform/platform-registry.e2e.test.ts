@@ -40,6 +40,7 @@ import { startDiscordBot } from '../discord-bot.js'
 import { createTestChatPlatform, TestChatThread } from './test-chat-platform.js'
 import { registerChatPlatform, resetChatPlatforms, type ChatPlatformDefinition } from './registry.js'
 import { runChatPlatforms } from './run-platforms.js'
+import { createDiscordRuntimeResolver } from './discord.js'
 import { getAgentBackendProvider } from '../agent-backend/registry.js'
 import { sendViaRunningBot } from '../remote-send.js'
 import { Writable } from 'node:stream'
@@ -248,6 +249,7 @@ describe.skipIf(!findPi())('chat platform registry', () => {
           sharedTaskRunner: true,
         })
         return {
+          resolveRuntime: createDiscordRuntimeResolver(client, discord.botUserId),
           stop: async () => {
             if (discordThreadId) disposeRuntime(discordThreadId)
             await client?.destroy()

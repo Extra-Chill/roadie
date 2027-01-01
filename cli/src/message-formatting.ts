@@ -321,7 +321,6 @@ export function shouldQuoteIntermediateTextPart({
   const text = part.text ?? ''
   if (text.includes('<callout')) return false
   if (text.trim().includes('\n')) return false
-  if (!quotedTextFitsOneDiscordMessage(text)) return false
   if (nextToolName && toolKeepsLeadInTextPlain(nextToolName)) return false
   return true
 }

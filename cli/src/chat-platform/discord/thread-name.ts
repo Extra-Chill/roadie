@@ -1,6 +1,6 @@
 // Derive a Discord thread name from a session title.
 
-import { STATUS_PREFIX } from '../message-formatting.js'
+import { STATUS_PREFIX } from '../../message-formatting.js'
 
 const DISCORD_THREAD_NAME_MAX = 100
 const PRESERVED_THREAD_PREFIXES: string[] = [

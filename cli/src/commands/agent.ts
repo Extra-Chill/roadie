@@ -37,6 +37,7 @@ import {
   getRoadieMetadata,
   SILENT_MESSAGE_FLAGS,
 } from '../discord-utils.js'
+import { createDiscordChatThread } from '../chat-platform/discord.js'
 import { getOrCreateRuntime } from '../session-handler/runtime-registry.js'
 import {
   releaseCurrentThreadIngress,
@@ -709,7 +710,7 @@ async function handleQuickAgentWithPrompt({
 
     const runtime = getOrCreateRuntime({
       threadId: thread.id,
-      thread,
+      chat: createDiscordChatThread(thread),
       projectDirectory: resolved.projectDirectory,
       sdkDirectory: resolved.workingDirectory,
       channelId: thread.parentId || thread.id,
@@ -783,7 +784,7 @@ async function handleQuickAgentWithPrompt({
 
     const runtime = getOrCreateRuntime({
       threadId: thread.id,
-      thread,
+      chat: createDiscordChatThread(thread),
       projectDirectory,
       sdkDirectory: sessionDirectory,
       channelId: channel.id,

@@ -70,18 +70,14 @@ export async function runChatPlatforms(
     finishRecovery()
   }, 30_000)
   try {
-    const recoveryOptions = {
-      discordClient: discordClient ?? undefined,
-      appId: discordClient?.application?.id ?? discordClient?.user?.id,
-    }
     // The reattachment pass installs its own event hold before yielding.
-    const recovery = resumeInterruptedSessions(recoveryOptions)
+    const recovery = resumeInterruptedSessions()
     releaseStartupEvents()
     const recovered = await recovery.catch((error) => {
       logger.warn('[RUNTIME] Startup session recovery failed:', error)
       return undefined
     })
-    await restorePersistedLocalQueues(recoveryOptions)
+    await restorePersistedLocalQueues()
     if (recovered) await notifyChatRecoveryComplete(recovered)
   } catch (error) {
     logger.warn('[RUNTIME] Startup queue recovery failed:', error)

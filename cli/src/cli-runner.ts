@@ -2,6 +2,8 @@
 // Keeps cli.ts focused on command composition while preserving the bot onboarding flow.
 import type { AgentCommand, AgentDefinition } from './agent-backend/types.js'
 import { getAgentBackendProvider, resolveAgentBackendProvider } from './agent-backend/registry.js'
+import { createDiscordRuntimeResolver } from './chat-platform/discord.js'
+import type { ChatPlatformHandle } from './chat-platform/registry.js'
 import { loadPlugins, resolvePluginSpecs } from './plugins.js'
 import {
   intro,
@@ -28,6 +30,7 @@ import {
   initDatabase,
   getChannelDirectory,
   startDiscordBot,
+  getActiveDiscordClient,
   registerBotLifecycleHandlers,
   createProjectChannels,
   createDefaultRoadieChannel,
@@ -1041,11 +1044,15 @@ export async function resolveCredentials({
 export async function startDiscordPlatform(context: {
   options: CliOptions
   sessionRecovery?: Promise<void>
-}): Promise<Error | { stop(): Promise<void> }> {
+}): Promise<Error | ChatPlatformHandle> {
   await run(context.options, context.sessionRecovery)
+  const client = getActiveDiscordClient()
   // Stop is only used to roll back a partial multi-platform startup; real
   // shutdown goes through the lifecycle handlers registered in run().
-  return { stop: async () => {} }
+  return {
+    stop: async () => {},
+    resolveRuntime: client ? createDiscordRuntimeResolver(client, client.application?.id ?? client.user?.id) : undefined,
+  }
 }
 
 export async function run({

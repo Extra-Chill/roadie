@@ -12,7 +12,7 @@ import {
   type ThreadChannel,
 } from 'discord.js'
 import { channelUsesChannelConversation } from '../channel-policy.js'
-import { createDiscordChatChannel } from '../chat-platform/discord.js'
+import { createDiscordChatThread, createDiscordChatChannel } from '../chat-platform/discord.js'
 import crypto from 'node:crypto'
 import {
   deletePendingActionButtons,
@@ -160,7 +160,7 @@ async function sendClickedActionToModel({
       })
     : getOrCreateRuntime({
         threadId: thread.id,
-        thread,
+        chat: createDiscordChatThread(thread),
         projectDirectory: resolved.projectDirectory,
         sdkDirectory: resolved.workingDirectory,
         channelId: thread.parentId || thread.id,

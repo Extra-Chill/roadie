@@ -1,13 +1,8 @@
 // Chat platform seam for the session runtime.
 //
 // `ChatThread` lists the conversation operations the session runtime performs
-// on the thread it answers in, derived from its call sites. Discord is the only
-// implementation (`./discord.ts`); a second platform implements this interface
-// instead of the runtime importing that platform's SDK.
-//
-// Keep this list in sync with real call sites. Add an operation only when the
-// runtime starts using it. Interactive prompts (permissions, questions, action
-// buttons, uploads) are not part of it yet.
+// on the conversation it answers in. Each platform implements this interface
+// at ingress so the runtime does not need its SDK.
 
 /** A message the platform accepted. */
 import type { AgentFormRequest, AgentPermissionRequest } from '../agent-backend/events.js'
@@ -39,6 +34,8 @@ export type ChatInteractions = {
    * cancel, so a server never runs on a form nobody could see.
    */
   form?(input: { sessionId: string; directory: string; requestId: string; request: AgentFormRequest; silent?: boolean }): Promise<void>
+  /** Retire a form prompt after the backend settles it. */
+  retireForm?(input: { requestId: string; action: 'accept' | 'decline' | 'cancel' }): Promise<void>
   actions(input: { sessionId: string; directory: string; buttons: ActionButtonOption[]; silent?: boolean }): Promise<void>
   upload(input: { sessionId: string; directory: string; prompt: string; maxFiles: number }): Promise<string[]>
   hasQuestion(): boolean
@@ -71,6 +68,10 @@ export type ChatHistoryMessage = {
 export type ChatThread = {
   /** Optional native presentation of a backend session title. */
   syncTitle?(title: string): Promise<void | Error>
+  /** Render intermediate narration, or return undefined to leave it plain. */
+  formatNarration?(text: string): string | undefined
+  /** Override the notice for an interrupted turn that is too old to continue. */
+  readonly staleRestartNotice?: string
   /**
    * Conversations that share their container with other traffic (a channel
    * answered inline, without threads) anchor each turn's first reply to the
@@ -138,8 +139,12 @@ export type ChatThread = {
   setPendingMarker(messageId: string, on: boolean): Promise<Error | void>
   /** Show a typing indicator. */
   sendTyping(): Promise<Error | void>
-  /** Change the thread title. Rejects on failure; may be slow when rate limited. */
-  rename(name: string): Promise<void>
+  /**
+   * Change the title. For automatic updates, the platform may apply a
+   * different name (return it), decline the rename (return false), or use
+   * the name as supplied (return nothing). Rejects on failure.
+   */
+  rename(name: string, options?: { automatic?: boolean }): Promise<string | false | void>
   /** Topic of the channel holding this thread (`channelId` when the parent is not cached). */
   channelTopic(channelId?: string): Promise<string | undefined>
 }

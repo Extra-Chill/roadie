@@ -2,6 +2,7 @@
 // Without a prompt the fork waits for the user; `from:` forks from before an
 // earlier user message, so the fork's history ends where that message began.
 
+import { createDiscordRuntimeResolver } from './chat-platform/discord.js'
 import { describe, test, expect } from 'vitest'
 import { ApplicationCommandOptionType, ChannelType } from 'discord.js'
 import { findPi } from './agent-backend/pi/find-pi.js'
@@ -549,7 +550,7 @@ describe.skipIf(!findPi())('/fork', () => {
     // The durable marker outlives the runtime that created the fork.
     disposeRuntime(fork.id)
     await resumeInterruptedSessions({
-      discordClient: ctx.botClient, appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({ resume: [{ threadId: fork.id, sessionId, userId: TEST_USER_ID, username: 'fork-tester' }], stale: [] }),
     })
     await waitForFooterMessage({ discord: ctx.discord, threadId: fork.id, timeout: 8_000 })
@@ -614,7 +615,7 @@ describe.skipIf(!findPi())('/fork', () => {
 
     disposeRuntime(fork.id)
     await resumeInterruptedSessions({
-      discordClient: ctx.botClient, appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({ resume: [{ threadId: fork.id, sessionId, userId: TEST_USER_ID, username: 'fork-tester' }], stale: [] }),
     })
     const recoveryMessages = await waitForFooterMessage({ discord: ctx.discord, threadId: fork.id, timeout: 8_000 })
