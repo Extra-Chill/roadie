@@ -5,7 +5,7 @@
 // at ingress so the runtime does not need its SDK.
 
 /** A message the platform accepted. */
-import type { AgentFormRequest, AgentPermissionRequest } from '../agent-backend/events.js'
+import type { AgentFormRequest, AgentPermissionRequest, AgentToolStatus } from '../agent-backend/events.js'
 import type { AskUserQuestionInput } from '../commands/ask-question.js'
 import type { ActionButtonOption } from '../commands/action-buttons.js'
 import type { ActivitySnapshot } from '../session-handler/activity-card.js'
@@ -20,6 +20,19 @@ export type ChatActivityCards = {
   send(snapshot: ActivitySnapshot): Promise<Error | ChatMessage>
   update(messageId: string, snapshot: ActivitySnapshot): Promise<Error | void>
 }
+
+export type ChatWait = {
+  wakeAt: Date
+  reason?: string
+  wakeNow(): Promise<void>
+  cancel(): Promise<void>
+}
+
+/** Upserts for one tool or reasoning step. IDs are stable across state changes. */
+export type ChatTurnStep = { id: string; sessionId: string; messageId: string; label: string } & (
+  | { kind: 'tool'; tool: string; input: Record<string, unknown>; result?: string; state: AgentToolStatus }
+  | { kind: 'reasoning'; state: 'running' | 'completed'; result: string }
+)
 
 export type ChatInteractions = {
   /** `text` is the prompt as people see it, reported in `message_sent`. */
@@ -83,6 +96,10 @@ export type ChatThread = {
   publishTurn?(turn: { triggerId: string; replyIds: string[] }): Promise<void>
   readonly platform: string
   readonly interactions: ChatInteractions
+  /** Set or clear a wait without posting a transcript message. */
+  setWait?(wait: ChatWait | null): Promise<Error | void>
+  /** Render tool and reasoning steps instead of activity cards or text. */
+  updateTurnStep?(step: ChatTurnStep): Promise<Error | void>
   /** Rich activity cards for `collapsed` verbosity; see `ChatActivityCards`. */
   readonly activityCards?: ChatActivityCards
   /** Name the activity card summary uses (`<name> is working`). Defaults to Roadie. */

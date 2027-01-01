@@ -1,7 +1,6 @@
 // E2e coverage for the durable roadie_sleep tool.
 // Verifies the tool persists a wake row, the thread shows the sleep line,
-// the task runner wake resumes the same session, and a user message cancels
-// a planned sleep so the wake never fires.
+// and the task runner wake resumes the same session.
 
 import { describe, test, expect, vi } from 'vitest'
 import { Events, Routes } from 'discord.js'
@@ -101,108 +100,6 @@ function createSleepMatchers(): FakeMatcher[] {
     },
   }
 
-  const sleepCancelCallMatcher: FakeMatcher = {
-    id: 'sleep-cancel-call',
-    priority: 132,
-    when: {
-      lastMessageRole: 'user',
-      latestUserTextIncludes: 'SLEEP_CANCEL_MARKER',
-    },
-    then: {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        {
-          type: 'tool-call',
-          toolCallId: 'sleep-cancel-call-1',
-          toolName: 'roadie_sleep',
-          input: JSON.stringify({ duration: '2h', reason: 'cancel me' }),
-        },
-        {
-          type: 'finish',
-          finishReason: 'tool-calls',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        },
-      ],
-    },
-  }
-
-  const sleepQueueCallMatcher: FakeMatcher = {
-    id: 'sleep-queue-call',
-    priority: 135,
-    when: {
-      lastMessageRole: 'user',
-      latestUserTextIncludes: 'SLEEP_QUEUE_MARKER',
-    },
-    then: {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        {
-          type: 'tool-call',
-          toolCallId: 'sleep-queue-call-1',
-          toolName: 'roadie_sleep',
-          input: JSON.stringify({ duration: '2h', reason: 'queue supersedes' }),
-        },
-        {
-          type: 'finish',
-          finishReason: 'tool-calls',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        },
-      ],
-    },
-  }
-
-  const sleepQueuedMessageMatcher: FakeMatcher = {
-    id: 'sleep-queued-message',
-    priority: 137,
-    when: {
-      lastMessageRole: 'user',
-      latestUserTextIncludes: 'SLEEP_QUEUE_FOLLOWUP',
-    },
-    then: {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        { type: 'text-start', id: 'sleep-queued-text' },
-        {
-          type: 'text-delta',
-          id: 'sleep-queued-text',
-          delta: 'queue-followup-done',
-        },
-        { type: 'text-end', id: 'sleep-queued-text' },
-        {
-          type: 'finish',
-          finishReason: 'stop',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        },
-      ],
-    },
-  }
-
-  const sleepCancelFollowupMatcher: FakeMatcher = {
-    id: 'sleep-cancel-followup',
-    priority: 134,
-    when: {
-      lastMessageRole: 'user',
-      latestUserTextIncludes: 'SLEEP_CANCEL_FOLLOWUP',
-    },
-    then: {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        { type: 'text-start', id: 'sleep-cancel-followup-text' },
-        {
-          type: 'text-delta',
-          id: 'sleep-cancel-followup-text',
-          delta: 'cancel-followup-done',
-        },
-        { type: 'text-end', id: 'sleep-cancel-followup-text' },
-        {
-          type: 'finish',
-          finishReason: 'stop',
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        },
-      ],
-    },
-  }
-
   return [
     ...oversizedReasons.map(
       ({ name, reason }): FakeMatcher => ({
@@ -224,10 +121,6 @@ function createSleepMatchers(): FakeMatcher[] {
     sleepCallMatcher,
     sleepStopMatcher,
     sleepWakeMatcher,
-    sleepCancelCallMatcher,
-    sleepCancelFollowupMatcher,
-    sleepQueueCallMatcher,
-    sleepQueuedMessageMatcher,
   ]
 }
 
@@ -343,89 +236,6 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
         setTimeout(resolve, 20)
       })
     }
-  }, 20_000)
-
-  test('a user message cancels a planned sleep so no wake fires', async () => {
-    await ctx.discord.channel(TEXT_CHANNEL_ID).user(TEST_USER_ID).sendMessage({
-      content: 'SLEEP_CANCEL_MARKER wait for something',
-    })
-
-    const thread = await ctx.discord.channel(TEXT_CHANNEL_ID).waitForThread({
-      timeout: 4_000,
-      predicate: (t) => {
-        return t.name === 'SLEEP_CANCEL_MARKER wait for something'
-      },
-    })
-
-    const th = ctx.discord.thread(thread.id)
-
-    await waitForFooterMessage({
-      discord: ctx.discord,
-      threadId: thread.id,
-      timeout: 4_000,
-      afterMessageIncludes: '💤 Sleeping until',
-      afterAuthorId: ctx.discord.botUserId,
-    })
-
-    const sessionId = await getThreadSession(thread.id)
-    if (!sessionId) {
-      throw new Error('Expected a thread session after the sleep tool ran')
-    }
-    expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
-
-    await th.user(TEST_USER_ID).sendMessage({
-      content: 'SLEEP_CANCEL_FOLLOWUP never mind, keep going',
-    })
-
-    await waitForBotMessageContaining({
-      discord: ctx.discord,
-      threadId: thread.id,
-      text: 'cancel-followup-done',
-      timeout: 4_000,
-    })
-
-    await waitForFooterMessage({
-      discord: ctx.discord,
-      threadId: thread.id,
-      timeout: 4_000,
-      afterMessageIncludes: 'cancel-followup-done',
-      afterAuthorId: ctx.discord.botUserId,
-    })
-
-    // Cancellation happens inside runtime.enqueueIncoming, so it covers
-    // slash commands and CLI-injected prompts, not just chat messages.
-    expect((await getSessionSleep({ sessionId }))?.status).toBe('cancelled')
-
-    await wakeDueSessionSleeps({
-      rest: ctx.botClient.rest,
-      now: AFTER_SLEEP_UNTIL,
-    })
-
-    // Everything is deterministic, so a short poll proves the wake never posts.
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const messages = await th.getMessages()
-      const woke = messages.some((message) => {
-        return getMessageVisibleText(message).includes('Woke after sleeping until')
-      })
-      expect(woke).toBe(false)
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20)
-      })
-    }
-
-    expect((await th.text()).replace(/(💤 Sleeping until <t:)\d+/g, '$1WAKE')).toMatchInlineSnapshot(`
-        "--- from: user (sleep-tester)
-        SLEEP_CANCEL_MARKER wait for something
-        --- from: assistant (TestBot)
-        -# *using fake/fake-1*
-        -# 💤 Sleeping until <t:WAKE:f> · cancel me
-        -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*
-        --- from: user (sleep-tester)
-        SLEEP_CANCEL_FOLLOWUP never mind, keep going
-        --- from: assistant (TestBot)
-        cancel-followup-done
-        -# *project ⋅ main ⋅ Ns ⋅ N% ⋅ fake-1*"
-      `)
   }, 20_000)
 
   async function armSleep(name: string, reason: string | null) {

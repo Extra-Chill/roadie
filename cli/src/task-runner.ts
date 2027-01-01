@@ -41,7 +41,7 @@ import {
   parseScheduledTaskPayload,
 } from './task-schedule.js'
 
-import { getTaskDelivery, threadPlatformId } from './chat-platform/registry.js'
+import { getActiveChatPlatform, getTaskDelivery, threadPlatformId } from './chat-platform/registry.js'
 
 const taskLogger = createLogger(LogPrefix.TASK)
 const PENDING_RUN_TIMEOUT_MS = 120_000
@@ -62,7 +62,7 @@ export type TaskDelivery = {
     runId?: number
     send?: { filePaths: string[]; wait: boolean; sourceSessionId?: string; notifyOnly: boolean }
   }): Promise<string | { threadId?: string; sessionId?: string; text?: string } | null | Error>
-  wake(input: { sleep: SessionSleep; threadId: string }): Promise<Error | void>
+  wake(input: { sleep: Omit<SessionSleep, 'notes'>; threadId: string }): Promise<Error | void>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -210,10 +210,18 @@ export async function wakeDueSessionSleeps({
     const id = threadPlatformId(threadId)
     const postResult = await (async (): Promise<SleepWakeFailure | null> => {
       if (id === 'discord' && rest) return postSessionSleepWake({ rest, sleep: claimed, threadId })
-      const delivery = getTaskDelivery(id)
-      if (delivery instanceof Error) return { error: delivery, permanent: true }
-      const result = await Promise.resolve().then(() => delivery.wake({ sleep: claimed, threadId })).catch(asDeliveryError)
-      return result instanceof Error ? { error: result, permanent: false } : null
+      const result = await Promise.resolve().then(async () => {
+        const { getRuntime } = await import('./session-handler/runtime-registry.js')
+        const runtime = getRuntime(threadId) ?? await getActiveChatPlatform(id)?.resolveRuntime?.(threadId)
+        if (runtime instanceof Error) throw runtime
+        if (runtime?.threadId === threadId && runtime.chat.setWait) return runtime.deliverSleepWake(claimed)
+        const delivery = getTaskDelivery(id)
+        if (delivery instanceof Error) return { error: delivery, permanent: true }
+        const { notes: _agentOnly, ...sleep } = claimed
+        const delivered = await delivery.wake({ sleep, threadId })
+        return delivered instanceof Error ? { error: delivered, permanent: false } : null
+      }).catch(asDeliveryError)
+      return result instanceof Error ? { error: result, permanent: false } : result ?? null
     })()
     if (!postResult) continue
 

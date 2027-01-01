@@ -19,6 +19,7 @@ import {
   getScheduledTask,
   getSessionSleep,
   getSessionTurnAttribution,
+  setChannelVerbosity,
   getThreadSession,
   setBotToken,
   setChannelDirectory,
@@ -32,7 +33,7 @@ import { disposeGlobalEventListener } from '../session-handler/global-event-list
 import { disposeRuntime, getOrCreateRuntime, getRuntime } from '../session-handler/runtime-registry.js'
 import { findPi } from '../agent-backend/pi/find-pi.js'
 import { startPiTestBackend, type PiTestBackend } from '../pi-test-backend.js'
-import { addFilter } from '../hooks.js'
+import { addAction, addFilter } from '../hooks.js'
 import { loadPlugins } from '../plugins.js'
 import { store } from '../store.js'
 import { createDiscordJsClient } from '../queue-advanced-e2e-setup.js'
@@ -44,13 +45,16 @@ import { createDiscordRuntimeResolver } from './discord.js'
 import { getAgentBackendProvider } from '../agent-backend/registry.js'
 import { sendViaRunningBot } from '../remote-send.js'
 import { Writable } from 'node:stream'
+import type { ChatTurnStep, ChatWait } from './types.js'
+import { wakeDueSessionSleeps } from '../task-runner.js'
 import type { FakeMatcher } from '../agent-backend/pi/fake-model-server.js'
 
-const answerMatcher = (id: string, marker: string, answer: string): FakeMatcher => ({
+const answerMatcher = (id: string, marker: string, answer: string, defaultPartDelayMs?: number): FakeMatcher => ({
   id,
   priority: 100,
   when: { latestUserTextIncludes: marker, rawPromptIncludes: 'PLATFORM_SHARED_CONTEXT' },
   then: {
+    defaultPartDelayMs,
     parts: [
       { type: 'stream-start', warnings: [] },
       { type: 'text-start', id },
@@ -114,8 +118,19 @@ describe.skipIf(!findPi())('chat platform registry', () => {
       dataDir: path.join(root, 'data'),
       matchers: [
         answerMatcher('host-answer', 'HOST_PLATFORM', 'host platform answer'),
+        answerMatcher('host-abort', 'HOST_ABORT', 'should not finish', 10_000),
         answerMatcher('discord-answer', 'DISCORD_DUAL', 'discord dual answer'),
         answerMatcher('host-wake', 'Woke after sleeping until', 'host wake answer'),
+        {
+          ...answerMatcher('host-private-wake', 'Woke after sleeping until', 'private wake resumed'),
+          priority: 150,
+          when: { latestUserTextIncludes: 'Woke after sleeping until', rawPromptIncludes: 'Private notes for this wake:\\nPRIVATE_WAKE_CONTEXT' },
+        },
+        {
+          ...answerMatcher('host-wait-followup', 'HOST_WAIT_FOLLOWUP', 'wait still pending'),
+          priority: 150,
+          when: { latestUserTextIncludes: 'HOST_WAIT_FOLLOWUP', rawPromptIncludes: 'A wake is still pending for' },
+        },
         answerMatcher('host-send', 'HOST_SEND_NOW', 'host send answer'),
         answerMatcher('host-schedule', 'HOST_SEND_LATER', 'host scheduled answer'),
         {
@@ -142,6 +157,15 @@ describe.skipIf(!findPi())('chat platform registry', () => {
           then: { parts: [
             { type: 'stream-start', warnings: [] },
             { type: 'tool-call', toolCallId: 'host-sleep-1', toolName: 'roadie_sleep', input: JSON.stringify({ duration: '1s', reason: 'host continuation' }) },
+            { type: 'finish', finishReason: 'tool-calls', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
+          ] },
+        },
+        {
+          id: 'host-native-wait', priority: 130,
+          when: { lastMessageRole: 'user', latestUserTextIncludes: 'HOST_NATIVE_WAIT' },
+          then: { parts: [
+            { type: 'stream-start', warnings: [] },
+            { type: 'tool-call', toolCallId: 'native-wait', toolName: 'roadie_sleep', input: JSON.stringify({ duration: '2h', reason: 'check status', notes: 'PRIVATE_WAKE_CONTEXT' }) },
             { type: 'finish', finishReason: 'tool-calls', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } },
           ] },
         },
@@ -359,6 +383,57 @@ describe.skipIf(!findPi())('chat platform registry', () => {
     ), 15_000)
   }, 45_000)
 
+  test('a plugin observes both Roadie and backend aborts with idle lineage', async () => {
+    const aborted = vi.fn()
+    const idle = vi.fn()
+    const failed = vi.fn()
+    const remove = [addAction('session_aborted', aborted), addAction('session_idle', idle), addAction('session_error', failed)]
+    try {
+      for (const source of ['roadie', 'backend']) {
+        const started = await platform.deliverMessage({ channelId: hostChannelId, threadKey: `abort-${source}`, text: 'HOST_PLATFORM', userId: 'UHOST1' })
+        if (started instanceof Error) throw started
+        await started.thread.waitForMessage({ predicate: (message) => message.text === 'host platform answer' })
+        const sessionId = (await getThreadSession(started.threadId))!
+        await expect.poll(() => started.runtime.isBusy()).toBe(false)
+        const requests = pi!.modelServer.requests
+        const parentSessionId = 'host-parent'
+        await started.runtime.enqueueIncoming({ prompt: 'HOST_ABORT', userId: 'UHOST1', username: 'Host person', parentSessionId })
+        await expect.poll(() => pi!.modelServer.requests).toBeGreaterThan(requests)
+        if (source === 'roadie') await started.runtime.abortActiveRun('test')
+        else {
+          const getClient = await pi!.pi.initializeForDirectory()
+          if (getClient instanceof Error) throw getClient
+          expect(await getClient().sessions.abort({ sessionId, directory: project })).not.toBeInstanceOf(Error)
+        }
+        const payload = { sessionId, threadId: started.threadId, parentSessionId }
+        await expect.poll(() => idle.mock.calls).toContainEqual([payload])
+        expect(aborted.mock.calls.filter(([event]) => event.sessionId === sessionId)).toEqual([[payload]])
+        expect(failed.mock.calls.filter(([event]) => event.sessionId === sessionId)).toEqual([])
+      }
+    } finally {
+      for (const unsubscribe of remove) unsubscribe()
+    }
+  }, 30_000)
+
+  test('a transcript thread can decline status footers without losing the reply', async () => {
+    const threadKey = 'transcript'
+    const thread = new TestChatThread({
+      platform: 'host-chat', spaceId: 'HOSTSPACE', channelId: hostChannelId,
+      threadId: `host-chat:HOSTSPACE:${hostChannelId}:${threadKey}`, footers: false,
+    })
+    platform.threads.set(thread.id, thread)
+    const idle = vi.fn()
+    const remove = addAction('session_idle', idle)
+    try {
+      const delivered = await platform.deliverMessage({ channelId: hostChannelId, threadKey, text: 'HOST_PLATFORM', userId: 'UHOST1' })
+      if (delivered instanceof Error) throw delivered
+      await expect.poll(() => idle.mock.calls.some(([event]) => event.threadId === thread.id)).toBe(true)
+      expect(thread.messages.map(({ text }) => text)).toEqual(['host platform answer'])
+    } finally {
+      remove()
+    }
+  })
+
   test('discord runs in the same process through the registry', async () => {
     await discord.channel(discordChannelId).user(aliceId).sendMessage({ content: 'DISCORD_DUAL hello' })
     const thread = await discord.channel(discordChannelId).waitForThread({
@@ -370,10 +445,66 @@ describe.skipIf(!findPi())('chat platform registry', () => {
       timeout: 15_000,
       predicate: (message) => message.content.includes('discord dual answer'),
     })
+    await discord.thread(thread.id).waitForMessage({
+      predicate: (message) => /^-# \*.+ ⋅ .+\*$/.test(message.content),
+    })
+    await discord.thread(thread.id).waitForMessage({
+      predicate: (message) => message.content.startsWith('-# *using '),
+    })
     const discordSession = await getThreadSession(thread.id)
     expect(discordSession).toBeTruthy()
     // Both platforms share one database but never one thread namespace.
     expect(await getThreadSession('host-chat:HOSTSPACE:HOSTCH1:root-1')).not.toBe(discordSession)
+  }, 30_000)
+
+  test('native waits survive a message and wake without leaking notes into the transcript or steps', async () => {
+    const threadKey = 'native-wait'
+    const setWait = vi.fn<(wait: ChatWait | null) => Promise<void>>(async () => {})
+    const updateTurnStep = vi.fn<(step: ChatTurnStep) => Promise<void>>(async () => {})
+    const thread = new TestChatThread({
+      platform: 'host-chat', spaceId: 'HOSTSPACE', channelId: hostChannelId,
+      threadId: `host-chat:HOSTSPACE:${hostChannelId}:${threadKey}`, footers: false,
+    })
+    Object.assign(thread, { setWait, updateTurnStep })
+    platform.threads.set(thread.id, thread)
+    const send = async (text: string) => {
+      const delivered = await platform.deliverMessage({ channelId: hostChannelId, threadKey, text, userId: 'UHOST1' })
+      if (delivered instanceof Error) throw delivered
+      return delivered.runtime
+    }
+    await setChannelDirectory({ channelId: hostChannelId, directory: project, channelType: 'text', guildId: 'HOSTSPACE' })
+    await setChannelVerbosity(hostChannelId, 'text_only')
+    const runtime = await send('HOST_NATIVE_WAIT')
+    await expect.poll(() => setWait.mock.calls.length).toBe(1)
+    await expect.poll(() => runtime.isBusy()).toBe(false)
+    const wait = setWait.mock.calls[0]![0] as ChatWait
+    expect(wait).toEqual({ wakeAt: expect.any(Date), reason: 'check status', wakeNow: expect.any(Function), cancel: expect.any(Function) })
+    expect(thread.messages).toEqual([])
+    expect(updateTurnStep).toHaveBeenCalledWith(expect.objectContaining({
+      tool: 'roadie_sleep', label: expect.any(String), input: { duration: '2h', reason: 'check status' },
+      result: expect.stringContaining('Sleeping until'), state: 'completed',
+    }))
+    await send('HOST_WAIT_FOLLOWUP')
+    await thread.waitForMessage({ predicate: ({ text }) => text === 'wait still pending' })
+    expect(setWait).toHaveBeenCalledTimes(1)
+    const sessionId = (await getThreadSession(thread.id))!
+    expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
+    await wakeDueSessionSleeps({ now: wait.wakeAt })
+    await thread.waitForMessage({ predicate: ({ text }) => text === 'private wake resumed' })
+    expect(setWait.mock.calls.map(([value]) => value)).toEqual([wait, null])
+    expect(JSON.stringify([thread.messages, setWait.mock.calls, updateTurnStep.mock.calls])).not.toContain('PRIVATE_WAKE_CONTEXT')
+    expect(thread.messages.some(({ text }) => text.includes('Woke after sleeping until'))).toBe(false)
+    expect((await getSessionSleep({ sessionId }))?.status).toBe('consumed')
+
+    await send('HOST_NATIVE_WAIT')
+    await expect.poll(() => setWait.mock.calls.length).toBe(3)
+    const replacement = setWait.mock.calls[2]![0]!
+    await wait.cancel()
+    await wait.wakeNow()
+    expect((await getSessionSleep({ sessionId }))?.status).toBe('planned')
+    await replacement.cancel()
+    expect(setWait).toHaveBeenLastCalledWith(null)
+    expect((await getSessionSleep({ sessionId }))?.status).toBe('cancelled')
   }, 30_000)
 
   test('wakes, CLI sends and scheduled prompts stay in their platform conversation', async () => {

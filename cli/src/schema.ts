@@ -412,6 +412,7 @@ export const session_sleeps = sqliteCore.sqliteTable('session_sleeps', {
   session_id: sqliteCore.text('session_id').primaryKey().notNull(),
   wake_at: datetime('wake_at').notNull(),
   reason: sqliteCore.text('reason'),
+  notes: sqliteCore.text('notes'),
   status: sqliteCore.text('status', { enum: ['planned', 'consumed', 'cancelled', 'failed'] }).notNull().default('planned'),
   // Regenerated per sleep occurrence. Doubles as the Discord nonce and as a
   // generation guard so a stale in-flight wake cannot mutate a newer sleep.

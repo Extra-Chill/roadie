@@ -168,8 +168,8 @@ are never promoted to a platform-authenticated host person.
 
 Scheduling and `roadie_sleep` use the shared claim/retry/concurrency scheduler
 through native delivery callbacks. Wake events enter the durable inbox and are
-consumed only when the same session accepts the wake. A human message or queued
-turn supersedes a pending sleep.
+consumed only when the same session accepts the wake. Human messages and queued
+turns leave the wake pending; the agent can cancel it with `roadie_cancel_sleep`.
 
 ## Native differences and remaining parity work
 

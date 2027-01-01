@@ -597,7 +597,7 @@ ${isBuiltInPlatform ? `- Channel and thread lookup by name: call the \`roadie_th
       { id: 'interaction', text: 'For questions use question. For quick choices use roadie_action_buttons. Put the complete user-visible explanation in the required message argument for roadie_action_buttons and call that tool last. Roadie renders native Slack selects, buttons and modals.' },
       commandsSection,
       { id: 'file-upload', text: `Share screenshots and artifacts as attachments. Use roadie_file_upload to request files through Slack's native file picker.` },
-      { id: 'automation', text: `Use roadie_sleep for a persistent wake. A new human message cancels a pending sleep. Scheduling uses UTC; ask for a timezone when unspecified.` },
+      { id: 'automation', text: `Use roadie_sleep for a persistent wake. New messages leave the wake pending; use roadie_cancel_sleep to cancel it. Scheduling uses UTC; ask for a timezone when unspecified.` },
       rotationsSection,
       { id: 'channel-topic', text: channelTopic?.trim() ? `<channel-topic>\n${channelTopic.trim()}\n</channel-topic>` : '' },
       { id: 'agents', text: (agents ?? []).map((agent) => `${agent.name}: ${agent.description ?? ''}`).join('\n') },
@@ -610,8 +610,8 @@ ${isBuiltInPlatform ? `- Channel and thread lookup by name: call the \`roadie_th
 Use \`roadie_sleep\` to pause this session for hours or days, then continue when the time is reached. The sleep is stored in SQLite and survives bot restarts.
 Pass exactly one timing argument: \`duration\` (\`30s\`, \`2h\`, \`1d\`) or \`until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`).
 You MUST call \`roadie_sleep\` LAST, after ALL text. End the turn immediately after the call. Roadie shows a compact sleep notice on success.
-A new user message cancels the sleep. If you still need to wake later after answering, call \`roadie_sleep\` again with \`until\` set to the original UTC time.
-Treat the sleep result as confirmation that the wait is pending. Resume the waited work only on a later ${platform === 'discord' ? 'Discord' : 'chat'} message that starts with \`Woke after sleeping until\`.
+New messages leave the wake pending; use \`roadie_cancel_sleep\` to cancel it. Put private continuation context in \`notes\`, not the public \`reason\`.
+Treat the sleep result as confirmation that the wait is pending. Resume the waited work only on a wake prompt that starts with \`Woke after sleeping until\`.
 ${scheduledTask ? getScheduledTaskSection(scheduledTask) : ''}` }
   const topicContext = channelTopic?.trim()
     ? `\n\n<channel-topic>\n${channelTopic.trim()}\n</channel-topic>`

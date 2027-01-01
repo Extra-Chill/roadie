@@ -92,6 +92,8 @@ export class MessageQueue {
     const queuedMessage: QueuedMessage = {
       queueId,
       prompt: input.prompt,
+      sleepNotes: input.sleepNotes,
+      expectedSessionId: input.expectedSessionId,
       userId: input.userId,
       personId: input.personId,
       personMcpScope: input.personMcpScope,

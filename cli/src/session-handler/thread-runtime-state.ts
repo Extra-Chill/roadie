@@ -26,6 +26,8 @@ export type QueuedMessage = SessionTitleTurn & {
   // The text content to send to the agent session (user message or
   // transcribed voice message). Always present.
   prompt: string
+  sleepNotes?: string
+  expectedSessionId?: string
   // Discord user ID of the message author. Used for permission checks
   // and attribution in the session start source tracking.
   userId: string
