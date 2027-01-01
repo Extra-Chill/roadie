@@ -268,7 +268,7 @@ export class NativeSlackBot {
     })
     if (started instanceof Error) return started
     if (!sessionRecovery) {
-      const options = { resolveRuntime: this.resolveRuntime }
+      const options = { standalone: { platformId: 'slack', resolveRuntime: this.resolveRuntime } }
       this.recoveryPromise = (async () => {
         await resumeInterruptedSessions(options)
         await restorePersistedLocalQueues(options)

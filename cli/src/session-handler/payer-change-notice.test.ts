@@ -6,7 +6,7 @@
 //
 // The runtime is built without its constructor (Object.create, the same
 // pattern as thread-session-runtime-summary.test.ts): recordTurnAttribution
-// only needs thread, channelId and chat, and the database helpers run against
+// only needs channelId and chat, and the database helpers run against
 // the vitest-isolated sqlite database.
 
 import { afterEach, describe, expect, test, vi } from 'vitest'
@@ -15,9 +15,9 @@ import { store } from '../store.js'
 import { getSessionTurnAttribution } from '../database.js'
 
 type RuntimeInternals = {
-  thread: { id: string }
   channelId?: string
   chat: {
+    id: string
     platform: string
     sendNotice: (content: string) => Promise<Error | { id: string }>
   }
@@ -36,9 +36,9 @@ type RuntimeInternals = {
 function runtimeWithChat(): { runtime: RuntimeInternals; notices: string[] } {
   const notices: string[] = []
   const runtime = Object.create(ThreadSessionRuntime.prototype) as RuntimeInternals
-  runtime.thread = { id: 'thr-payer-notice' }
   runtime.channelId = 'chan-payer-notice'
   runtime.chat = {
+    id: 'thr-payer-notice',
     platform: 'discord',
     sendNotice: async (content: string) => {
       notices.push(content)

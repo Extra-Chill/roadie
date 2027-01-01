@@ -3,6 +3,7 @@
 // continuation prompt, so that reply proves the resumed turn reached the model
 // in the same thread and session.
 
+import { createDiscordRuntimeResolver } from './chat-platform/discord.js'
 import { describe, test, expect } from 'vitest'
 import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setup.js'
 import { resumeInterruptedSessions } from './session-handler/runtime-registry.js'
@@ -65,8 +66,7 @@ describe.skipIf(!findPi())('restart continuation', () => {
     expect(sessionId).toBeTruthy()
 
     const result = await resumeInterruptedSessions({
-      discordClient: ctx.botClient,
-      appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({
         resume: [{ threadId: thread.id, sessionId: sessionId!, userId: TEST_USER_ID, username: 'restart-tester' }],
         stale: [],
@@ -93,8 +93,7 @@ describe.skipIf(!findPi())('restart continuation', () => {
     expect(resumedThreadId).toBeTruthy()
     const thread = { id: resumedThreadId }
     const result = await resumeInterruptedSessions({
-      discordClient: ctx.botClient,
-      appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({ resume: [], stale: [{ threadId: thread.id, sessionId: 'old' }] }),
     })
     expect(result).toEqual({ reattached: [], resumed: [], notified: [thread.id] })

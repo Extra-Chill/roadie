@@ -3,6 +3,7 @@
 // files, and the continuation turn must still produce a reply in the same
 // thread and session.
 
+import { createDiscordRuntimeResolver } from './chat-platform/discord.js'
 import { describe, test, expect } from 'vitest'
 import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setup.js'
 import {
@@ -115,8 +116,7 @@ describe.skipIf(!findPi())('restart continuation mid-tool', () => {
 
     // Startup: the continuation pass on the fresh backend.
     const result = await resumeInterruptedSessions({
-      discordClient: ctx.botClient,
-      appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({ resume: interrupted, stale: [] }),
     })
     expect(result.resumed).toEqual([thread.id])

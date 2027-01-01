@@ -14,10 +14,8 @@ import {
   RESTART_CONTINUATION_FAILED_NOTICE,
   RESTART_CONTINUATION_MAX_ATTEMPTS,
 } from '../service-lifecycle.js'
-import type { ThreadChannel } from 'discord.js'
 import type { ChatMessage, ChatThread } from '../chat-platform/types.js'
 import { chatTarget, emitMessageEdited, emitMessageReceived, emitMessageSent, sendStatusNotice } from '../conversation-actions.js'
-import { createDiscordChatThread } from '../chat-platform/discord.js'
 import {
   agentEventSessionId,
   type AgentChildSessionEvent,
@@ -46,15 +44,8 @@ import {
   waitForGlobalEventListener,
 } from './global-event-listener.js'
 import { createLogger, LogPrefix } from '../logger.js'
-import {
-  NOTIFY_MESSAGE_FLAGS,
-  raceDiscordRename,
-  DISCORD_THREAD_RENAME_TIMEOUT_MS,
-  resolveThreadFooterMentionUserId,
-} from '../discord-utils.js'
 import type { SessionPartKind } from '../message-formatting.js'
 import {
-  asDiscordQuote,
   asSubtext,
   formatPart,
   formatTaskToolTitle,
@@ -63,7 +54,6 @@ import {
   sessionPartContent,
   sessionPartKind,
   shouldLeadWithBlankLine,
-  shouldQuoteIntermediateTextPart,
   toolKeepsLeadInTextPlain,
   leadInTextPartBefore,
   STATUS_PREFIX,
@@ -80,7 +70,6 @@ import {
   setPartMessage,
   getThreadSession,
   setThreadSession,
-  getThreadLastSyncedName,
   getThreadParentSessionId,
   setThreadParentSessionId,
   getSessionForkOrigin,
@@ -101,25 +90,7 @@ import {
 import * as orm from 'drizzle-orm'
 import * as schema from '../schema.js'
 import { resolvePersonBillingPool } from '../credentials/person-pool.js'
-import {
-  showPermissionButtons,
-  addPermissionRequestToContext,
-} from '../commands/permissions.js'
-import {
-  showAskUserQuestionDropdowns,
-  pendingQuestionContexts,
-} from '../commands/ask-question.js'
-import {
-  cancelPendingMcpFormsForRequest,
-} from '../commands/mcp-form.js'
-import {
-  showActionButtons,
-  waitForQueuedActionButtonsRequest,
-  type ActionButtonsRequest,
-} from '../commands/action-buttons.js'
-import {
-  pendingFileUploadContexts,
-} from '../commands/file-upload.js'
+import { waitForQueuedActionButtonsRequest, type ActionButtonsRequest } from '../commands/action-buttons.js'
 import {
   getCurrentModelInfo,
   ensureSessionPreferencesSnapshot,
@@ -178,7 +149,6 @@ import {
 } from '../thinking-utils.js'
 import { execAsync } from '../git-utils.js'
 import {
-  DiscordOperationError,
   AgentBackendError,
   FilesystemOperationError,
 } from '../errors.js'
@@ -201,16 +171,14 @@ import {
   type EnqueueResult,
   type IngressInput,
 } from './ingress-input.js'
-import { cleanupPendingUiForThread, pendingPermissions } from './pending-ui.js'
+import { pendingPermissions } from './pending-ui.js'
 import { isEssentialToolPart } from './essential-tools.js'
 import { ActivityCardController, describeActivityPart, type ActivityEntry } from './activity-card.js'
-import { resolveAutoThreadRename } from './thread-name.js'
 import {
   delay,
   extractToastSessionId,
   formatSessionErrorFromProps,
   getFallbackContextLimit,
-  getTimestampFromSnowflake,
   getTokenTotal,
   getWorkingDirectoryPromptKey,
   stripToastSessionId,
@@ -219,7 +187,6 @@ import {
 } from './runtime-helpers.js'
 
 const logger = createLogger(LogPrefix.SESSION)
-const discordLogger = createLogger(LogPrefix.DISCORD)
 
 const shouldLogSessionEvents =
   process.env['ROADIE_LOG_SESSION_EVENTS'] === '1' ||
@@ -263,8 +230,6 @@ export class ThreadSessionRuntime {
   readonly sdkDirectory: string
   readonly channelId: string | undefined
   readonly appId: string | undefined
-  readonly thread: ThreadChannel | ChatThread
-  /** Platform-neutral view of `thread`; prefer it for conversation operations. */
   readonly chat: ChatThread
 
   // ── Resource handles (mechanisms, not domain state) ──
@@ -295,9 +260,9 @@ export class ThreadSessionRuntime {
   private lastRateLimitDisplayTime = 0
   private userSystemByMessageId = new Map<string, string>()
 
-  // Last agent session title we applied to Discord. Dedupes session.updated
-  // so we only call setName once per distinct title. The applied name itself is
-  // persisted in thread_sessions.last_synced_name (Discord only) so the dedupe
+  // Last agent session title we handled. Dedupes session.updated so we only
+  // attempt a title update once per distinct title. The applied name itself is
+  // persisted in thread_sessions.last_synced_name so the dedupe
   // and manual-rename detection survive restarts; this field does not.
   private appliedSessionTitle: string | undefined
 
@@ -387,8 +352,7 @@ export class ThreadSessionRuntime {
     this.sdkDirectory = applicationDirectory() ?? opts.sdkDirectory
     this.channelId = opts.channelId
     this.appId = opts.appId
-    this.thread = opts.thread ?? opts.chat
-    this.chat = opts.chat ?? createDiscordChatThread(opts.thread)
+    this.chat = opts.chat
     this.activity = new ActivityCardController({
       chat: this.chat,
       agentName: () => this.chat.agentName || 'Roadie',
@@ -448,7 +412,7 @@ export class ThreadSessionRuntime {
       dispatchPrompt: (input) => this.dispatchPrompt(input),
     })
     this.interactiveUi = new InteractiveUi({
-      threadId: this.thread.id,
+      threadId: this.chat.id,
       sdkDirectory: this.sdkDirectory,
       chat: this.chat,
       isDisposed: () => this.disposed,
@@ -498,10 +462,6 @@ export class ThreadSessionRuntime {
       && threadCreatedTimestamp > 0
     ) {
       return threadCreatedTimestamp
-    }
-    const snowflakeTimestamp = getTimestampFromSnowflake(this.thread.id)
-    if (snowflakeTimestamp) {
-      return snowflakeTimestamp
     }
     return 0
   }
@@ -761,10 +721,10 @@ export class ThreadSessionRuntime {
 
   // ── Lifecycle ────────────────────────────────────────────────
 
-  abortDeletedDiscordResource(): void {
+  abortDeletedResource(): void {
     if (this.getDerivedPhase() === 'running') {
       void this.abortActiveRunInternal({
-        reason: 'discord-resource-deleted',
+        reason: 'chat-resource-deleted',
       }).apiAbortPromise
     }
   }
@@ -793,8 +753,8 @@ export class ThreadSessionRuntime {
 
     // Clean up all pending UI state for this thread (permissions, questions,
     // action buttons, file uploads, html actions).
-    cleanupPendingUiForThread(this.thread.id)
     this.chat.interactions.dispose()
+    pendingPermissions.delete(this.chat.id)
     this.activity.dispose()
   }
 
@@ -923,7 +883,7 @@ export class ThreadSessionRuntime {
   // Seed sentPartIds from DB to avoid re-sending parts that were
   // already sent in a previous runtime or before a reconnect.
   private async bootstrapSentPartIds(): Promise<void> {
-    const existingPartIds = await getPartMessageIds(this.thread.id)
+    const existingPartIds = await getPartMessageIds(this.chat.id)
     if (existingPartIds.length === 0) {
       return
     }
@@ -1171,9 +1131,9 @@ export class ThreadSessionRuntime {
           `Tool call \`${call.summary}\` timed out after ${formatElapsed(call.elapsedMs)}; the run was aborted.`,
           { notify: true },
         )
-        .catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+        .catch((e) => new Error('Chat operation failed: sendMessage', { cause: e }))
       if (sendResult instanceof Error) {
-        discordLogger.error('Failed to send tool timeout notice:', sendResult)
+        logger.error('Failed to send tool timeout notice:', sendResult)
       }
       void outcome.apiAbortPromise
     })
@@ -1264,15 +1224,7 @@ export class ThreadSessionRuntime {
     if (this.hasPendingQuestionUi()) {
       return true
     }
-    const hasPendingFileUpload = [...pendingFileUploadContexts.values()].some(
-      (ctx) => {
-        return ctx.thread.id === this.thread.id
-      },
-    )
-    if (hasPendingFileUpload) {
-      return true
-    }
-    return (pendingPermissions.get(this.thread.id)?.size ?? 0) > 0
+    return (pendingPermissions.get(this.chat.id)?.size ?? 0) > 0
   }
 
   onInteractiveUiStateChanged(): void {
@@ -1333,7 +1285,7 @@ export class ThreadSessionRuntime {
     const row = await db.query.part_messages.findFirst({
       where: { part_id: part.id },
       columns: { message_id: true },
-    }).catch((e) => new DiscordOperationError({ operation: 'getPartMessage', cause: e }))
+    }).catch((e) => new Error('Could not query part message', { cause: e }))
     const messageId = row instanceof Error ? undefined : row?.message_id
     if (!messageId) {
       unmark()
@@ -1342,7 +1294,7 @@ export class ThreadSessionRuntime {
     const replacement = sessionPartContent({ content: formatPart(part), leadWithBlankLine: false })
     const edited = await this.chat.editMessageText(messageId, replacement)
     if (edited instanceof Error) {
-      discordLogger.error(`ERROR: Failed to replace reasoning with text ${part.id}:`, edited)
+      logger.error(`ERROR: Failed to replace reasoning with text ${part.id}:`, edited)
       unmark()
     } else {
       emitMessageEdited(chatTarget(this.chat), { messageId, text: replacement })
@@ -1419,26 +1371,28 @@ export class ThreadSessionRuntime {
   }
 
   private async unquoteTextPart(last: Extract<AgentPart, { kind: 'text' }>): Promise<void> {
+    const narration = this.chat.formatNarration?.(last.text ?? '')
+    if (narration === undefined) return
     const db = await getDb()
     const row = await db.query.part_messages.findFirst({
       where: { part_id: last.id },
       columns: { message_id: true },
-    }).catch((e) => new DiscordOperationError({ operation: 'getPartMessage', cause: e }))
+    }).catch((e) => new Error('Could not query part message', { cause: e }))
     if (row instanceof Error) {
-      discordLogger.error(`Failed to find Discord message for ${last.id}:`, row)
+      logger.error(`Failed to find chat message for ${last.id}:`, row)
       return
     }
     const messageId = row?.message_id
     if (!messageId) return
     const messageText = await this.chat.readMessageText(messageId)
     if (messageText instanceof Error) {
-      discordLogger.error(`Failed to fetch Discord message for ${last.id}:`, messageText)
+      logger.error(`Failed to fetch chat message for ${last.id}:`, messageText)
       return
     }
     const formatted = formatPart(last)
     const leadWithBlankLine = messageText.startsWith('\n')
     const quoted = sessionPartContent({
-      content: asDiscordQuote(formatted),
+      content: narration,
       leadWithBlankLine,
     })
     if (messageText !== quoted) return
@@ -1448,7 +1402,7 @@ export class ThreadSessionRuntime {
     })
     const edited = await this.chat.editMessageText(messageId, plain)
     if (edited instanceof Error) {
-      discordLogger.error(`ERROR: Failed to unquote final text ${last.id}:`, edited)
+      logger.error(`ERROR: Failed to unquote final text ${last.id}:`, edited)
     } else {
       emitMessageEdited(chatTarget(this.chat), { messageId, text: plain })
     }
@@ -1532,16 +1486,11 @@ export class ThreadSessionRuntime {
     }
 
     const formatted = formatPart(part)
-    const quote =
-      quoteText
-      && shouldQuoteIntermediateTextPart({
-        part,
-        isLastInTurn: false,
-      })
-    const content = quote ? asDiscordQuote(formatted) : formatted
-    if (!content.trim() || content.length === 0) {
-      return
-    }
+    if (!formatted.trim()) return
+    const narration = quoteText && part.kind === 'text'
+      ? this.chat.formatNarration?.(part.text ?? '')
+      : undefined
+    const content = narration ?? formatted
     if (this.state?.sentPartIds.has(part.id)) {
       return
     }
@@ -1562,14 +1511,14 @@ export class ThreadSessionRuntime {
         nextKind: kind,
       }),
     })
-      .catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+      .catch((e) => new Error('Chat operation failed: sendMessage', { cause: e }))
     if (sendResult instanceof Error) {
       threadState.updateThread(this.threadId, (t) => {
         const newIds = new Set(t.sentPartIds)
         newIds.delete(part.id)
         return { ...t, sentPartIds: newIds }
       })
-      discordLogger.error(
+      logger.error(
         `ERROR: Failed to send part ${part.id}:`,
         sendResult,
       )
@@ -1577,7 +1526,7 @@ export class ThreadSessionRuntime {
     }
     this.lastSentPartKind = kind
     if (kind === 'text') this.reportSent({ message: sendResult, text: content, footer: false })
-    await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.thread.id })
+    await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.chat.id })
     if (repulseTyping) {
       this.typing.requestTypingRepulse()
     }
@@ -1612,7 +1561,7 @@ export class ThreadSessionRuntime {
     // The card is its own message: the next text needs no blank lead line.
     this.lastSentPartKind = undefined
     if (partId && messageId) {
-      await setPartMessage({ partId, messageId, threadId: this.thread.id })
+      await setPartMessage({ partId, messageId, threadId: this.chat.id })
     }
     if (repulseTyping) {
       this.typing.requestTypingRepulse()
@@ -1820,7 +1769,7 @@ export class ThreadSessionRuntime {
     const chunk = asSubtext(`context usage ${currentPercentage}%`)
     const sendResult = await this.sendStatusNotice(chunk)
     if (sendResult instanceof Error) {
-      discordLogger.error('Failed to send context usage notice:', sendResult)
+      logger.error('Failed to send context usage notice:', sendResult)
     }
   }
 
@@ -1924,21 +1873,21 @@ export class ThreadSessionRuntime {
               nextKind: 'tool',
             }),
           })
-            .catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+            .catch((e) => new Error('Chat operation failed: sendMessage', { cause: e }))
           if (sendResult instanceof Error) {
             threadState.updateThread(this.threadId, (t) => {
               const newIds = new Set(t.sentPartIds)
               newIds.delete(part.id)
               return { ...t, sentPartIds: newIds }
             })
-            discordLogger.error(
+            logger.error(
               `ERROR: Failed to send task part ${part.id}:`,
               sendResult,
             )
             return
           }
           this.lastSentPartKind = 'tool'
-          await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.thread.id })
+          await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.chat.id })
         }
       }
       return
@@ -1964,7 +1913,7 @@ export class ThreadSessionRuntime {
         )
         return
       }
-      if (request.threadId !== this.thread.id) {
+      if (request.threadId !== this.chat.id) {
         logger.warn(
           `[ACTION] Ignoring queued action-buttons for different thread`,
         )
@@ -2045,7 +1994,7 @@ export class ThreadSessionRuntime {
           }
           const largeOutputResult = await this.chat.sendNotice(chunk)
           if (largeOutputResult instanceof Error) {
-            discordLogger.error('Failed to send large output notice:', largeOutputResult)
+            logger.error('Failed to send large output notice:', largeOutputResult)
           }
         }
       }
@@ -2117,9 +2066,9 @@ export class ThreadSessionRuntime {
         nextKind: kind,
       }),
     })
-      .catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+      .catch((e) => new Error('Chat operation failed: sendMessage', { cause: e }))
     if (sendResult instanceof Error) {
-      discordLogger.error(
+      logger.error(
         `ERROR: Failed to send subtask part ${part.id}:`,
         sendResult,
       )
@@ -2132,7 +2081,7 @@ export class ThreadSessionRuntime {
       newIds.add(part.id)
       return { ...t, sentPartIds: newIds }
     })
-    await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.thread.id })
+    await setPartMessage({ partId: part.id, messageId: sendResult.id, threadId: this.chat.id })
     this.typing.requestTypingRepulse()
   }
 
@@ -2165,7 +2114,7 @@ export class ThreadSessionRuntime {
               directory: request.directory,
               buttons: request.buttons,
               silent: this.getQueueLength() > 0,
-            }).catch((e) => new DiscordOperationError({ operation: 'showActionButtons', cause: e }))
+            }).catch((cause) => cause instanceof Error ? cause : new Error(String(cause)))
             if (showResult instanceof Error) {
               logger.error('[ACTION] Failed to show action buttons:', showResult)
               await this.sendStatusMessage(`Failed to show action buttons: ${showResult.message}`, { notify: true })
@@ -2438,7 +2387,7 @@ export class ThreadSessionRuntime {
       `Permission ${properties.requestId} replied with: ${properties.reply}`,
     )
 
-    const threadPermissions = pendingPermissions.get(this.thread.id)
+    const threadPermissions = pendingPermissions.get(this.chat.id)
     if (!threadPermissions) {
       return
     }
@@ -2449,7 +2398,7 @@ export class ThreadSessionRuntime {
     this.chat.interactions.clearPermission(pending.contextHash)
     threadPermissions.delete(properties.requestId)
     if (threadPermissions.size === 0) {
-      pendingPermissions.delete(this.thread.id)
+      pendingPermissions.delete(this.chat.id)
     }
     this.onInteractiveUiStateChanged()
   }
@@ -2517,8 +2466,7 @@ export class ThreadSessionRuntime {
     if (event.sessionId !== this.state?.sessionId) {
       return
     }
-    void cancelPendingMcpFormsForRequest({
-      threadId: this.thread.id,
+    void this.chat.interactions.retireForm?.({
       requestId: event.requestId,
       action: event.action,
     }).catch((error: unknown) => logger.warn('Could not retire MCP form dialog:', error))
@@ -2563,7 +2511,7 @@ export class ThreadSessionRuntime {
         ? `compacting context (${event.status.reason})…`
         : `compaction failed: ${event.status.message}`
       const result = await this.sendStatusNotice(asSubtext(notice))
-      if (result instanceof Error) discordLogger.error('Failed to send compaction notice:', result)
+      if (result instanceof Error) logger.error('Failed to send compaction notice:', result)
       return
     }
 
@@ -2593,22 +2541,11 @@ export class ThreadSessionRuntime {
     const chunk = asSubtext(`${message} - retrying in ${duration} (attempt #${attempt})`)
     const retryResult = await this.sendStatusNotice(chunk)
     if (retryResult instanceof Error) {
-      discordLogger.error('Failed to send retry notice:', retryResult)
+      logger.error('Failed to send retry notice:', retryResult)
     }
   }
 
-  // Synchronize the title through the conversation's own ChatThread.
-  //
-  // Discord rate-limits channel/thread renames heavily — reported as ~2 per
-  // 10 minutes per thread (discord/discord-api-docs#1900, discordjs/discord.js#6651)
-  // and discord.js setName() can block silently on the 3rd attempt. We therefore:
-  // - rename at most once per distinct title (deduped via appliedSessionTitle
-  //   in-process, thread_sessions.last_synced_name across restarts)
-  // - leave the name alone once a person has renamed the thread by hand
-  //   (detected against last_synced_name, ignoring preserved prefixes)
-  // - race setName() against an AbortSignal.timeout() so a throttled call never
-  //   blocks the event loop
-  // - fail soft (log + continue) on timeout, 429, or any other error
+  // Deduplicate automatic title updates; the platform owns its rename policy.
   private async handleSessionUpdated(info: {
     id: string
     title: string
@@ -2628,34 +2565,16 @@ export class ThreadSessionRuntime {
       this.appliedSessionTitle = normalizedTitle
       return
     }
-    const isDiscord = this.chat.platform === 'discord'
-    const desiredName = isDiscord ? resolveAutoThreadRename({
-      sessionTitle: info.title,
-      currentName: this.chat.name,
-      lastSyncedName: await getThreadLastSyncedName(this.threadId),
-    }) : normalizedTitle || undefined
-    // Mark before setName so concurrent session.updated events don't stack
-    // renames. Keep the mark on failure — retry is almost always a rate limit.
+    // Mark before the async rename so concurrent events don't stack updates.
     this.appliedSessionTitle = normalizedTitle
-    if (!desiredName) {
-      return
-    }
-
-    const rename = this.chat.rename(desiredName).catch((cause) =>
-      new Error('Failed to rename thread from session title', { cause }),
-    )
-    const renameResult = isDiscord ? await raceDiscordRename({ rename }) : await rename
-
-    if (renameResult === 'timeout') {
-      logger.warn(
-        `[TITLE] setName timed out after ${DISCORD_THREAD_RENAME_TIMEOUT_MS}ms for thread ${this.threadId} (likely rate-limited)`,
-      )
-      return
-    }
-    if (renameResult instanceof Error) {
-      logger.warn(
-        `[TITLE] Could not rename thread ${this.threadId}: ${renameResult.message}`,
-      )
+    if (!normalizedTitle) return
+    let desiredName: string
+    try {
+      const renamed = await this.chat.rename(normalizedTitle, { automatic: true })
+      if (renamed === false) return
+      desiredName = renamed ?? normalizedTitle
+    } catch (error) {
+      logger.warn(`[TITLE] Could not rename thread ${this.threadId}:`, error)
       return
     }
     // Record the name we applied so restarts dedupe against it and manual
@@ -2696,7 +2615,7 @@ export class ThreadSessionRuntime {
     const chunk = asSubtext(`${properties.level}: ${titlePrefix}${toastMessage}`)
     const toastResult = await this.sendStatusNotice(chunk)
     if (toastResult instanceof Error) {
-      discordLogger.error('Failed to send toast notice:', toastResult)
+      logger.error('Failed to send toast notice:', toastResult)
     }
   }
 
@@ -2758,7 +2677,7 @@ export class ThreadSessionRuntime {
       : undefined
     const result = await setSessionTurnAttribution({
       sessionId,
-      threadId: this.thread.id,
+      threadId: this.chat.id,
       channelId: this.channelId,
       ...(input.userId
         ? {
@@ -2839,7 +2758,7 @@ export class ThreadSessionRuntime {
       )
       const sent = await this.sendStatusNotice(notice)
       if (sent instanceof Error) {
-        discordLogger.error('Failed to send the speaker-billing payer-change notice:', sent)
+        logger.error('Failed to send the speaker-billing payer-change notice:', sent)
       }
     } catch (e) {
       logger.warn(`[ACTOR] Failed to post the payer-change notice for session ${sessionId}: ${String(e)}`)
@@ -2895,7 +2814,7 @@ export class ThreadSessionRuntime {
       // Context-only messages (noReply) should not create a new session.
       // If there is no existing session, silently skip.
       if (input.noReply) {
-        const existingSessionId = this.state?.sessionId || await getThreadSession(this.thread.id) || undefined
+        const existingSessionId = this.state?.sessionId || await getThreadSession(this.chat.id) || undefined
         if (!existingSessionId) {
           logger.log(
             `[INGRESS] Skipping noReply message for thread ${this.threadId}: no existing session`,
@@ -3128,7 +3047,7 @@ export class ThreadSessionRuntime {
       })()
 
       // ── Working directory + channel topic for per-turn prompt context ──
-      const workingDirectory = applicationDirectory() ? undefined : await getThreadWorkingDirectory(this.thread.id)
+      const workingDirectory = applicationDirectory() ? undefined : await getThreadWorkingDirectory(this.chat.id)
 
       const channelTopic = await this.chat.channelTopic(channelId)
       const system = await this.resolveTurnSystemPrompt({
@@ -3858,7 +3777,7 @@ export class ThreadSessionRuntime {
     })()
 
     // ── Working directory for per-turn prompt context ─────────
-    const workingDirectory = applicationDirectory() ? undefined : await getThreadWorkingDirectory(this.thread.id)
+    const workingDirectory = applicationDirectory() ? undefined : await getThreadWorkingDirectory(this.chat.id)
 
     const channelTopic = await this.chat.channelTopic(channelId)
     // Pinned before building parts so the fork notice can compare identities.
@@ -4043,7 +3962,7 @@ export class ThreadSessionRuntime {
     return resolveTurnContext({
       ...args,
       chat: this.chat,
-      threadId: this.thread.id,
+      threadId: this.chat.id,
       runtimeThreadId: this.threadId,
       channelId: this.channelId,
       directory: this.sdkDirectory,
@@ -4059,7 +3978,7 @@ export class ThreadSessionRuntime {
       sessionId,
       input,
       chat: this.chat,
-      threadId: this.thread.id,
+      threadId: this.chat.id,
       runtimeThreadId: this.threadId,
       channelId: this.channelId,
       directory: this.sdkDirectory,
@@ -4075,7 +3994,7 @@ export class ThreadSessionRuntime {
     return resolveTurnSystemPrompt({
       ...args,
       chat: this.chat,
-      threadId: this.thread.id,
+      threadId: this.chat.id,
       runtimeThreadId: this.threadId,
       channelId: this.channelId,
       directory: this.sdkDirectory,
@@ -4095,12 +4014,12 @@ export class ThreadSessionRuntime {
       platform: this.chat.platform,
       sessionId,
       systemPrompt: system,
-      threadId: this.thread.id,
+      threadId: this.chat.id,
       username: input.username,
       userId: input.userId,
       sourceMessageId: input.sourceMessageId,
       sourceMessageTimestamp: input.sourceMessageTimestamp,
-      sourceThreadId: input.sourceThreadId || this.thread.id,
+      sourceThreadId: input.sourceThreadId || this.chat.id,
       threadName: this.chat.name || undefined,
       repliedMessage: input.repliedMessage,
       forkOrigin: await getSessionForkOrigin(sessionId),
@@ -4191,12 +4110,12 @@ export class ThreadSessionRuntime {
 
     // A thread in a separate git checkout is kept out of the origin checkout.
     // A project subfolder is not: its project root contains it.
-    const threadDir = applicationDirectory() ? undefined : await getThreadWorkingDirectory(this.thread.id)
+    const threadDir = applicationDirectory() ? undefined : await getThreadWorkingDirectory(this.chat.id)
     const originalRepoDirectory = threadDir?.kind === 'git-worktree'
       ? threadDir.projectDirectory
       : undefined
 
-    if (!getAgentBackendProvider().enforcesSandbox && (channelSandbox(this.thread.id) ?? channelSandbox(this.channelId))) {
+    if (!getAgentBackendProvider().enforcesSandbox && (channelSandbox(this.chat.id) ?? channelSandbox(this.channelId))) {
       return new Error('This channel is sandboxed, and the configured agent backend cannot enforce the sandbox')
     }
     const getClientResult = await getAgentBackendProvider().initializeForDirectory(directory, {
@@ -4210,7 +4129,7 @@ export class ThreadSessionRuntime {
     let sessionId = this.state?.sessionId
     if (!sessionId) {
       // Fallback to DB
-      sessionId = await getThreadSession(this.thread.id) || undefined
+      sessionId = await getThreadSession(this.chat.id) || undefined
     }
     // A session the backend does not own is retired, not resumed: the thread
     // moves to a new session, seeded from its chat history below.
@@ -4254,14 +4173,14 @@ export class ThreadSessionRuntime {
       const createResult = await getClient().sessions.create({
         directory: this.sdkDirectory,
         permission: sessionPermissions,
-        channelIds: [this.thread.id, ...(this.channelId ? [this.channelId] : [])],
+        channelIds: [this.chat.id, ...(this.channelId ? [this.channelId] : [])],
       })
       if (createResult instanceof Error) {
         logger.error(
-          `[ENSURE SESSION] session.create failed: ${createResult.message}, threadId=${this.thread.id}, directory=${this.sdkDirectory}`,
+          `[ENSURE SESSION] session.create failed: ${createResult.message}, threadId=${this.chat.id}, directory=${this.sdkDirectory}`,
         )
         return new Error(
-          `Failed to create session: ${createResult.message}, threadId=${this.thread.id}, directory=${this.sdkDirectory}`,
+          `Failed to create session: ${createResult.message}, threadId=${this.chat.id}, directory=${this.sdkDirectory}`,
           { cause: createResult },
         )
       }
@@ -4269,7 +4188,7 @@ export class ThreadSessionRuntime {
       // Insert DB row immediately so the external-sync poller sees
       // source='roadie' before the next poll tick and skips this session.
       // The upsert at the end of ensureSession is kept for the reuse path.
-      await setThreadSession(this.thread.id, session.id)
+      await setThreadSession(this.chat.id, session.id)
       await markPendingSessionTitle(session)
       if (injectionGuardPatterns?.length) {
         writeInjectionGuardConfig({
@@ -4280,21 +4199,21 @@ export class ThreadSessionRuntime {
       createdNewSession = true
       if (retiredSessionId) {
         await seedFromRetiredSession(
-          getClient(), this.chat, this.thread.id, this.sdkDirectory,
+          getClient(), this.chat, this.chat.id, this.sdkDirectory,
           session.id, retiredSessionId, sourceMessageId,
         )
       }
     }
 
     // Store session in DB and thread state
-    await setThreadSession(this.thread.id, session.id)
+    await setThreadSession(this.chat.id, session.id)
     threadState.setSessionId(this.threadId, session.id)
     // Parent may have been set on ingress before the thread_sessions row
     // existed; write it now that the row is guaranteed.
     const parentSessionId = this.state?.parentSessionId
     if (parentSessionId) {
       await setThreadParentSessionId({
-        threadId: this.thread.id,
+        threadId: this.chat.id,
         parentSessionId,
       }).catch((error) => {
         logger.warn(
@@ -4349,7 +4268,7 @@ export class ThreadSessionRuntime {
     const agentLabel = agent && agent.toLowerCase() !== 'build'
       ? ` ⋅ ${agent}`
       : ''
-    const result = await this.sendStatusMessage(asSubtext(`*using ${modelLabel}${agentLabel}*`)).catch((e) => new DiscordOperationError({ operation: 'sendMessage', cause: e }))
+    const result = await this.sendStatusMessage(asSubtext(`*using ${modelLabel}${agentLabel}*`)).catch((e) => new Error('Chat operation failed: sendMessage', { cause: e }))
     if (result instanceof Error) {
       logger.warn(`[SESSION INFO] Failed to send model info: ${result.message}`)
     }
@@ -4545,7 +4464,7 @@ export class ThreadSessionRuntime {
     const chunk = asSubtext(formatPromptCacheClearMessage(cacheClear, systemDiff))
     const sendResult = await this.sendStatusNotice(chunk)
     if (sendResult instanceof Error) {
-      discordLogger.error('Failed to send prompt cache notice:', sendResult)
+      logger.error('Failed to send prompt cache notice:', sendResult)
     }
   }
 

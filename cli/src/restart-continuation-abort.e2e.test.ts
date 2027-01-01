@@ -3,6 +3,7 @@
 // backend, not through Roadie, so Roadie must notice the silent turn on idle,
 // re-send the continuation once, and post a notice if that fails too.
 
+import { createDiscordRuntimeResolver } from './chat-platform/discord.js'
 import { describe, test, expect } from 'vitest'
 import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setup.js'
 import { resumeInterruptedSessions } from './session-handler/runtime-registry.js'
@@ -112,8 +113,7 @@ describe.skipIf(!findPi())('restart continuation aborted by the backend', () => 
   test('an aborted continuation with no output is re-sent once and then replies', async () => {
     const { thread, sessionId } = await startThread('BACKEND_ABORT_ONCE')
     const result = await resumeInterruptedSessions({
-      discordClient: ctx.botClient,
-      appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({
         resume: [{ threadId: thread.id, sessionId, userId: TEST_USER_ID, username: 'restart-abort-tester' }],
         stale: [],
@@ -138,8 +138,7 @@ describe.skipIf(!findPi())('restart continuation aborted by the backend', () => 
   test('a continuation aborted on every attempt ends with a notice, not silence', async () => {
     const { thread, sessionId } = await startThread('BACKEND_ABORT_ALWAYS')
     await resumeInterruptedSessions({
-      discordClient: ctx.botClient,
-      appId: ctx.discord.botUserId,
+      standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(ctx.botClient, ctx.discord.botUserId) },
       consume: () => ({
         resume: [{ threadId: thread.id, sessionId, userId: TEST_USER_ID, username: 'restart-abort-tester' }],
         stale: [],

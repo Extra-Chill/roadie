@@ -50,16 +50,16 @@ test.each([
     return { id: `message-${delivered.length}` }
   }
   const chat = {
+    id: threadId,
     capabilities,
     sendMessage: send,
     sendPart: send,
     readMessageText: async () => 'pong',
     footerMentionUserId: async () => undefined,
-  } satisfies Pick<ChatThread, 'capabilities' | 'sendMessage' | 'sendPart' | 'readMessageText' | 'footerMentionUserId'>
+  } satisfies Pick<ChatThread, 'id' | 'capabilities' | 'sendMessage' | 'sendPart' | 'readMessageText' | 'footerMentionUserId'>
   const stopTyping = vi.fn()
   const runtime = Object.assign(Object.create(ThreadSessionRuntime.prototype) as RuntimeInternals, {
     threadId,
-    thread: { id: threadId },
     chat,
     sdkDirectory: process.cwd(),
     eventBuffer,
@@ -101,8 +101,8 @@ test('posts progress and the final answer after a long turn outgrows its saved e
   const tryDrainQueue = vi.fn()
   const makeRuntime = () => Object.assign(Object.create(ThreadSessionRuntime.prototype) as RuntimeInternals & Pick<ThreadSessionRuntime, 'isBusy'>, {
     threadId,
-    thread: { id: threadId },
     chat: {
+      id: threadId,
       capabilities: { rename: false, typing: false },
       sendMessage: send,
       sendPart: send,

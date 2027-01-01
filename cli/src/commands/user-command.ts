@@ -10,6 +10,7 @@ import {
   type TextChannel,
   type ThreadChannel,
 } from 'discord.js'
+import { createDiscordChatThread } from '../chat-platform/discord.js'
 import { getOrCreateRuntime } from '../session-handler/runtime-registry.js'
 import { SILENT_MESSAGE_FLAGS, resolveWorkingDirectory } from '../discord-utils.js'
 import { createLogger, LogPrefix } from '../logger.js'
@@ -134,7 +135,7 @@ export const handleUserCommand: CommandHandler = async ({
       const resolved = await resolveWorkingDirectory({ channel: thread })
       const runtime = getOrCreateRuntime({
         threadId: thread.id,
-        thread,
+        chat: createDiscordChatThread(thread),
         projectDirectory,
         sdkDirectory: resolved?.workingDirectory || projectDirectory,
         channelId: textChannel?.id,
@@ -187,7 +188,7 @@ export const handleUserCommand: CommandHandler = async ({
 
       const runtime = getOrCreateRuntime({
         threadId: newThread.id,
-        thread: newThread,
+        chat: createDiscordChatThread(newThread),
         projectDirectory,
         sdkDirectory: sessionDirectory,
         channelId: textChannel.id,

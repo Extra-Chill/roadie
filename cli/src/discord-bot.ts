@@ -178,7 +178,7 @@ import {
   validateSandboxCwd,
   applicationDirectory,
 } from './channel-policy.js'
-import { createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
+import { createDiscordRuntimeResolver, createDiscordChatThread, createDiscordChatChannel, discordReceivedMessage } from './chat-platform/discord.js'
 import { emitMessageDeleted, emitMessageEdited, emitThreadCreated, emitThreadRenamed } from './conversation-actions.js'
 import { discordMessageDirection, discordUserNames, recordDiscordParticipant } from './discord-mentions.js'
 import { logDirectedElsewhere } from './message-direction.js'
@@ -469,7 +469,7 @@ export async function startDiscordBot({
     if (sessionRecovery) {
       void sessionRecovery.then(afterRecovery)
     } else {
-      const options = { discordClient: c, appId: currentAppId }
+      const options = { standalone: { platformId: 'discord', resolveRuntime: createDiscordRuntimeResolver(c, currentAppId) } }
       await resumeInterruptedSessions(options).catch((error) => {
         discordLogger.warn('Failed to resume interrupted sessions:', error)
       })
@@ -1084,7 +1084,7 @@ export async function startDiscordBot({
         const sdkDir = threadDir?.workingDirectory ?? resolvedProjectDir
         const runtime = getOrCreateRuntime({
           threadId: thread.id,
-          thread,
+          chat: createDiscordChatThread(thread),
           projectDirectory: resolvedProjectDir,
           sdkDirectory: sdkDir,
           channelId: parent?.id || undefined,
@@ -1448,7 +1448,7 @@ export async function startDiscordBot({
 
         const channelRuntime = getOrCreateRuntime({
           threadId: thread.id,
-          thread,
+          chat: createDiscordChatThread(thread),
           projectDirectory,
           sdkDirectory: sessionDirectory,
           channelId: channel.id,
@@ -1545,7 +1545,7 @@ export async function startDiscordBot({
           const resolved = await resolveWorkingDirectory({ channel: thread })
           if (!resolved) return
           runtime = getOrCreateRuntime({
-            threadId: thread.id, thread, sessionId, appId: currentAppId,
+            threadId: thread.id, chat: createDiscordChatThread(thread), sessionId, appId: currentAppId,
             projectDirectory: resolved.projectDirectory, sdkDirectory: resolved.workingDirectory,
             channelId: thread.parentId ?? undefined,
           })
@@ -1715,7 +1715,7 @@ export async function startDiscordBot({
       })
       const runtime = getOrCreateRuntime({
         threadId: thread.id,
-        thread,
+        chat: createDiscordChatThread(thread),
         projectDirectory,
         sdkDirectory: sessionDirectory,
         channelId: parent.id,

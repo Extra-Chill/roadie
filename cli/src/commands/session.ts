@@ -24,6 +24,7 @@ import {
   resolveWorkingDirectory,
   resolveTextChannel,
 } from '../discord-utils.js'
+import { createDiscordChatThread } from '../chat-platform/discord.js'
 import { getOrCreateRuntime } from '../session-handler/runtime-registry.js'
 import { createLogger, LogPrefix } from '../logger.js'
 import { DiscordOperationError } from '../errors.js'
@@ -189,7 +190,7 @@ export async function handleSessionCommand({
   await recordConversationAdmission({ scope: { platform: 'discord', spaceId: textChannel.guildId, threadId: thread.id }, actor, starter: true, decision: intake })
   const runtime = getOrCreateRuntime({
     threadId: thread.id,
-    thread,
+    chat: createDiscordChatThread(thread),
     projectDirectory,
     sdkDirectory,
     channelId: textChannel.id,

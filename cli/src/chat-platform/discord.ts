@@ -1,9 +1,12 @@
 // Discord implementation of the chat platform seam. Each method performs the
 // exact Discord call the session runtime made before the seam existed.
 
-import { ChannelType, Routes, type DMChannel, type Message, type PartialDMChannel, type TextChannel, type ThreadChannel } from 'discord.js'
+import { ChannelType, Routes, type Client, type DMChannel, type Message, type PartialDMChannel, type TextChannel, type ThreadChannel } from 'discord.js'
 import {
+  DISCORD_THREAD_RENAME_TIMEOUT_MS,
   NOTIFY_MESSAGE_FLAGS,
+  raceDiscordRename,
+  resolveWorkingDirectory,
   SILENT_MESSAGE_FLAGS,
   sendSessionPartMessage,
   sendThreadMessage,
@@ -11,7 +14,7 @@ import {
 } from '../discord-utils.js'
 import { showPermissionButtons, addPermissionRequestToContext, pendingPermissionContexts } from '../commands/permissions.js'
 import { showAskUserQuestionDropdowns, hasPendingQuestionForThread, cancelPendingQuestion } from '../commands/ask-question.js'
-import { showMcpFormDialog, pendingMcpFormContexts } from '../commands/mcp-form.js'
+import { cancelPendingMcpFormsForRequest, showMcpFormDialog, pendingMcpFormContexts } from '../commands/mcp-form.js'
 import { showActionButtons } from '../commands/action-buttons.js'
 import { pendingFileUploadContexts, showFileUploadButton } from '../commands/file-upload.js'
 import { DiscordOperationError } from '../errors.js'
@@ -21,6 +24,47 @@ import type { ReceivedMessage } from '../conversation-actions.js'
 import { createDiscordActivityCards } from '../activity-cards.js'
 import { promptCardLayout } from '../prompt-card-layout.js'
 import { postDiscordTurnMarker } from '../discord-turn-order.js'
+import { asDiscordQuote, asSubtext, quotedTextFitsOneDiscordMessage } from '../message-formatting.js'
+import { resolveAutoThreadRename } from './discord/thread-name.js'
+import { cleanupDiscordUiForThread } from './discord/pending-ui.js'
+import { getThreadLastSyncedName, getThreadSession } from '../database.js'
+import { channelUsesChannelConversation } from '../channel-policy.js'
+import { isSnowflake, snowflakeTimestamp } from '../thread-backfill.js'
+import { getOrCreateRuntime } from '../session-handler/runtime-registry.js'
+
+const staleRestartNotice = asSubtext('Roadie restarted while this session was running. It was too long ago to resume automatically; send a message to continue.')
+
+function formatNarration(text: string): string | undefined {
+  return quotedTextFitsOneDiscordMessage(text) ? asDiscordQuote(text.trim()) : undefined
+}
+
+function createdAt(channel: { id: string; createdTimestamp: number | null }): number | null {
+  const timestamp = channel.createdTimestamp
+  if (timestamp && Number.isFinite(timestamp) && timestamp > 0) return timestamp
+  return isSnowflake(channel.id) ? snowflakeTimestamp(channel.id) : null
+}
+
+/** Resolve existing Discord conversations for startup recovery. */
+export function createDiscordRuntimeResolver(client: Client, appId?: string) {
+  return async (threadId: string) => {
+    if (!isSnowflake(threadId)) return new Error('Not a Discord snowflake')
+    const channel = await client.channels.fetch(threadId)
+    // An inline conversation (`threads: none`) is keyed by its text channel.
+    if (!channel || !(channel.isThread() ||
+      (channel.type === ChannelType.GuildText && channelUsesChannelConversation(channel.id)))) return undefined
+    const resolved = await resolveWorkingDirectory({ channel })
+    if (!resolved) return new Error('No project directory')
+    return getOrCreateRuntime({
+      threadId,
+      chat: channel.isThread() ? createDiscordChatThread(channel) : createDiscordChatChannel(channel),
+      projectDirectory: resolved.projectDirectory,
+      sdkDirectory: resolved.workingDirectory,
+      channelId: channel.isThread() ? channel.parentId || channel.id : channel.id,
+      appId,
+      sessionId: await getThreadSession(threadId),
+    })
+  }
+}
 
 /** The bot's display name where the conversation lives, for activity card headers. */
 function botDisplayName(channel: ThreadChannel | TextChannel | DMChannel | PartialDMChannel): string | undefined {
@@ -49,6 +93,8 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
   return {
     platform: 'discord',
     capabilities: { rename: true, typing: true },
+    formatNarration,
+    staleRestartNotice,
     publishTurn: (turn) => postDiscordTurnMarker(thread, turn),
     activityCards: createDiscordActivityCards(thread),
     get agentName() {
@@ -61,7 +107,12 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
       clearPermission: (hash) => { pendingPermissionContexts.delete(hash) },
       question: (input) => showAskUserQuestionDropdowns({ thread, ...input }),
       form: (input) => showMcpFormDialog({ thread, ...input }),
-      actions: async (input) => { await showActionButtons({ thread, ...input }) },
+      retireForm: async (input) => { await cancelPendingMcpFormsForRequest({ threadId: thread.id, ...input }) },
+      actions: async (input) => {
+        await showActionButtons({ thread, ...input }).catch((cause) => {
+          throw new DiscordOperationError({ operation: 'showActionButtons', cause })
+        })
+      },
       upload: (input) => showFileUploadButton({ thread, ...input }),
       hasQuestion: () => hasPendingQuestionForThread(thread.id),
       hasPending: () => [
@@ -70,7 +121,7 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
         ...pendingMcpFormContexts.values(),
       ].some((context) => context.thread.id === thread.id),
       cancelQuestion: async () => { await cancelPendingQuestion(thread.id) },
-      dispose: () => {},
+      dispose: () => cleanupDiscordUiForThread(thread.id),
     },
     get id() {
       return thread.id
@@ -85,7 +136,7 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
       return thread.guildId
     },
     get createdAt() {
-      return thread.createdTimestamp
+      return createdAt(thread)
     },
     get botUserId() {
       return thread.client.user?.id
@@ -163,8 +214,19 @@ export function createDiscordChatThread(thread: ThreadChannel): ChatThread {
       return result instanceof Error ? result : undefined
     },
 
-    async rename(name) {
-      await thread.setName(name)
+    async rename(name, options) {
+      const desiredName = options?.automatic ? resolveAutoThreadRename({
+        sessionTitle: name,
+        currentName: thread.name,
+        lastSyncedName: await getThreadLastSyncedName(thread.id),
+      }) : name
+      if (!desiredName) return false
+      // Discord can leave a rate-limited setName pending for minutes.
+      const result = await raceDiscordRename({ rename: thread.setName(desiredName) })
+      if (result === 'timeout') {
+        throw new Error(`setName timed out after ${DISCORD_THREAD_RENAME_TIMEOUT_MS}ms (likely rate-limited)`)
+      }
+      return desiredName
     },
 
     async channelTopic(channelId) {
@@ -206,6 +268,8 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
   return {
     platform: 'discord',
     capabilities: { rename: false, typing: true },
+    formatNarration,
+    staleRestartNotice,
     interactions: base.interactions,
     activityCards: createDiscordActivityCards(channel),
     get agentName() {
@@ -228,7 +292,7 @@ export function createDiscordChatChannel(channel: TextChannel | DMChannel | Part
       return channel.type === ChannelType.DM ? channel.id : channel.guildId
     },
     get createdAt() {
-      return channel.createdTimestamp
+      return createdAt(channel)
     },
     get botUserId() {
       return channel.client.user?.id

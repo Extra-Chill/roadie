@@ -315,7 +315,8 @@ describe('scheduled task execution options', () => {
     `)
   })
 
-  test('runs the pre-run command in the project directory', async () => {
+  // This test opens the database and starts a real tsx subprocess.
+  test('runs the pre-run command in the project directory', { timeout: 30_000 }, async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-task-'))
     tempDirectories.push(directory)
     fs.writeFileSync(

@@ -3,7 +3,7 @@
 // generated session title. Kept focused and deterministic; no Discord mocks.
 
 import { describe, test, expect } from 'vitest'
-import { deriveThreadNameFromSessionTitle } from './session-handler/thread-name.js'
+import { deriveThreadNameFromSessionTitle } from './chat-platform/discord/thread-name.js'
 
 describe('deriveThreadNameFromSessionTitle', () => {
   test('returns trimmed title for plain thread', () => {
