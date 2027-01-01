@@ -140,8 +140,8 @@ export const roadieActionButtons = defineTool({
 export const roadieSleep = defineTool({
   name: 'roadie_sleep',
   description: dedent`
-    Sleep this session until a future time. Roadie later posts a wake
-    message in this thread and the same session continues.
+    Sleep this session until a future time. Roadie wakes the same session later.
+    Scheduling again replaces the pending wait.
     Use this to wait hours or days for CI, a deploy, a date, or any later event.
     The sleep is stored in SQLite and survives bot restarts.
 
@@ -149,18 +149,17 @@ export const roadieSleep = defineTool({
     (UTC ISO ending with Z). You MUST call roadie_sleep LAST, after ALL text.
     End the turn immediately after the call.
 
-    Roadie posts a sleep notice on success. Resume the waited work only on
-    a later chat message that starts with "Woke after sleeping until".
-    A new user message cancels the sleep. If you still need that later
-    wake after answering, call roadie_sleep again with until set to the
-    original UTC time.
+    Resume the waited work only on a wake prompt starting with
+    "Woke after sleeping until". New messages do not cancel the wait.
+    Use roadie_cancel_sleep if the wake is no longer needed.
   `,
   args: {
     duration: z.string().optional().describe('Relative wait. Examples: 30s, 2h, 1d. Use duration as the sole timing argument for a relative wait.'),
     until: z.string().optional().describe('UTC ISO date ending with Z. Example: 2026-08-20T09:00:00Z. Use until as the sole timing argument for an absolute wake time.'),
-    reason: z.string().optional().describe('Why the session is sleeping. Previewed in the sleep notice and shown when it wakes.'),
+    reason: z.string().optional().describe('Short, public reason for the wait.'),
+    notes: z.string().optional().describe('Private continuation notes returned only to the agent at wake time.'),
   },
-  async execute({ duration, until, reason }, context) {
+  async execute({ duration, until, reason, notes }, context) {
     const { parseSleepWakeAt, formatSessionSleepToolOutput } = await import('./task-schedule.js')
     const { formatChatTime } = await import('./message-formatting.js')
     const wakeAt = parseSleepWakeAt({ duration, until, now: new Date() })
@@ -171,10 +170,24 @@ export const roadieSleep = defineTool({
     // here can go stale if the session is rebound later.
     const threadId = await getThreadIdBySessionId(context.sessionId)
     if (!threadId) return 'sleep is only available in the main session'
-    await upsertSessionSleep({ sessionId: context.sessionId, wakeAt, reason })
+    reason = reason?.trim().replace(/\s+/g, ' ').slice(0, 80)
+    await upsertSessionSleep({ sessionId: context.sessionId, wakeAt, reason, notes })
     // The title carries the resolved absolute time so the chat shows the
     // real wake instant instead of a relative input like "2h".
     return { title: `until ${formatChatTime(wakeAt)}`, output: formatSessionSleepToolOutput({ wakeAt, reason }) }
+  },
+})
+
+export const roadieCancelSleep = defineTool({
+  name: 'roadie_cancel_sleep',
+  description: 'Cancel the pending wake for this session, if it is no longer needed.',
+  args: {},
+  async execute(_args, context) {
+    const { getThreadIdBySessionId, getSessionSleep, cancelSessionSleepForThread } = await loadDatabaseModule()
+    const threadId = await getThreadIdBySessionId(context.sessionId)
+    const sleep = threadId && await getSessionSleep({ sessionId: context.sessionId })
+    const cancelled = sleep && await cancelSessionSleepForThread({ threadId, deliveryId: sleep.delivery_id })
+    return cancelled ? 'Pending wake cancelled.' : 'No pending wake to cancel.'
   },
 })
 
@@ -528,7 +541,7 @@ export const roadieReportIssue = defineTool({
   },
 })
 
-export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages, roadieThreadAttachment, roadieReportIssue] as unknown as RoadieTool[]
+export const ROADIE_TOOLS: RoadieTool[] = [roadieFileUpload, roadieActionButtons, roadieSleep, roadieCancelSleep, roadieUserLookup, roadieThreadLookup, roadieThreadMessages, roadieThreadAttachment, roadieReportIssue] as unknown as RoadieTool[]
 
 /** Name, description and JSON Schema of each tool, for backends that register tools by schema. */
 export function roadieToolSchemas(): Array<{ name: string; description: string; parameters: Record<string, unknown> }> {

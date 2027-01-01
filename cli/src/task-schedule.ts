@@ -182,9 +182,9 @@ export function formatSessionSleepToolOutput({
   const reasonText = reason?.trim() ? ` Reason: ${reason.trim()}.` : ''
   return [
     `Sleeping until ${until}.${reasonText}`,
-    'The wait is pending, and Roadie already posted the sleep notice with the wake time and reason. End the turn immediately.',
-    'Resume the waited work only on a later Discord message that starts with "Woke after sleeping until".',
-    'A new user message in this thread cancels the sleep. If you still need that later wake after answering, call roadie_sleep again with until set to the same UTC timestamp above.',
+    'The wait is pending. End the turn immediately. Do not restate the wait.',
+    'Resume the waited work only on a wake prompt starting with "Woke after sleeping until".',
+    'New messages do not cancel the wake. Use roadie_cancel_sleep if it is no longer needed.',
   ].join(' ')
 }
 

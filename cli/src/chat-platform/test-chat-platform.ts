@@ -8,7 +8,7 @@
 
 import { EventEmitter } from 'node:events'
 import {
-  consumeSessionSleepWake,
+  takeSessionSleepWake,
   getChannelDirectory,
   getThreadSession,
   setChannelDirectory,
@@ -59,7 +59,7 @@ function stubInteractions(): ChatInteractions {
 export class TestChatThread implements ChatThread {
   readonly platform: string
   readonly interactions = stubInteractions()
-  readonly capabilities = { rename: true, typing: false }
+  readonly capabilities: ChatThread['capabilities']
   readonly id: string
   name: string
   readonly parentId: string
@@ -70,8 +70,9 @@ export class TestChatThread implements ChatThread {
   readonly events = new EventEmitter()
   private nextMessageId = 1
 
-  constructor(input: { platform: string; threadId: string; channelId: string; spaceId: string }) {
+  constructor(input: { platform: string; threadId: string; channelId: string; spaceId: string; footers?: boolean }) {
     this.platform = input.platform
+    this.capabilities = { rename: true, typing: false, footers: input.footers }
     this.id = input.threadId
     this.name = input.threadId
     this.parentId = input.channelId
@@ -203,9 +204,9 @@ export function createTestChatPlatform({
             await runtime.enqueueIncoming({
               prompt, userId: '', username: 'Roadie', actorVia: 'cli', isSleepWake: true, expectedSessionId: sleep.session_id,
               preprocess: async () => {
-                const consumed = await consumeSessionSleepWake({ deliveryId: sleep.delivery_id })
+                const consumed = await takeSessionSleepWake({ deliveryId: sleep.delivery_id })
                 if (consumed) await runtime.chat.sendNotice(prompt)
-                return { prompt, mode: 'direct', skip: !consumed }
+                return { prompt, mode: 'direct', skip: !consumed, sleepNotes: consumed?.notes ?? undefined }
               },
             })
           },

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import type { EventBufferEntry, EventBufferEvent } from './event-stream-state.js'
 import { ThreadSessionRuntime } from './thread-session-runtime.js'
+import { TestChatThread } from '../chat-platform/test-chat-platform.js'
 import type { AgentEvent, AgentMessage, AgentPart } from '../agent-backend/events.js'
 
 type RuntimeInternals = {
@@ -117,6 +118,14 @@ describe('ThreadSessionRuntime compaction summary routing', () => {
     Object.defineProperty(runtime, 'state', {
       value: { sessionId: 'ses_main' },
       configurable: true,
+    })
+    Object.defineProperty(runtime, 'chat', {
+      value: new TestChatThread({
+        platform: 'test',
+        threadId: 'thread',
+        channelId: 'channel',
+        spaceId: 'space',
+      }),
     })
     runtime.eventBuffer = []
     runtime.partBuffer = new Map()

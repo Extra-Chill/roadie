@@ -418,10 +418,12 @@ export async function upsertSessionSleep({
   sessionId,
   wakeAt,
   reason,
+  notes,
 }: {
   sessionId: string
   wakeAt: Date
   reason?: string | null
+  notes?: string | null
 }) {
   const db = await getDb()
   // A new occurrence gets a fresh delivery_id, which invalidates any in-flight
@@ -432,6 +434,7 @@ export async function upsertSessionSleep({
       session_id: sessionId,
       wake_at: wakeAt,
       reason: reason ?? null,
+      notes: notes ?? null,
       status: 'planned',
       delivery_id: deliveryId,
     })
@@ -440,6 +443,7 @@ export async function upsertSessionSleep({
       set: {
         wake_at: wakeAt,
         reason: reason ?? null,
+        notes: notes ?? null,
         status: 'planned',
         delivery_id: deliveryId,
         attempts: 0,
@@ -546,7 +550,12 @@ export async function markSessionSleepFailed({
  * wake that raced a user cancellation, or a duplicate of one already delivered,
  * gets dropped instead of starting a turn.
  */
-export async function consumeSessionSleepWake({ deliveryId }: { deliveryId: string }) {
+export async function consumeSessionSleepWake(input: { deliveryId: string }) {
+  return Boolean(await takeSessionSleepWake(input))
+}
+
+/** Ingress claims the wake and reads its agent-only notes atomically. */
+export async function takeSessionSleepWake({ deliveryId }: { deliveryId: string }) {
   const db = await getDb()
   const rows = await db.update(schema.session_sleeps)
     .set({ status: 'consumed' })
@@ -554,17 +563,14 @@ export async function consumeSessionSleepWake({ deliveryId }: { deliveryId: stri
       orm.eq(schema.session_sleeps.delivery_id, deliveryId),
       orm.eq(schema.session_sleeps.status, 'planned'),
     ))
-    .returning({ session_id: schema.session_sleeps.session_id })
-  return countRows(rows) > 0
+    .returning()
+  return rows[0] ?? null
 }
 
 /**
  * Cancel the pending sleep of the session currently bound to a thread.
  *
- * Runs on every ingress, so the binding is resolved with a correlated subquery
- * rather than a second round trip. thread_id is the primary key of
- * thread_sessions, so it yields at most one session. A delivery ID restricts
- * deferred cancellation to the wake observed before the turn.
+ * A delivery ID guards callbacks for an older wait from cancelling a replacement.
  */
 export async function cancelSessionSleepForThread({ threadId, deliveryId }: { threadId: string; deliveryId?: string }) {
   const db = await getDb()

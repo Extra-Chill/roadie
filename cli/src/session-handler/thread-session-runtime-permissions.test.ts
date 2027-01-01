@@ -22,7 +22,6 @@ describe('Pi ingress turn isolation (#340)', () => {
     const runtime = Object.create(ThreadSessionRuntime.prototype)
     const queued = vi.fn(async () => ({ queued: true, queueId: 'next' }))
     Object.assign(runtime, {
-      supersedePendingSleep: async () => {},
       dispatchAction: async (action: () => Promise<void>) => action(),
       isBusy: () => true,
       permissionOwner: 'admin-person',
@@ -42,7 +41,6 @@ describe('Pi ingress turn isolation (#340)', () => {
     const queued = vi.fn()
     const ensureSession = vi.fn(async () => new Error('steered into the running session'))
     Object.assign(runtime, {
-      supersedePendingSleep: async () => {},
       dispatchAction: async (action: () => Promise<void>) => action(),
       isBusy: () => true,
       permissionOwner: 'admin-person',
@@ -120,7 +118,6 @@ describe('host notices during a running turn', () => {
     }))
     Object.assign(runtime, {
       threadId: 'thread', sdkDirectory: '/tmp',
-      supersedePendingSleep: async () => {},
       dispatchAction: async (action: () => Promise<void>) => action(),
       isBusy: () => true,
       permissionOwner: 'admin-person',
@@ -143,7 +140,6 @@ describe('host notices during a running turn', () => {
     const runtime = Object.create(ThreadSessionRuntime.prototype)
     const queued = vi.fn(async () => ({ queued: true }))
     Object.assign(runtime, {
-      supersedePendingSleep: async () => {},
       dispatchAction: async (action: () => Promise<void>) => action(),
       isBusy: () => true, judgedTurn: true,
       permissionOwner: 'admin-person',

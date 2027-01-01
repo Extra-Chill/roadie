@@ -26,6 +26,7 @@ export type EnqueueResult = {
  */
 export type PreprocessResult = {
   prompt: string
+  sleepNotes?: string
   images?: DiscordFileAttachment[]
   repliedMessage?: RepliedMessageContext
   /** Resolved ingress mode (queue suffix or forced queue). */
@@ -194,12 +195,10 @@ export type IngressInput = {
   judgeResponse?: boolean
   /** This turn publishes its reply IDs for other bots waiting on the same trigger. */
   sharedTurn?: boolean
-  /**
-   * True only for the wake prompt posted by the roadie_sleep task runner.
-   * Every other ingress cancels a pending sleep; this one must not, because it
-   * is delivering that sleep rather than superseding it.
-   */
+  /** True only for the continuation delivered by the sleep scheduler. */
   isSleepWake?: boolean
+  /** Agent context only; never part of a platform message or received action. */
+  sleepNotes?: string
   /** Synthetic recovery turn, never a new fork task. Preserved on retries. */
   isRestartContinuation?: boolean
   /**

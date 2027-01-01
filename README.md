@@ -238,6 +238,7 @@ Lower `priority` runs first (default 10); equal priorities run in registration o
 | `ready` | — |
 | `fork_workspace_abandoned` | `{ request, binding }` for a provisioned workspace whose setup failed; the host owns cleanup |
 | `session_idle` | `{ sessionId, threadId, parentSessionId? }` |
+| `session_aborted` | `{ sessionId, threadId, parentSessionId? }` |
 | `session_error` | `{ sessionId, threadId, message, parentSessionId? }` |
 | `child_session_started` | `{ parentSessionId, childSessionId, agent?, description?, status?, threadId }` |
 | `child_session_finished` | `{ parentSessionId, childSessionId, agent?, description?, status?, threadId }` |
@@ -365,7 +366,7 @@ Listeners run fire-and-forget. A listener that throws is logged and never delays
 
 ### Subagents
 
-A session can delegate to a child session (the task tool). The agent backend reports this as `child_session_started` / `child_session_finished` (`status` is `completed` or `error`). `parentSessionId` on `session_idle` and `session_error` is the session that spawned this one: the main session for a delegated child, or the session passed to `roadie send --parent-session` for a thread started that way. Together these let an orchestrator plugin track delegated work without knowing which backend runs it.
+A session can delegate to a child session (the task tool). The agent backend reports this as `child_session_started` / `child_session_finished` (`status` is `completed` or `error`). `parentSessionId` on `session_idle`, `session_aborted`, and `session_error` is the session that spawned this one: the main session for a delegated child, or the session passed to `roadie send --parent-session` for a thread started that way. Together these let an orchestrator plugin track delegated work without knowing which backend runs it.
 
 ## Commands
 

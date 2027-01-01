@@ -14,7 +14,7 @@ import {
   RESTART_CONTINUATION_FAILED_NOTICE,
   RESTART_CONTINUATION_MAX_ATTEMPTS,
 } from '../service-lifecycle.js'
-import type { ChatMessage, ChatThread } from '../chat-platform/types.js'
+import type { ChatMessage, ChatThread, ChatTurnStep } from '../chat-platform/types.js'
 import { chatTarget, emitMessageEdited, emitMessageReceived, emitMessageSent, sendStatusNotice } from '../conversation-actions.js'
 import {
   agentEventSessionId,
@@ -85,6 +85,8 @@ import {
   saveSessionEventSnapshot,
   getSessionEventSnapshot,
   cancelSessionSleepForThread,
+  takeSessionSleepWake,
+  type SessionSleep,
   getSessionSleep,
 } from '../database.js'
 import * as orm from 'drizzle-orm'
@@ -188,6 +190,10 @@ import {
 
 const logger = createLogger(LogPrefix.SESSION)
 
+function isWaitTool(part: AgentPart): part is Extract<AgentPart, { kind: 'tool' }> {
+  return part.kind === 'tool' && (part.tool.endsWith('roadie_sleep') || part.tool.endsWith('roadie_cancel_sleep'))
+}
+
 const shouldLogSessionEvents =
   process.env['ROADIE_LOG_SESSION_EVENTS'] === '1' ||
   process.env['ROADIE_VITEST'] === '1'
@@ -249,7 +255,9 @@ export class ThreadSessionRuntime {
   // tool/thinking parts (#488).
   private readonly activity: ActivityCardController
   // Judged turns run in the local queue so a later message cannot steer them.
-  private judgedTurn?: { toolCalled: boolean; settled: boolean; skippedMessageIds?: Set<string>; wakeDeliveryId?: string }
+  private judgedTurn?: { toolCalled: boolean; settled: boolean; skippedMessageIds?: Set<string> }
+  private displayedWaitId?: string | null
+  private waitUpdate = Promise.resolve()
 
   private get holdingJudgedOutput(): boolean {
     return Boolean(this.judgedTurn && !this.judgedTurn.toolCalled && !this.judgedTurn.settled)
@@ -315,7 +323,8 @@ export class ThreadSessionRuntime {
     | undefined
   // Set while a Roadie-initiated abort is settling, so an abort Roadie did not
   // request can be logged as coming from the agent backend.
-  private roadieAbortPending = false
+  private roadieAbortPending?: string
+  private readonly backendAbortsPending = new Set<string>()
 
   private sharedTurn?: { triggerId: string; replyIds: string[] }
 
@@ -1020,25 +1029,34 @@ export class ThreadSessionRuntime {
 
     switch (agentEvent.type) {
       case 'message':
+        if (agentEvent.message.error?.name === 'MessageAbortedError') {
+          this.backendAbortsPending.add(agentEvent.message.sessionId)
+        }
         await this.handleMessageUpdated(agentEvent.message)
         break
       case 'part':
         await this.handlePartUpdated(agentEvent.part)
         break
       case 'idle': {
-        await completeScheduledTaskRunsForSession(agentEvent.sessionId)
-        await this.handleSessionIdle(agentEvent.sessionId)
+        const idleSessionId = agentEvent.sessionId
+        const backendAborted = this.backendAbortsPending?.delete(idleSessionId)
+        const roadieAborted = this.roadieAbortPending === idleSessionId
+        if (roadieAborted) this.roadieAbortPending = undefined
+        await completeScheduledTaskRunsForSession(idleSessionId)
+        const parentSessionId = this.getActionParentSessionId(idleSessionId)
+        const lifecycle = { sessionId: idleSessionId, threadId: this.threadId, ...(parentSessionId && { parentSessionId }) }
+        // Report cancellation before settling idle can dispatch the next turn.
         // Not awaited: plugins never hold up the event stream.
-        const idleParentSessionId = this.getActionParentSessionId(agentEvent.sessionId)
-        void doAction('session_idle', {
-          sessionId: agentEvent.sessionId,
-          threadId: this.threadId,
-          ...(idleParentSessionId && { parentSessionId: idleParentSessionId }),
-        })
+        if (roadieAborted || backendAborted) void doAction('session_aborted', lifecycle)
+        await this.handleSessionIdle(idleSessionId)
+        void doAction('session_idle', lifecycle)
         break
       }
       case 'error': {
         if (agentEvent.sessionId) {
+          if (agentEvent.error?.name === 'MessageAbortedError') {
+            this.backendAbortsPending.add(agentEvent.sessionId)
+          }
           await failScheduledTaskRunsForSession({
             sessionId: agentEvent.sessionId,
             error: agentEvent.error?.message || 'Session failed',
@@ -1462,9 +1480,10 @@ export class ThreadSessionRuntime {
     repulseTyping?: boolean
     quoteText?: boolean
   }): Promise<void> {
-    const verbosity = await this.getVerbosity()
-    // Sleep confirmations are user-facing notices, not optional tool activity.
     const sleepNotice = isSleepNoticePart(part)
+    if (this.chat.setWait && isWaitTool(part)) return
+    if (part.kind !== 'text' && this.chat.updateTurnStep && !sleepNotice) return
+    const verbosity = await this.getVerbosity()
     if (verbosity === 'text_only' && part.kind !== 'text' && !sleepNotice) {
       return
     }
@@ -1667,6 +1686,9 @@ export class ThreadSessionRuntime {
     if (msg.sessionId !== sessionId) {
       const subtaskInfo = this.getSubtaskInfoForSession(msg.sessionId)
       if (subtaskInfo) {
+        if (this.chat.updateTurnStep) {
+          for (const part of msg.parts ?? []) await this.deliverTurnStep(part)
+        }
         for (const part of this.getBufferedParts(msg.id)) {
           await this.handleSubtaskPart(part, subtaskInfo)
         }
@@ -1693,9 +1715,11 @@ export class ThreadSessionRuntime {
     // from message.parts when we have not seen per-part events for this message.
     if (!knownMessage) {
       const messageParts = msg.parts ?? []
-      messageParts.forEach((part) => {
+      for (const part of messageParts) {
         this.storePart(part)
-      })
+        await this.deliverTurnStep(part)
+        await this.observeWaitTool(part)
+      }
     }
 
     if (this.judgedTurn && msg.parts?.some((part) => part.kind === 'tool')) {
@@ -1799,6 +1823,7 @@ export class ThreadSessionRuntime {
 
     const promoted = this.isReasoningPromotedToText(part)
     this.storePart(part)
+    await this.deliverTurnStep(part)
     if (promoted) {
       await this.replaceSentReasoningWithText(part)
     }
@@ -1819,7 +1844,32 @@ export class ThreadSessionRuntime {
       return
     }
 
+    await this.observeWaitTool(part)
     await this.handleMainPart(part)
+  }
+
+  private async deliverTurnStep(part: AgentPart): Promise<void> {
+    if (!this.chat.updateTurnStep) return
+    const key = { id: part.id, sessionId: part.sessionId, messageId: part.messageId }
+    let step: ChatTurnStep
+    if (part.kind === 'tool') {
+      const input = { ...part.input }
+      if (part.tool.endsWith('roadie_sleep')) delete input.notes
+      step = { ...key, kind: 'tool', tool: part.tool, label: part.title || part.tool,
+        input, result: part.output ?? part.error, state: part.status }
+    } else if (part.kind === 'reasoning') {
+      step = { ...key, kind: 'reasoning', label: 'Thinking', result: part.text, state: part.endedAt ? 'completed' : 'running' }
+    } else return
+    try {
+      const result = await this.chat.updateTurnStep(step)
+      if (result instanceof Error) throw result
+    } catch (error) {
+      logger.warn('[ACTIVITY] Failed to update turn step:', error)
+    }
+  }
+
+  private async observeWaitTool(part: AgentPart): Promise<void> {
+    if (this.chat.setWait && isWaitTool(part) && part.status === 'completed') await this.refreshWait()
   }
 
   private async handleMainPart(part: AgentPart): Promise<void> {
@@ -1850,7 +1900,7 @@ export class ThreadSessionRuntime {
         await this.sendPartMessage({ part })
       }
 
-      if (part.subagent && !this.state?.sentPartIds.has(part.id)) {
+      if (part.subagent && !this.chat.updateTurnStep && !this.state?.sentPartIds.has(part.id)) {
         const taskDisplay = formatTaskToolTitle(part)
         const taskVerbosity = await this.getVerbosity()
         if (taskDisplay && taskVerbosity === 'collapsed') {
@@ -1928,8 +1978,8 @@ export class ThreadSessionRuntime {
       return
     }
 
-    // Large output notification for completed tools
-    if (part.kind === 'tool' && part.status === 'completed') {
+    // Data renderers already have the result.
+    if (!this.chat.updateTurnStep && part.kind === 'tool' && part.status === 'completed') {
       const sessionId = this.state?.sessionId
       if (sessionId) {
         const isCurrentRunMessage = isAssistantMessageInLatestUserTurn({
@@ -2022,6 +2072,7 @@ export class ThreadSessionRuntime {
     part: AgentPart,
     subtaskInfo: { label: string; assistantMessageId?: string },
   ): Promise<void> {
+    if (this.chat.updateTurnStep) return
     const verbosity = await this.getVerbosity()
     if (verbosity === 'text_only') {
       return
@@ -2136,7 +2187,6 @@ export class ThreadSessionRuntime {
         `[SESSION IDLE] session became idle sessionId=${sessionId} drainQueue=${shouldDrainQueuedMessages} ${this.formatRunStateForLog()}`,
       )
       await this.persistEventBufferDebounced.flush()
-      this.roadieAbortPending = false
       await this.settleRestartContinuation(idleSessionId)
 
       if (!shouldDrainQueuedMessages) {
@@ -2261,12 +2311,6 @@ export class ThreadSessionRuntime {
         logger.info(`[CONVERSATION JUDGE] skipped threadId=${this.threadId} sessionId=${sessionId} messageId=${completedMessageId}`)
         return
       }
-      // Supersede only the wake that existed before dispatch. A tool may
-      // already have scheduled a new one during this turn.
-      if (judged.wakeDeliveryId) {
-        await cancelSessionSleepForThread({ threadId: this.threadId, deliveryId: judged.wakeDeliveryId })
-          .catch((error) => logger.error('[SLEEP] failed to cancel pending sleep:', error))
-      }
     }
     await this.flushCurrentTurnParts({
       mode: 'final',
@@ -2287,7 +2331,9 @@ export class ThreadSessionRuntime {
     const hasVisibleOutput = assistantMessageIds.some((msgId) => {
       const parts = this.getBufferedParts(msgId)
       return parts.some(
-        (part) => part.kind !== 'step-start' && part.kind !== 'step-finish',
+        (part) => part.kind !== 'step-start' && part.kind !== 'step-finish' &&
+          !(this.chat.setWait && isWaitTool(part)) &&
+          !(this.chat.updateTurnStep && part.kind !== 'text' && !isSleepNoticePart(part)),
       )
     })
     if (!hasVisibleOutput) {
@@ -2339,7 +2385,7 @@ export class ThreadSessionRuntime {
 
     // Skip abort errors — they are expected when operations are cancelled
     if (event.error?.name === 'MessageAbortedError') {
-      if (this.roadieAbortPending) {
+      if (this.roadieAbortPending === sessionId) {
         logger.log(
           `[SESSION ERROR] Operation aborted (expected) sessionId=${sessionId} ${this.formatRunStateForLog()}`,
         )
@@ -2775,7 +2821,6 @@ export class ThreadSessionRuntime {
   }
 
   private async submitToSession(input: IngressInput): Promise<EnqueueResult> {
-    await this.supersedePendingSleep(input)
     let skippedBySessionGuard = false
     let deferPiTurn = false
     // A host notice arriving mid-turn rides the running turn: its own
@@ -3144,28 +3189,55 @@ export class ThreadSessionRuntime {
     return { queued: false }
   }
 
-  /**
-   * A new turn supersedes a pending sleep.
-   *
-   * Called from the two terminal routers rather than from the top of
-   * enqueueIncoming: arrival order is only fixed once a message reaches the
-   * preprocessChain link, so awaiting anything before that lets two rapid
-   * messages swap places. By here the order is already committed.
-   *
-   * Awaited rather than fire-and-forget so it cannot race the task runner and
-   * let a stale wake land after the user took the conversation back.
-   */
-  private async supersedePendingSleep(input: IngressInput): Promise<void> {
-    if (input.isSleepWake || input.contextOnly || input.judgeResponse) return
-    await cancelSessionSleepForThread({ threadId: this.threadId }).catch(
-      (error) => {
-        logger.error('[SLEEP] failed to cancel pending sleep:', error)
+  private async refreshWait(clearAfterWake = false): Promise<void> {
+    if (!this.chat.setWait) return
+    this.waitUpdate = this.waitUpdate.then(() => this.syncWait(clearAfterWake)).catch((error) => {
+      logger.warn('[SLEEP] Failed to update wait:', error)
+    })
+    await this.waitUpdate
+  }
+
+  private async syncWait(clearAfterWake: boolean): Promise<void> {
+    if (this.disposed || !this.chat.setWait) return
+    const sessionId = this.state?.sessionId
+    const sleep = sessionId ? await getSessionSleep({ sessionId }) : null
+    const pending = sleep?.status === 'planned' ? sleep : null
+    const deliveryId = pending?.delivery_id ?? null
+    if (deliveryId === this.displayedWaitId || (!pending && this.displayedWaitId === undefined && !clearAfterWake)) return
+    const result = await this.chat.setWait(pending && {
+      wakeAt: pending.wake_at,
+      reason: pending.reason ?? undefined,
+      wakeNow: () => this.deliverSleepWake(pending),
+      cancel: async () => {
+        await cancelSessionSleepForThread({ threadId: this.threadId, deliveryId: pending.delivery_id })
+        await this.refreshWait()
       },
-    )
+    })
+    if (result instanceof Error) throw result
+    this.displayedWaitId = deliveryId
+  }
+
+  /** Native waits wake through the usual ingress without posting a message. */
+  async deliverSleepWake(sleep: Pick<SessionSleep, 'session_id' | 'delivery_id' | 'wake_at' | 'reason'>): Promise<void> {
+    if (this.disposed || this.state?.sessionId !== sleep.session_id) return
+    const prompt = [
+      `Woke after sleeping until ${sleep.wake_at.toISOString()}.`,
+      ...(sleep.reason ? [`Reason: ${sleep.reason}`] : []),
+      'Continue the work you were waiting for.',
+    ].join('\n')
+    await this.enqueueIncoming({
+      prompt, userId: '', username: 'Roadie', actorVia: 'cli', isSleepWake: true,
+      expectedSessionId: sleep.session_id,
+      preprocess: async () => {
+        if (this.disposed || this.state?.sessionId !== sleep.session_id) return { prompt, mode: 'direct', skip: true }
+        const claimed = await takeSessionSleepWake({ deliveryId: sleep.delivery_id })
+        await this.refreshWait(Boolean(claimed))
+        return { prompt, mode: 'direct', skip: !claimed, sleepNotes: claimed?.notes ?? undefined }
+      },
+    })
   }
 
   private async enqueueViaLocalQueue(input: IngressInput): Promise<EnqueueResult> {
-    await this.supersedePendingSleep(input)
     return this.messageQueue.enqueueViaLocalQueue(input)
   }
 
@@ -3298,6 +3370,7 @@ export class ThreadSessionRuntime {
         const resolvedInput: IngressInput = maybeConvertLeadingCommand({
           ...input,
           prompt: result.prompt,
+          sleepNotes: result.sleepNotes ?? input.sleepNotes,
           images: result.images,
           mode: result.mode,
           // Preprocessing may request an agent — apply it only if no
@@ -3401,7 +3474,7 @@ export class ThreadSessionRuntime {
     const sessionId = state.sessionId
     const sessionIsBusy = this.isBusy()
     this.restartContinuation = undefined
-    this.roadieAbortPending = true
+    if (sessionIsBusy) this.roadieAbortPending = sessionId
     this.heldActionButtons = undefined
 
     logger.log(
@@ -3591,6 +3664,7 @@ export class ThreadSessionRuntime {
   }
 
   private async dispatchQueuedPrompt(input: QueuedMessage): Promise<boolean> {
+    if (input.expectedSessionId && this.state?.sessionId !== input.expectedSessionId) return false
     this.lastDisplayedContextPercentage = 0
     this.lastRateLimitDisplayTime = 0
     this.lastSentPartKind = undefined
@@ -3907,11 +3981,6 @@ export class ThreadSessionRuntime {
       return false
     }
     if (createdNewSession) this.judgedTurn = undefined
-    if (this.judgedTurn) {
-      const wake = await getSessionSleep({ sessionId: session.id })
-        .catch((error) => logger.error('[SLEEP] failed to read pending sleep:', error))
-      if (wake && wake.status === 'planned') this.judgedTurn.wakeDeliveryId = wake.delivery_id
-    }
     if ((input.judgeResponse || input.sharedTurn) && input.sourceMessageId && input.sourceChannelId === this.threadId) {
       this.chat.setReplyAnchor?.(input.sourceMessageId)
     }
@@ -4010,7 +4079,12 @@ export class ThreadSessionRuntime {
     speakerMcp?: Pick<Parameters<typeof getPromptContext>[0], 'personMcpScope' | 'personMcpReconnect' | 'personMcpMissing'>
     turn?: Pick<Parameters<typeof getPromptContext>[0], 'currentAgent' | 'workingDirectory' | 'workingDirectoryChanged'>
   }) {
-    return getPromptContext({
+    await this.refreshWait()
+    const sleep = input.isSleepWake || input.contextOnly ? null : await getSessionSleep({ sessionId }).catch((error) => {
+      logger.warn('[SLEEP] Failed to read pending wake:', error)
+      return null
+    })
+    const context = await getPromptContext({
       platform: this.chat.platform,
       sessionId,
       systemPrompt: system,
@@ -4027,6 +4101,10 @@ export class ThreadSessionRuntime {
       ...speakerMcp,
       ...turn,
     })
+    const wait = input.isSleepWake && input.sleepNotes ? `Private notes for this wake:\n${input.sleepNotes}` : sleep?.status === 'planned'
+      ? `A wake is still pending for ${sleep.wake_at.toISOString()}. This message is not the wake. Use roadie_cancel_sleep if the wake is no longer needed.`
+      : ''
+    return wait ? `${context}\n\n${wait}` : context
   }
 
   /**

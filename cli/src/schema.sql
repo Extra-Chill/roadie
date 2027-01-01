@@ -288,6 +288,7 @@ CREATE TABLE IF NOT EXISTS `session_sleeps` (
 	`session_id` text PRIMARY KEY,
 	`wake_at` datetime NOT NULL,
 	`reason` text,
+	`notes` text,
 	`status` text DEFAULT 'planned' NOT NULL,
 	`delivery_id` text NOT NULL,
 	`attempts` integer DEFAULT 0 NOT NULL,

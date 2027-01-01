@@ -33,7 +33,7 @@ import {
   cancelAllPendingIpcRequests,
   cleanupDeletedThread,
   clearGuildCategoryByChannelId,
-  consumeSessionSleepWake,
+  takeSessionSleepWake,
   deleteChannelDirectoryById,
   findChannelsByDirectory,
   isCurrentThreadSessionBinding,
@@ -1115,23 +1115,12 @@ export async function startDiscordBot({
         }
         await dismissSourceUi()
 
-        // A sleep wake only becomes a turn if it can still claim its own row.
-        // The claim fails when the user cancelled the sleep while the wake was
-        // being posted, so the superseded wake is dropped instead of starting a
-        // turn the user already replaced. Cancellation for every other kind of
-        // message happens inside runtime.enqueueIncoming().
+        // A wake becomes a turn only once, and only if it wasn't cancelled or replaced.
         const isSleepWake = isCliInjectedPrompt && Boolean(promptMarker?.sleepWake)
-        if (isSleepWake) {
-          const claimedWake = promptMarker?.sleepId
-            ? await consumeSessionSleepWake({ deliveryId: promptMarker.sleepId })
-            : false
-          if (!claimedWake) {
-            discordLogger.log(
-              `[SLEEP] ignoring superseded wake in thread ${thread.id}`,
-            )
-            return
-          }
-        }
+        const claimedWake = isSleepWake && promptMarker?.sleepId
+          ? await takeSessionSleepWake({ deliveryId: promptMarker.sleepId })
+          : null
+        if (isSleepWake && !claimedWake) return
 
         // Expensive pre-processing (voice transcription, context fetch,
         // attachment download) runs inside the runtime's serialized
@@ -1162,6 +1151,8 @@ export async function startDiscordBot({
           injectionGuardPatterns: cliInjectedInjectionGuardPatterns,
           parentSessionId: cliInjectedParentSessionId,
           isSleepWake: isSleepWake || undefined,
+          sleepNotes: claimedWake?.notes ?? undefined,
+          expectedSessionId: claimedWake?.session_id,
           noReply: intake.outcome === 'context' || undefined,
           contextOnly: intake.outcome === 'context' || undefined,
           judgeResponse: intake.judge,

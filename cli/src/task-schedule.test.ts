@@ -182,17 +182,17 @@ describe('parseSleepWakeAt', () => {
 describe('formatSessionSleepToolOutput', () => {
   const wakeAt = new Date('2026-09-07T13:21:00Z')
 
-  test('starts with the exact re-arm time and tells the model to stop without an echo', () => {
+  test('starts with the exact wake time and tells the model to stop without an echo', () => {
     const output = formatSessionSleepToolOutput({
       wakeAt,
       reason: 'Wait 1 day, then check mail',
     })
 
     expect(output).toMatch(/^Sleeping until 2026-09-07T13:21:00\.000Z\. Reason: Wait 1 day, then check mail\./)
-    expect(output).toContain('The wait is pending, and Roadie already posted the sleep notice with the wake time and reason. End the turn immediately.')
-    expect(output).toContain('Resume the waited work only on a later Discord message that starts with "Woke after sleeping until".')
+    expect(output).toContain('The wait is pending. End the turn immediately. Do not restate the wait.')
+    expect(output).toContain('Resume the waited work only on a wake prompt starting with "Woke after sleeping until".')
     expect(output).not.toContain('Reply with one short line')
-    expect(output).toContain('call roadie_sleep again with until set to the same UTC timestamp above')
+    expect(output).toContain('New messages do not cancel the wake. Use roadie_cancel_sleep')
   })
 
   test('omits reason when none is passed', () => {

@@ -21,7 +21,7 @@ import {
   setSessionAgent,
   setSessionTurnAttribution,
   recordCredentialOwner,
-  consumeSessionSleepWake,
+  takeSessionSleepWake,
 } from './database.js'
 import * as schema from './schema.js'
 import { resolvePersonBillingPool } from './credentials/person-pool.js'
@@ -917,11 +917,10 @@ export class NativeSlackBot {
         actorVia: 'cli',
         isSleepWake: true,
         expectedSessionId: event.sessionId,
-        preprocess: async () => ({
-          prompt,
-          mode: 'direct',
-          skip: !(await consumeSessionSleepWake({ deliveryId: event.deliveryId })),
-        }),
+        preprocess: async () => {
+          const sleep = await takeSessionSleepWake({ deliveryId: event.deliveryId })
+          return { prompt, mode: 'direct', skip: !sleep, sleepNotes: sleep?.notes ?? undefined }
+        },
       })
       return
     }

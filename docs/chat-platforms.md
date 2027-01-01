@@ -34,6 +34,11 @@ transport it supplies for wakes and sends:
 - optionally, `activityCards` for `collapsed` verbosity (one rich, expandable
   card per run of tool lines). Without it the runtime posts one plain summary
   notice per run; see [Essential tool filtering](essential-tools-filtering.md),
+- optionally, `updateTurnStep(step)` to receive tool and reasoning steps as
+  data instead of activity cards or tool lines. Upsert by step `id` within
+  its session. Tool updates carry the tool, label, input, result when available,
+  and state. Roadie sends them regardless of channel verbosity, so each reader
+  can choose what to see. Sleep arguments omit private `notes`,
 - its thread id namespace. Platforms that coexist with others must namespace
   thread ids (Slack uses `slack:<workspace>:<channel>:<ts>`) so shared tables
   never collide; plain Discord snowflakes stay valid.
@@ -91,9 +96,14 @@ Inside `start()`, a platform wires its ingress to the shared runtime:
 
 Conversation actions (see the README's hook tables) are shared too. The
 runtime reports `message_received` from `received` and `message_sent` for
-whatever it posts through the `ChatThread`. Return the platform's message id
+whatever it posts through the `ChatThread`. Subscribe to `session_aborted`
+for runs cancelled by Roadie or the backend. It fires at settlement before
+`session_idle`, with the same `{ sessionId, threadId, parentSessionId? }`
+lineage. Return the platform's message id
 from `sendMessage`/`sendPart`, and `parts` when one call posts several
-messages. If the platform distinguishes intermediate narration from answers,
+messages. Set `capabilities.footers: false` on transcript-backed threads to
+suppress the model banner and completion footer without suppressing replies
+or other notices. The default preserves both lines. If the platform distinguishes intermediate narration from answers,
 provide `formatNarration(text)`. Return `undefined` when the text should stay
 plain, for example if quoting would split it across messages. The runtime uses
 the same formatter to recognize narration it can turn back into plain text.
@@ -118,13 +128,20 @@ shared task runner starts after the platforms and routes a thread by the id
 before its first colon. Unprefixed ids still use Discord. An absent platform or
 missing delivery is a permanent failure, not a fallback to Discord.
 
-- `wake({ sleep, threadId })` delivers the wake via platform ingress. Use
-  `formatSessionSleepWakePrompt` for the continuation and pass `isSleepWake`
-  and `expectedSessionId: sleep.session_id` when enqueuing it. Deduplicate it
-  by `sleep.delivery_id`: call `consumeSessionSleepWake({ deliveryId })` in
-  ingress before accepting the turn and skip it if already consumed. A
-  successful `wake` return only acknowledges delivery; it does not consume
-  the row. An unconsumed wake stays planned and is eligible for retry.
+- A `ChatThread` with `setWait(wait)` gets a wake time, a short public reason
+  and `wakeNow()` and `cancel()` callbacks. `setWait(null)` clears the display.
+  Neither setting the wait nor waking posts a transcript message. Roadie
+  delivers the continuation directly through the runtime; supply a
+  `resolveRuntime` handler so it can do this after a restart. Render the
+  callbacks as controls rather than invoking them inside `setWait`.
+- Without `setWait`, `wake({ sleep, threadId })` delivers the wake via platform
+  ingress. Use `formatSessionSleepWakePrompt` for the continuation and pass
+  `isSleepWake` and `expectedSessionId: sleep.session_id` when enqueuing it.
+  Claim the wake once using `takeSessionSleepWake({ deliveryId: sleep.delivery_id })`
+  at ingress and skip if it returns no row. Pass the claimed `notes` as
+  `sleepNotes` to ingress, never as part of a platform message. A successful
+  `wake` return only acknowledges delivery; an unclaimed wake stays planned
+  and is eligible for retry.
 - `execute({ payload, prompt, task, runId, send })` handles both kinds of
   prompt. `payload` contains the target (`kind: 'thread'`, `threadId`) and
   session options. Use `prompt` as delivered text; it may include pre-run
@@ -134,6 +151,11 @@ missing delivery is a permanent failure, not a fallback to Discord.
   carries `filePaths`, `wait`, `notifyOnly`, and an optional authenticated
   `sourceSessionId`. A `notifyOnly` send posts without starting a turn.
   Adapters should reject options they cannot honor rather than dropping them.
+
+`roadie_sleep` replaces the session's existing wait, if any. New messages do
+not cancel it: the agent sees a pending-wake reminder and can call
+`roadie_cancel_sleep`. Optional private `notes` are delivered as agent context
+on the wake, not as part of the wait display or the wake notice.
 
 The adapter owns native destination validation and any credentials or setup
 required to write outside a user turn. Deliveries can return an `Error` or

@@ -88,6 +88,8 @@ export interface RoadieActions {
   fork_workspace_abandoned: { request: ForkWorkspaceRequest; binding: ForkWorkspaceBinding }
   /** A session finished its run. `parentSessionId` is set when the session is a delegation child or was started with `--parent-session`. */
   session_idle: { sessionId: string; threadId: string; parentSessionId?: string }
+  /** An aborted run settled, before its `session_idle`. Same lineage rule as `session_idle`. */
+  session_aborted: RoadieActions['session_idle']
   /** A session's run failed. `parentSessionId` follows the same lineage rule as `session_idle`. */
   session_error: { sessionId?: string; threadId: string; message: string; parentSessionId?: string }
   /** A session spawned a delegated child session (subagent). */
