@@ -1,17 +1,23 @@
 import { randomBytes } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { DefaultRestOptions, SnowflakeUtil, type REST, type RESTOptions } from 'discord.js'
+import { DefaultRestOptions, type REST, type RESTOptions } from 'discord.js'
 
 const messageRoute = /\/channels\/\d+\/messages$/
-const callbackRoute = /\/interactions\/(\d+)\/[^/]+\/callback$/
-const retryDelaysMs = [150, 350, 750, 1_500]
+const callbackRoute = /\/interactions\/\d+\/[^/]+\/callback$/
+// 8.5s of cumulative waits, all under the SDK's single 15s timeout.
+const retryDelaysMs = [150, 350, 750, 1_500, 2_500, 3_250]
+const immediateRetryDelaysMs = Array<number>(DefaultRestOptions.retries).fill(0)
 const transientCodes = new Set([
   'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN',
   'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
 ])
 
-function isTransientConnectionError(error: unknown): boolean {
+function isRetryableConnectionError(error: unknown, safeToReplay: boolean): boolean {
   if (!(error instanceof Error)) return false
+  // Match @discordjs/rest's existing immediate retry policy for unsafe routes.
+  if (error.name === 'AbortError' || ('code' in error && error.code === 'ECONNRESET')
+    || error.message.includes('ECONNRESET')) return true
+  if (!safeToReplay) return false
   // Node fetch wraps transport errors in a TypeError with a cause.
   const cause = error.cause instanceof Error ? error.cause : error
   return 'code' in cause && typeof cause.code === 'string' && transientCodes.has(cause.code)
@@ -31,30 +37,25 @@ function hasEnforcedNonce(body: unknown): boolean {
 
 const makeRequest: RESTOptions['makeRequest'] = async (url, init) => {
   const path = new URL(url).pathname
-  const callbackId = callbackRoute.exec(path)?.[1]
-  if (callbackId) {
-    // No replay or backoff for initial interaction acknowledgements. Time
-    // already spent in Roadie or in the REST queue counts against the deadline.
-    const remaining = SnowflakeUtil.timestampFrom(callbackId) + 3_000 - Date.now()
-    if (remaining <= 0) throw new DOMException('Discord interaction callback deadline elapsed', 'TimeoutError')
-    const deadline = AbortSignal.timeout(Math.min(3_000, remaining))
-    const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline
-    return DefaultRestOptions.makeRequest(url, { ...init, signal })
-  }
-
+  const callback = callbackRoute.test(path)
   const replayableBody = init.body == null || typeof init.body === 'string' || init.body instanceof FormData
-  const safeMethod = ['GET', 'HEAD', 'PUT', 'DELETE'].includes(init.method ?? '')
+  const safeMethod = ['GET', 'HEAD', 'PUT', 'DELETE', 'PATCH'].includes(init.method ?? '')
   const safeMessage = init.method === 'POST' && messageRoute.test(path) && hasEnforcedNonce(init.body)
-  if (!replayableBody || (!safeMethod && !safeMessage)) {
-    return DefaultRestOptions.makeRequest(url, init)
-  }
+  const safeToReplay = !callback && replayableBody && (safeMethod || safeMessage)
+  const delays = safeToReplay ? retryDelaysMs : immediateRetryDelaysMs
 
-  const signal = init.signal ?? undefined
+  let signal = init.signal ?? undefined
+  if (callback) {
+    // Send immediately and let Discord judge the interaction's age. Locally
+    // cap the whole transport attempt window without comparing wall clocks.
+    const deadline = AbortSignal.timeout(3_000)
+    signal = signal ? AbortSignal.any([signal, deadline]) : deadline
+  }
   for (let attempt = 0; ; attempt++) {
-    const delay = retryDelaysMs[attempt]
+    const delay = delays[attempt]
     signal?.throwIfAborted()
     try {
-      const response = await DefaultRestOptions.makeRequest(url, init)
+      const response = await DefaultRestOptions.makeRequest(url, { ...init, signal })
       if (delay === undefined || response.status < 500 || response.status >= 600) return response
       // Release discarded responses before waiting, for both the Node and
       // fetch transports supported by discord.js.
@@ -65,9 +66,9 @@ const makeRequest: RESTOptions['makeRequest'] = async (url, init) => {
         void response.body?.cancel().catch(() => {})
       }
     } catch (error) {
-      if (delay === undefined || signal?.aborted || !isTransientConnectionError(error)) throw error
+      if (delay === undefined || signal?.aborted || !isRetryableConnectionError(error, safeToReplay)) throw error
     }
-    await sleep(delay, undefined, { signal })
+    if (delay > 0) await sleep(delay, undefined, { signal })
   }
 }
 

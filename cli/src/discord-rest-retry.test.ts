@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChannelType, Events, Routes, type Client } from 'discord.js'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { ChannelType, Events, InteractionResponseType, Routes, SnowflakeUtil, type Client } from 'discord.js'
 import { DigitalDiscord } from 'discord-digital-twin/src'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { setAgentBackendProvider } from './agent-backend/registry.js'
@@ -15,6 +16,11 @@ import { registerInteractionHandler } from './interaction-handler.js'
 import { disposeRuntime } from './session-handler/runtime-registry.js'
 import { store } from './store.js'
 
+vi.mock('node:timers/promises', async (importOriginal) => {
+  const timers = await importOriginal<typeof import('node:timers/promises')>()
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) }
+})
+
 const channelId = '200000000000000619'
 const sourceId = '200000000000000620'
 const userId = '200000000000000621'
@@ -23,6 +29,7 @@ let directory: string
 let discord: DigitalDiscord
 let client: Client | undefined
 let fault: NonNullable<ConstructorParameters<typeof DigitalDiscord>[0]>['messageCreateFault']
+let requestUnavailable: NonNullable<ConstructorParameters<typeof DigitalDiscord>[0]>['requestUnavailable']
 
 beforeAll(async () => {
   directory = mkdtempSync(join(tmpdir(), 'roadie-discord-retry-'))
@@ -37,6 +44,7 @@ beforeAll(async () => {
     ],
     users: [{ id: userId, username: 'tester' }],
     messageCreateFault: (id) => fault?.(id),
+    requestUnavailable: (method, path) => requestUnavailable?.(method, path) ?? false,
   })
   await discord.start()
   store.setState({ discordBaseUrl: new URL(discord.restUrl).origin })
@@ -62,14 +70,28 @@ function shortOutage(matches: (id: string) => boolean) {
   return attempts
 }
 
-test('backs off past four 503s and creates exactly one message', async () => {
-  const attempts = shortOutage((id) => id === channelId)
-  await createDiscordRest(discord.botToken).post(Routes.channelMessages(channelId), {
-    body: { content: 'survived the outage' },
-  })
-  expect(attempts).toHaveLength(5)
-  expect(attempts[4]! - attempts[0]!).toBeGreaterThan(500)
-  expect(await discord.channel(channelId).getMessages()).toMatchObject([{ content: 'survived the outage' }])
+test('backs off through an 8s outage and creates exactly one message', async () => {
+  // Advance only the retry waits; REST, the twin and its database stay real.
+  let elapsed = 0
+  const attempts: number[] = []
+  const waits = vi.mocked(sleep).mockImplementation(async (delay = 0) => { elapsed += delay })
+  fault = (id) => {
+    if (id !== channelId) return
+    attempts.push(elapsed)
+    if (elapsed < 8_000) return 'unavailable'
+  }
+  try {
+    await createDiscordRest(discord.botToken).post(Routes.channelMessages(channelId), {
+      body: { content: 'survived the outage' },
+    })
+    expect(attempts.length).toBeGreaterThan(4)
+    expect(attempts.every((time, index) => index === 0 || time > attempts[index - 1]!)).toBe(true)
+    expect(elapsed).toBeLessThan(15_000)
+    expect(await discord.channel(channelId).getMessages()).toMatchObject([{ content: 'survived the outage' }])
+  } finally {
+    waits.mockReset()
+    fault = undefined
+  }
 })
 
 test('an accepted multipart message followed by a 503 is not duplicated', async () => {
@@ -130,5 +152,38 @@ test('/fork completes with one notice when Discord briefly fails message creates
   } finally {
     if (forkId) disposeRuntime(forkId)
     restore()
+  }
+})
+
+test('message edits, thread creates and skewed interaction callbacks survive a single 503', async () => {
+  fault = undefined
+  const rest = createDiscordRest(discord.botToken)
+  const { id: messageId } = await discord.simulateUserMessage({ channelId, userId, content: 'edit fixture' })
+  const interactionId = SnowflakeUtil.generate({ timestamp: Date.now() - 4_000 }).toString()
+  const interactionToken = 'skewed-interaction'
+  await discord.prisma.interactionResponse.create({
+    data: { interactionId, interactionToken, applicationId: discord.botUserId, channelId, type: 0, messageId },
+  })
+  const cases = [
+    { method: 'PATCH', route: Routes.channelMessage(channelId, messageId), body: { content: 'edited' }, waits: 1 },
+    { method: 'PATCH', route: Routes.channel(sourceId), body: { name: 'renamed' }, waits: 1 },
+    { method: 'PATCH', route: Routes.webhookMessage(discord.botUserId, interactionToken), body: { content: 'reply edited' }, waits: 1 },
+    { method: 'POST', route: Routes.threads(channelId), body: { name: 'retried', type: ChannelType.PublicThread }, waits: 0 },
+    { method: 'POST', route: Routes.interactionCallback(interactionId, interactionToken), body: { type: InteractionResponseType.DeferredChannelMessageWithSource }, waits: 0 },
+  ] as const
+  const sleepMock = vi.mocked(sleep)
+  try {
+    for (const { method, route, body, waits } of cases) {
+      let attempts = 0
+      requestUnavailable = (requestMethod, path) => requestMethod === method
+        && decodeURIComponent(path) === `/api/v10${route}` && ++attempts === 1
+      sleepMock.mockClear()
+      const request = method === 'PATCH' ? rest.patch.bind(rest) : rest.post.bind(rest)
+      await request(route, { body })
+      expect(attempts, `${method} ${route}`).toBe(2)
+      expect(sleepMock, `${method} ${route}`).toHaveBeenCalledTimes(waits)
+    }
+  } finally {
+    requestUnavailable = undefined
   }
 })

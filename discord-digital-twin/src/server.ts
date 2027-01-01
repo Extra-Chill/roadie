@@ -112,6 +112,7 @@ export type TypingEventRecord = {
 }
 
 export type MessageCreateFault = (channelId: string) => 'unavailable' | 'accepted-but-unavailable' | undefined
+export type RequestUnavailable = (method: string, path: string) => boolean
 
 export function createServer({
   prisma,
@@ -120,6 +121,7 @@ export function createServer({
   loadGatewayState,
   gatewayUrlOverride,
   messageCreateFault,
+  requestUnavailable,
 }: {
   prisma: PrismaClient
   botUserId: string
@@ -127,6 +129,7 @@ export function createServer({
   loadGatewayState: () => Promise<GatewayState>
   gatewayUrlOverride?: string
   messageCreateFault?: MessageCreateFault
+  requestUnavailable?: RequestUnavailable
 }): ServerComponents {
   const state = { port: 0 }
   const typingEvents: TypingEventRecord[] = []
@@ -2009,6 +2012,11 @@ export function createServer({
     })
 
   const httpServer = http.createServer((req, res) => {
+    if (requestUnavailable?.(req.method ?? '', req.url ?? '')) {
+      req.resume()
+      res.writeHead(503).end()
+      return
+    }
     const origWriteHead = res.writeHead.bind(res)
     // Node's writeHead has complex overloads. Intercept to inject rate
     // limit headers on every response.
