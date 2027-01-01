@@ -64,6 +64,11 @@ export async function runChatPlatforms(
 
   const discord = context.platformIds.includes('discord') && !getFailedChatPlatforms().some(({ id }) => id === 'discord')
   const discordClient = discord ? (await import('../discord-bot.js')).getActiveDiscordClient() : null
+  // A platform that hangs while recovering must not keep the others from taking messages.
+  const recoveryDeadline = setTimeout(() => {
+    logger.warn('[RUNTIME] Startup recovery is slow; accepting messages while it continues')
+    finishRecovery()
+  }, 30_000)
   try {
     const recoveryOptions = {
       discordClient: discordClient ?? undefined,
@@ -81,6 +86,7 @@ export async function runChatPlatforms(
   } catch (error) {
     logger.warn('[RUNTIME] Startup queue recovery failed:', error)
   } finally {
+    clearTimeout(recoveryDeadline)
     finishRecovery()
   }
   startSharedTaskRunner({ token: discordClient?.token ?? undefined })

@@ -170,8 +170,8 @@ globally does not report an incomplete list as final.
 recovery is done, schedule it after `context.sessionRecovery` if present;
 do not await that promise inside `start()`, the resolver, or the completion
 callback.
-+
-+## Startup and shutdown order
+
+## Startup and shutdown order
 
 `runChatPlatforms` starts the Hrana server and database once, then each
 requested platform in the order given. All ids are validated first. A failed
