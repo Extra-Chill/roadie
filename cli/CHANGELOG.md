@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.115.5] - 2027-01-01
+
+### Fixed
+- recover plugin chat threads after Roadie restarts
+
 ## [0.115.4] - 2026-12-31
 
 ### Fixed
