@@ -23,9 +23,9 @@ export function registerBuiltinChatPlatforms(): void {
     const failed = registerChatPlatform(
       {
         id: 'slack',
-        start: async () => {
+        start: async ({ sessionRecovery }) => {
           const { startNativeSlackPlatform } = await import('../slack-bot.js')
-          return startNativeSlackPlatform()
+          return startNativeSlackPlatform(sessionRecovery)
         },
       },
       { source: 'roadie' },

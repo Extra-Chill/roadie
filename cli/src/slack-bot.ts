@@ -218,6 +218,7 @@ export class NativeSlackBot {
   private readonly threads = new Map<string, SlackChatThread>()
   private readonly runtimeBuilds = new Map<string, Promise<ThreadSessionRuntime | Error>>()
   private recoveryPromise: Promise<void> = Promise.resolve()
+  private inboxReady = false
   private stopIdleSweep: (() => Promise<void>) | null = null
   private stopIpc: (() => void) | null = null
 
@@ -229,7 +230,7 @@ export class NativeSlackBot {
     return address && typeof address !== 'string' ? `http://127.0.0.1:${address.port}` : ''
   }
 
-  async start(): Promise<Error | void> {
+  async start(sessionRecovery?: Promise<void>): Promise<Error | void> {
     const auth = await this.api.call(
       'auth.test',
       {},
@@ -266,28 +267,39 @@ export class NativeSlackBot {
       this.server!.listen(this.options.port ?? 0, this.options.hostname ?? '127.0.0.1', resolve)
     })
     if (started instanceof Error) return started
-    const resolveRuntime = async (id: string) => {
-      const target = parseSlackThreadId(id)
-      if (!target || target.workspaceId !== this.workspaceId) return undefined
-      const runtime = await this.runtimeFor(target.channelId, target.threadTs)
-      if (runtime instanceof Error) {
-        logger.warn(runtime.message)
-        return undefined
-      }
-      return runtime
+    if (!sessionRecovery) {
+      const options = { resolveRuntime: this.resolveRuntime }
+      this.recoveryPromise = (async () => {
+        await resumeInterruptedSessions(options)
+        await restorePersistedLocalQueues(options)
+      })().catch((error) => logger.error('Slack session recovery failed', error))
     }
-    this.recoveryPromise = (async () => {
-      await resumeInterruptedSessions({ resolveRuntime })
-      await restorePersistedLocalQueues({ resolveRuntime })
-    })().catch((error) => logger.error('Slack session recovery failed', error))
     this.stopIpc = await startIpcPolling({
-      resolveChatThread: async (id) => (await resolveRuntime(id))?.chat,
+      resolveChatThread: async (id) => {
+        const runtime = await this.resolveRuntime(id)
+        return runtime instanceof Error ? undefined : runtime?.chat
+      },
     })
-    this.kick()
     this.stopIdleSweep = startRuntimeIdleSweeper()
     markChatPlatformReady('slack', true)
-    await doAction('ready', {})
+    const afterRecovery = async () => {
+      if (this.stopped) return
+      this.inboxReady = true
+      this.kick()
+      await doAction('ready', {})
+    }
+    if (sessionRecovery) {
+      void sessionRecovery.then(afterRecovery).catch((error) => logger.error('Slack ready hook failed', error))
+    } else {
+      await afterRecovery()
+    }
     logger.log(`Native Slack receiver ready at ${this.url}`)
+  }
+
+  readonly resolveRuntime = async (id: string) => {
+    const target = parseSlackThreadId(id)
+    if (!target || target.workspaceId !== this.workspaceId) return undefined
+    return this.runtimeFor(target.channelId, target.threadTs)
   }
 
   readonly delivery: TaskDelivery = {
@@ -835,7 +847,7 @@ export class NativeSlackBot {
   }
 
   private kick() {
-    if (this.stopped || this.drainPromise) return
+    if (!this.inboxReady || this.stopped || this.drainPromise) return
     this.drainPromise = this.drain()
       .catch((error) => logger.error('Slack inbox drain failed', error))
       .finally(() => {
@@ -1480,7 +1492,7 @@ export class NativeSlackBot {
  * reads the Slack secrets, starts the native receiver, and hands back a stop
  * handle. Hooks and configuration have already been applied.
  */
-export async function startNativeSlackPlatform(): Promise<Error | ChatPlatformHandle> {
+export async function startNativeSlackPlatform(sessionRecovery?: Promise<void>): Promise<Error | ChatPlatformHandle> {
   const { readRoadieSecret } = await import('./config.js')
   const token = readRoadieSecret('ROADIE_SLACK_BOT_TOKEN')
   const signingSecret = readRoadieSecret('ROADIE_SLACK_SIGNING_SECRET')
@@ -1511,7 +1523,7 @@ export async function startNativeSlackPlatform(): Promise<Error | ChatPlatformHa
     port,
     workspaceId: process.env.ROADIE_SLACK_WORKSPACE_ID,
   })
-  const started = await bot.start()
+  const started = await bot.start(sessionRecovery)
   if (started instanceof Error) return started
-  return { stop: () => bot.stop(), delivery: bot.delivery }
+  return { stop: () => bot.stop(), delivery: bot.delivery, resolveRuntime: bot.resolveRuntime }
 }

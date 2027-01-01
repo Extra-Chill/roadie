@@ -137,6 +137,40 @@ external caller, configure `ROADIE_SERVICE_TOKEN` (or its `_FILE` variant)
 on both sides; agent shells use their scoped credentials. The running bot
 persists scheduled sends and calls `execute` when they come due.
 
+## Restart recovery
+
+To recover a plugin conversation after a bot restart, return an optional
+`resolveRuntime(threadId)` on the platform's start handle. Roadie waits for
+all requested platform starts to settle, then routes each thread by the prefix
+before its first colon. Use `<platform-id>:…` for your thread IDs. Only the
+owning running platform is asked; plugin IDs are never sent to Discord.
+
+Before returning the handle, load any saved state needed to write to old
+conversations or runs. The resolver should find the existing conversation and
+return `getOrCreateRuntime({ threadId, chat, projectDirectory, sdkDirectory,
+channelId, sessionId })` using its normal `ChatThread` and the current binding
+from `getThreadSession(threadId)`. It should not create a new conversation or
+start a turn. Return `undefined` if the conversation is gone, or return/throw
+an `Error` on failure. Roadie logs the platform and thread and continues.
+The same resolver is used for live reattachment, restart continuation, stale
+notices and saved local queues.
+
+Optionally return `onRecoveryComplete({ reattached, resumed })` on the same
+handle. After Roadie finishes those recovery passes, it calls this once at
+startup, including when both arrays are empty. Each array contains only your
+platform's thread IDs: `reattached` for surviving runs Roadie attached to,
+`resumed` for threads Roadie continued. This is not a turn-completion event;
+the runs may still be working or may already have replied. Use the union to
+keep runs Roadie recovered and interrupt saved runs that still have no owner
+(see [wp-coding-agents#1188](https://github.com/Extra-Chill/wp-coding-agents/issues/1188)).
+Older Roadie versions do not support the callback. A recovery pass that fails
+globally does not report an incomplete list as final.
+
+`start()` must return before recovery can run. To hold normal ingress until
+recovery is done, schedule it after `context.sessionRecovery` if present;
+do not await that promise inside `start()`, the resolver, or the completion
+callback.
+
 ## Startup and shutdown order
 
 `runChatPlatforms` starts the Hrana server and database once, then each

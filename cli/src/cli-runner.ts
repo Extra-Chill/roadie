@@ -1040,8 +1040,9 @@ export async function resolveCredentials({
  */
 export async function startDiscordPlatform(context: {
   options: CliOptions
+  sessionRecovery?: Promise<void>
 }): Promise<Error | { stop(): Promise<void> }> {
-  await run(context.options)
+  await run(context.options, context.sessionRecovery)
   // Stop is only used to roll back a partial multi-platform startup; real
   // shutdown goes through the lifecycle handlers registered in run().
   return { stop: async () => {} }
@@ -1050,7 +1051,7 @@ export async function startDiscordPlatform(context: {
 export async function run({
   restartOnboarding,
   addChannels,
-}: CliOptions) {
+}: CliOptions, sessionRecovery?: Promise<void>) {
   startCaffeinate()
 
   const forceRestartOnboarding = Boolean(restartOnboarding)
@@ -1214,7 +1215,7 @@ export async function run({
   if (skipChannelSetup) {
     // Start bot immediately — channel sync happens in the background.
     cliLogger.log('Starting Discord bot...')
-    await startDiscordBot({ token, appId, discordClient, sharedTaskRunner: true })
+    await startDiscordBot({ token, appId, discordClient, sharedTaskRunner: true, sessionRecovery })
     if (global.shuttingDown) {
       return
     }
@@ -1350,7 +1351,7 @@ export async function run({
     // Start bot after channel setup is complete so it doesn't handle
     // messages/interactions while the user is still going through prompts.
     cliLogger.log('Starting Discord bot...')
-    await startDiscordBot({ token, appId, discordClient, sharedTaskRunner: true })
+    await startDiscordBot({ token, appId, discordClient, sharedTaskRunner: true, sessionRecovery })
     cliLogger.log('Discord bot is running!')
   }
 

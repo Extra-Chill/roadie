@@ -2217,7 +2217,12 @@ export class ThreadSessionRuntime {
   async resumeAfterRestart(input: IngressInput): Promise<EnqueueResult> {
     const continuation = { ...input, isRestartContinuation: true }
     this.restartContinuation = { input: continuation, attempt: 1, priorUserMessageIds: this.currentUserMessageIds() }
-    return this.enqueueIncoming(continuation)
+    try {
+      return await this.enqueueIncoming(continuation)
+    } catch (error) {
+      this.restartContinuation = undefined
+      throw error
+    }
   }
 
   private currentUserMessageIds(): Set<string> {
@@ -2867,6 +2872,7 @@ export class ThreadSessionRuntime {
         logger.log(
           `[ENQUEUE] Skipping stale promptAsync enqueue for thread ${this.threadId}: expected session ${input.expectedSessionId}, current session ${this.state?.sessionId || 'none'}`,
         )
+        if (input.isRestartContinuation) throw new Error('Session binding changed during restart continuation')
         skippedBySessionGuard = true
         return
       }
@@ -2939,6 +2945,7 @@ export class ThreadSessionRuntime {
         this.typing.stopTyping()
         await this.sendStatusMessage(errorMessage, { notify: true })
         await this.messageQueue.tryDrainQueue({ showIndicator: true })
+        if (input.isRestartContinuation) throw new Error(errorMessage)
       }
 
       // ── Ensure session ──────────────────────────────────────
@@ -3158,6 +3165,7 @@ export class ThreadSessionRuntime {
       // prompt must not be sent anywhere.
       if (this.disposed) {
         logger.log(`[DISPATCH] Runtime disposed before prompt was sent sessionId=${session.id}`)
+        if (input.isRestartContinuation) throw new Error('Runtime disposed during restart continuation')
         return
       }
       // A busy session takes this prompt at its next step boundary; the

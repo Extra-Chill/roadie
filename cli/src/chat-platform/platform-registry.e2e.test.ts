@@ -29,7 +29,7 @@ import {
 import { stopHranaServer } from '../hrana-server.js'
 import { chooseLockPort, initTestGitRepo } from '../test-utils.js'
 import { disposeGlobalEventListener } from '../session-handler/global-event-listener.js'
-import { disposeRuntime, getRuntime } from '../session-handler/runtime-registry.js'
+import { disposeRuntime, getOrCreateRuntime, getRuntime } from '../session-handler/runtime-registry.js'
 import { findPi } from '../agent-backend/pi/find-pi.js'
 import { startPiTestBackend, type PiTestBackend } from '../pi-test-backend.js'
 import { addFilter } from '../hooks.js'
@@ -37,8 +37,8 @@ import { loadPlugins } from '../plugins.js'
 import { store } from '../store.js'
 import { createDiscordJsClient } from '../queue-advanced-e2e-setup.js'
 import { startDiscordBot } from '../discord-bot.js'
-import { createTestChatPlatform } from './test-chat-platform.js'
-import { registerChatPlatform, resetChatPlatforms } from './registry.js'
+import { createTestChatPlatform, TestChatThread } from './test-chat-platform.js'
+import { registerChatPlatform, resetChatPlatforms, type ChatPlatformDefinition } from './registry.js'
 import { runChatPlatforms } from './run-platforms.js'
 import { getAgentBackendProvider } from '../agent-backend/registry.js'
 import { sendViaRunningBot } from '../remote-send.js'
@@ -65,6 +65,13 @@ describe.skipIf(!findPi())('chat platform registry', () => {
   const discordChannelId = '300000000000000401'
   const aliceId = '300000000000000402'
   const platform = createTestChatPlatform({ id: 'host-chat', spaceId: 'HOSTSPACE' })
+  const recoveredThread = new TestChatThread({
+    platform: 'host-chat', spaceId: 'HOSTSPACE', channelId: hostChannelId,
+    threadId: `host-chat:HOSTSPACE:${hostChannelId}:surviving`,
+  })
+  const onRecoveryComplete = vi.fn()
+  const discordThreadLookups: string[] = []
+  const missingThreadId = 'host-chat:HOSTSPACE:missing'
   let root: string
   let project: string
   let pi: PiTestBackend | undefined
@@ -155,7 +162,56 @@ describe.skipIf(!findPi())('chat platform registry', () => {
       pluginPath,
       'export function register(roadie) { roadie.registerChatPlatform(globalThis.__roadieHostChatDefinition) }\n',
     )
-    ;(globalThis as Record<string, unknown>).__roadieHostChatDefinition = platform.definition
+    const surviving = 'surviving-session'
+    const missing = 'missing-session'
+    await setThreadSession(recoveredThread.id, surviving)
+    await setThreadSession(missingThreadId, missing)
+    // Only the backend is faked at the restart boundary: it reports a surviving
+    // session and replays the rest of its turn as soon as Roadie subscribes.
+    Object.assign(getAgentBackendProvider(), {
+      recover: async () => ({
+        surviving: new Set([missing, surviving]), resident: new Set(), interrupted: new Set(), owners: new Map(),
+      }),
+    })
+    const subscribe = pi.pi.subscribeEvents.bind(pi.pi)
+    vi.spyOn(pi.pi, 'subscribeEvents').mockImplementationOnce(async ({ signal }) => {
+      const events = await subscribe({ signal })
+      const now = Date.now()
+      return (async function* () {
+        yield { raw: null, events: [
+          { type: 'message' as const, message: { id: 'user', sessionId: surviving, role: 'user' as const, createdAt: now - 2 } },
+          { type: 'message' as const, message: {
+            id: 'assistant', sessionId: surviving, role: 'assistant' as const, parentId: 'user',
+            createdAt: now - 1, completedAt: now, finish: 'stop', parts: [
+              { kind: 'text' as const, id: 'reply', sessionId: surviving, messageId: 'assistant', text: 'surviving platform reply' },
+            ],
+          } },
+        ] }
+        if (!(events instanceof Error)) yield* events
+      })()
+    })
+
+    const definition: ChatPlatformDefinition = {
+      ...platform.definition,
+      async start(context) {
+        const handle = await platform.definition.start(context)
+        if (handle instanceof Error) return handle
+        platform.threads.set(recoveredThread.id, recoveredThread)
+        return {
+          ...handle,
+          async resolveRuntime(threadId) {
+            if (threadId === missingThreadId) throw new Error('Missing host conversation')
+            if (threadId !== recoveredThread.id) return undefined
+            return getOrCreateRuntime({
+              threadId, chat: recoveredThread, projectDirectory: project, sdkDirectory: project,
+              channelId: hostChannelId, sessionId: await getThreadSession(threadId),
+            })
+          },
+          onRecoveryComplete,
+        }
+      },
+    }
+    ;(globalThis as Record<string, unknown>).__roadieHostChatDefinition = definition
     const loaded = await loadPlugins([pluginPath])
     if (loaded instanceof Error) throw loaded
 
@@ -163,7 +219,7 @@ describe.skipIf(!findPi())('chat platform registry', () => {
     // (the full `roadie` onboarding flow is not part of this suite).
     const registered = registerChatPlatform({
       id: 'discord',
-      start: async () => {
+      start: async ({ sessionRecovery }) => {
         discord = new DigitalDiscord({
           guild: { name: 'Registry', ownerId: aliceId },
           channels: [{ id: discordChannelId, name: 'shared', type: ChannelType.GuildText }],
@@ -179,7 +235,13 @@ describe.skipIf(!findPi())('chat platform registry', () => {
           guildId: discord.guildId,
         })
         client = createDiscordJsClient({ restUrl: discord.restUrl })
+        const fetchChannel = client.channels.fetch.bind(client.channels)
+        vi.spyOn(client.channels, 'fetch').mockImplementation((id, options) => {
+          discordThreadLookups.push(id)
+          return fetchChannel(id, options)
+        })
         await startDiscordBot({
+          sessionRecovery,
           token: discord.botToken,
           appId: discord.botUserId,
           discordClient: client,
@@ -227,6 +289,16 @@ describe.skipIf(!findPi())('chat platform registry', () => {
     delete process.env.ROADIE_DB_URL
     delete (globalThis as Record<string, unknown>).__roadieHostChatDefinition
   }, 20_000)
+
+  test('a surviving plugin session delivers its remaining reply when the Discord bot restarts', async () => {
+    await recoveredThread.waitForMessage({
+      timeout: 5_000,
+      predicate: (message) => message.kind === 'part' && message.text.includes('surviving platform reply'),
+    })
+    expect(onRecoveryComplete).toHaveBeenCalledExactlyOnceWith({ reattached: [recoveredThread.id], resumed: [] })
+    expect(getRuntime(missingThreadId)).toBeUndefined()
+    expect(discordThreadLookups.filter((id) => id.startsWith('host-chat:'))).toEqual([])
+  })
 
   test('a plugin platform receives a message, runs a session and gets parts back', async () => {
     const delivered = await platform.deliverMessage({
