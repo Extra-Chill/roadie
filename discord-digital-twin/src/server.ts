@@ -112,7 +112,7 @@ export type TypingEventRecord = {
 }
 
 export type MessageCreateFault = (channelId: string) => 'unavailable' | 'accepted-but-unavailable' | undefined
-export type RequestUnavailable = (method: string, path: string) => boolean
+export type RequestFault = (method: string, path: string) => 'unavailable' | 'hang' | undefined
 
 export function createServer({
   prisma,
@@ -121,7 +121,7 @@ export function createServer({
   loadGatewayState,
   gatewayUrlOverride,
   messageCreateFault,
-  requestUnavailable,
+  requestFault,
 }: {
   prisma: PrismaClient
   botUserId: string
@@ -129,7 +129,7 @@ export function createServer({
   loadGatewayState: () => Promise<GatewayState>
   gatewayUrlOverride?: string
   messageCreateFault?: MessageCreateFault
-  requestUnavailable?: RequestUnavailable
+  requestFault?: RequestFault
 }): ServerComponents {
   const state = { port: 0 }
   const typingEvents: TypingEventRecord[] = []
@@ -2012,9 +2012,11 @@ export function createServer({
     })
 
   const httpServer = http.createServer((req, res) => {
-    if (requestUnavailable?.(req.method ?? '', req.url ?? '')) {
+    const fault = requestFault?.(req.method ?? '', req.url ?? '')
+    if (fault) {
       req.resume()
-      res.writeHead(503).end()
+      // A hanging request stays open until the client cancels it.
+      if (fault === 'unavailable') res.writeHead(503).end()
       return
     }
     const origWriteHead = res.writeHead.bind(res)

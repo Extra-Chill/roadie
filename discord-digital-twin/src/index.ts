@@ -30,7 +30,7 @@ import {
   stopServer,
   type ServerComponents,
   type MessageCreateFault,
-  type RequestUnavailable,
+  type RequestFault,
   type TypingEventRecord,
 } from './server.js'
 import type { GatewayState } from './gateway.js'
@@ -136,8 +136,8 @@ export interface DigitalDiscordOptions {
   gatewayUrlOverride?: string
   // Inject a 503 before or after the message is stored.
   messageCreateFault?: MessageCreateFault
-  // Inject a 503 before a request reaches the API handler.
-  requestUnavailable?: RequestUnavailable
+  // Inject a 503 or leave a request unanswered before it reaches the API handler.
+  requestFault?: RequestFault
 }
 
 export type DigitalDiscordCommandOption = {
@@ -245,7 +245,7 @@ export class DigitalDiscord {
       loadGatewayState: () => this.loadGatewayState(),
       gatewayUrlOverride: this.options.gatewayUrlOverride,
       messageCreateFault: this.options.messageCreateFault,
-      requestUnavailable: this.options.requestUnavailable,
+      requestFault: this.options.requestFault,
     })
 
     const port = await startServer(this.server)

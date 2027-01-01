@@ -2,16 +2,17 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { ChannelType, Events, InteractionResponseType, Routes, SnowflakeUtil, type Client } from 'discord.js'
+import { ChannelType, Events, InteractionResponseType, REST, Routes, SnowflakeUtil, type Client } from 'discord.js'
 import { DigitalDiscord } from 'discord-digital-twin/src'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { setAgentBackendProvider } from './agent-backend/registry.js'
 import type { AgentBackend } from './agent-backend/types.js'
+import { discordRestRetryOptions, installDiscordMessageNonces } from './chat-platform/discord/rest-retry.js'
 import { setChannelsConfigPath } from './channel-policy.js'
 import { setDataDir } from './config.js'
 import { closeDatabase, getThreadSession, setChannelDirectory, setThreadSession } from './database.js'
 import { createDiscordClient } from './discord-bot.js'
-import { createDiscordRest } from './discord-urls.js'
+import { createDiscordRest, getDiscordRestApiUrl } from './discord-urls.js'
 import { registerInteractionHandler } from './interaction-handler.js'
 import { disposeRuntime } from './session-handler/runtime-registry.js'
 import { store } from './store.js'
@@ -29,7 +30,7 @@ let directory: string
 let discord: DigitalDiscord
 let client: Client | undefined
 let fault: NonNullable<ConstructorParameters<typeof DigitalDiscord>[0]>['messageCreateFault']
-let requestUnavailable: NonNullable<ConstructorParameters<typeof DigitalDiscord>[0]>['requestUnavailable']
+let requestFault: NonNullable<ConstructorParameters<typeof DigitalDiscord>[0]>['requestFault']
 
 beforeAll(async () => {
   directory = mkdtempSync(join(tmpdir(), 'roadie-discord-retry-'))
@@ -44,7 +45,7 @@ beforeAll(async () => {
     ],
     users: [{ id: userId, username: 'tester' }],
     messageCreateFault: (id) => fault?.(id),
-    requestUnavailable: (method, path) => requestUnavailable?.(method, path) ?? false,
+    requestFault: (method, path) => requestFault?.(method, path),
   })
   await discord.start()
   store.setState({ discordBaseUrl: new URL(discord.restUrl).origin })
@@ -107,6 +108,24 @@ test('an accepted multipart message followed by a 503 is not duplicated', async 
   const messages = (await discord.channel(channelId).getMessages()).filter((message) => message.content === 'accepted before the 503')
   expect(messages).toMatchObject([{ nonce: 'caller-nonce', attachments: [{ filename: 'test.txt' }] }])
   expect(result).toMatchObject({ id: messages[0]!.id })
+})
+
+test('a hanging message request times out and retries with a fresh deadline', async () => {
+  const route = Routes.channelMessages(channelId)
+  const content = 'survived a request timeout'
+  const rest = new REST({ api: getDiscordRestApiUrl(), ...discordRestRetryOptions(250) }).setToken(discord.botToken)
+  installDiscordMessageNonces(rest)
+  let attempts = 0
+  requestFault = (method, path) => {
+    if (method === 'POST' && path === `/api/v10${route}` && ++attempts === 1) return 'hang'
+  }
+  try {
+    await rest.post(route, { body: { content } })
+    expect(attempts).toBe(2)
+    expect((await discord.channel(channelId).getMessages()).filter((message) => message.content === content)).toHaveLength(1)
+  } finally {
+    requestFault = undefined
+  }
 })
 
 test('/fork completes with one notice when Discord briefly fails message creates', async () => {
@@ -175,8 +194,11 @@ test('message edits, thread creates and skewed interaction callbacks survive a s
   try {
     for (const { method, route, body, waits } of cases) {
       let attempts = 0
-      requestUnavailable = (requestMethod, path) => requestMethod === method
-        && decodeURIComponent(path) === `/api/v10${route}` && ++attempts === 1
+      requestFault = (requestMethod, path) => {
+        if (requestMethod === method && decodeURIComponent(path) === `/api/v10${route}` && ++attempts === 1) {
+          return 'unavailable'
+        }
+      }
       sleepMock.mockClear()
       const request = method === 'PATCH' ? rest.patch.bind(rest) : rest.post.bind(rest)
       await request(route, { body })
@@ -184,6 +206,6 @@ test('message edits, thread creates and skewed interaction callbacks survive a s
       expect(sleepMock, `${method} ${route}`).toHaveBeenCalledTimes(waits)
     }
   } finally {
-    requestUnavailable = undefined
+    requestFault = undefined
   }
 })

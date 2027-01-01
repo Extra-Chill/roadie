@@ -4,7 +4,7 @@ import { DefaultRestOptions, type REST, type RESTOptions } from 'discord.js'
 
 const messageRoute = /\/channels\/\d+\/messages$/
 const callbackRoute = /\/interactions\/\d+\/[^/]+\/callback$/
-// 8.5s of cumulative waits, all under the SDK's single 15s timeout.
+// 8.5s of cumulative waits for replay-safe requests.
 const retryDelaysMs = [150, 350, 750, 1_500, 2_500, 3_250]
 const immediateRetryDelaysMs = Array<number>(DefaultRestOptions.retries).fill(0)
 const transientCodes = new Set([
@@ -35,7 +35,11 @@ function hasEnforcedNonce(body: unknown): boolean {
   }
 }
 
-const makeRequest: RESTOptions['makeRequest'] = async (url, init) => {
+async function requestWithRetries(
+  url: string,
+  init: Parameters<RESTOptions['makeRequest']>[1],
+  attemptTimeoutMs: number,
+) {
   const path = new URL(url).pathname
   const callback = callbackRoute.test(path)
   const replayableBody = init.body == null || typeof init.body === 'string' || init.body instanceof FormData
@@ -51,11 +55,17 @@ const makeRequest: RESTOptions['makeRequest'] = async (url, init) => {
     const deadline = AbortSignal.timeout(3_000)
     signal = signal ? AbortSignal.any([signal, deadline]) : deadline
   }
+  // Timeouts consume the same attempt budget as 5xx/connection failures,
+  // and never get more retries than the SDK gave them by default.
+  let timeoutRetries = 0
   for (let attempt = 0; ; attempt++) {
     const delay = delays[attempt]
     signal?.throwIfAborted()
+    const deadline = new AbortController()
+    const attemptSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal
+    const timer = setTimeout(() => deadline.abort(), attemptTimeoutMs)
     try {
-      const response = await DefaultRestOptions.makeRequest(url, { ...init, signal })
+      const response = await DefaultRestOptions.makeRequest(url, { ...init, signal: attemptSignal })
       if (delay === undefined || response.status < 500 || response.status >= 600) return response
       // Release discarded responses before waiting, for both the Node and
       // fetch transports supported by discord.js.
@@ -66,15 +76,31 @@ const makeRequest: RESTOptions['makeRequest'] = async (url, init) => {
         void response.body?.cancel().catch(() => {})
       }
     } catch (error) {
-      if (delay === undefined || signal?.aborted || !isRetryableConnectionError(error, safeToReplay)) throw error
+      if (delay === undefined || signal?.aborted) throw error
+      if (deadline.signal.aborted) {
+        if (timeoutRetries >= DefaultRestOptions.retries) throw error
+        timeoutRetries++
+      } else if (!isRetryableConnectionError(error, safeToReplay)) {
+        throw error
+      }
+    } finally {
+      // Like the SDK, stop timing once the response headers arrive. The
+      // response body can still be read, and a caller abort still propagates.
+      clearTimeout(timer)
     }
     if (delay > 0) await sleep(delay, undefined, { signal })
   }
 }
 
-// @discordjs/rest still owns its queue, errors and 429 handling. Let the
-// transport hook replace (not multiply) its immediate 5xx/network retries.
-export const discordRestRetryOptions = { retries: 0, makeRequest }
+export function discordRestRetryOptions(attemptTimeoutMs: number = DefaultRestOptions.timeout): Pick<RESTOptions, 'makeRequest' | 'retries' | 'timeout'> {
+  // The SDK's timer covers the entire hook, so use it only as a backstop.
+  // Leave room for each attempt, all backoff waits, and timer overhead.
+  const timeout = (retryDelaysMs.length + 1) * attemptTimeoutMs
+    + retryDelaysMs.reduce((total, delay) => total + delay, 0) + 1_000
+  // The SDK still owns its queue, errors and 429 handling. The hook replaces
+  // (rather than multiplies) its immediate 5xx/network retries.
+  return { timeout, retries: 0, makeRequest: (url, init) => requestWithRetries(url, init, attemptTimeoutMs) }
+}
 
 export function installDiscordMessageNonces(rest: REST): void {
   const queueRequest = rest.queueRequest.bind(rest)

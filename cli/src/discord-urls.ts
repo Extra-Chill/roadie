@@ -54,7 +54,7 @@ export function discordApiUrl(path: string): string {
 }
 
 export function getDiscordRestOptions() {
-  return { api: getDiscordRestApiUrl(), ...discordRestRetryOptions }
+  return { api: getDiscordRestApiUrl(), ...discordRestRetryOptions() }
 }
 
 /** Create a discord.js REST client with the bot's endpoint and retry policy. */
