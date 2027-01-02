@@ -2820,6 +2820,10 @@ export class ThreadSessionRuntime {
     return this.permissionOwner
   }
 
+  private async getBoundSessionId(): Promise<string | undefined> {
+    return this.state?.sessionId ?? getThreadSession(this.threadId)
+  }
+
   private async submitToSession(input: IngressInput): Promise<EnqueueResult> {
     let skippedBySessionGuard = false
     let deferPiTurn = false
@@ -2829,16 +2833,16 @@ export class ThreadSessionRuntime {
     let ridesRunningTurn = false
 
     await this.dispatchAction(async () => {
-      if (
-        input.expectedSessionId &&
-        this.state?.sessionId !== input.expectedSessionId
-      ) {
-        logger.log(
-          `[ENQUEUE] Skipping stale promptAsync enqueue for thread ${this.threadId}: expected session ${input.expectedSessionId}, current session ${this.state?.sessionId || 'none'}`,
-        )
-        if (input.isRestartContinuation) throw new Error('Session binding changed during restart continuation')
-        skippedBySessionGuard = true
-        return
+      if (input.expectedSessionId) {
+        const boundSessionId = await this.getBoundSessionId()
+        if (boundSessionId !== input.expectedSessionId) {
+          logger.log(
+            `[ENQUEUE] Skipping stale promptAsync enqueue for thread ${this.threadId}: expected session ${input.expectedSessionId}, current session ${boundSessionId ?? 'none'}`,
+          )
+          if (input.isRestartContinuation) throw new Error('Session binding changed during restart continuation')
+          skippedBySessionGuard = true
+          return
+        }
       }
 
       // Pi steering shares the running model turn, so it stays with that
@@ -3219,7 +3223,7 @@ export class ThreadSessionRuntime {
 
   /** Native waits wake through the usual ingress without posting a message. */
   async deliverSleepWake(sleep: Pick<SessionSleep, 'session_id' | 'delivery_id' | 'wake_at' | 'reason'>): Promise<void> {
-    if (this.disposed || this.state?.sessionId !== sleep.session_id) return
+    if (this.disposed || (await this.getBoundSessionId()) !== sleep.session_id) return
     const prompt = [
       `Woke after sleeping until ${sleep.wake_at.toISOString()}.`,
       ...(sleep.reason ? [`Reason: ${sleep.reason}`] : []),
@@ -3229,7 +3233,7 @@ export class ThreadSessionRuntime {
       prompt, userId: '', username: 'Roadie', actorVia: 'cli', isSleepWake: true,
       expectedSessionId: sleep.session_id,
       preprocess: async () => {
-        if (this.disposed || this.state?.sessionId !== sleep.session_id) return { prompt, mode: 'direct', skip: true }
+        if (this.disposed || (await this.getBoundSessionId()) !== sleep.session_id) return { prompt, mode: 'direct', skip: true }
         const claimed = await takeSessionSleepWake({ deliveryId: sleep.delivery_id })
         await this.refreshWait(Boolean(claimed))
         return { prompt, mode: 'direct', skip: !claimed, sleepNotes: claimed?.notes ?? undefined }
@@ -3664,7 +3668,7 @@ export class ThreadSessionRuntime {
   }
 
   private async dispatchQueuedPrompt(input: QueuedMessage): Promise<boolean> {
-    if (input.expectedSessionId && this.state?.sessionId !== input.expectedSessionId) return false
+    if (input.expectedSessionId && (await this.getBoundSessionId()) !== input.expectedSessionId) return false
     this.lastDisplayedContextPercentage = 0
     this.lastRateLimitDisplayTime = 0
     this.lastSentPartKind = undefined
