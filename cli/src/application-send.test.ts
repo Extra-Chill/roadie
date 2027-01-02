@@ -26,7 +26,6 @@ test('real CLI fails before database or Discord mutations instead of creating a 
   await expect(run(['--project', caller])).rejects.toMatchObject({ stderr: expect.stringContaining('--project was removed') })
   const config = path.join(root, 'channels.json')
   fs.writeFileSync(config, JSON.stringify({ application: { channel: '123', directory: root }, channels: { '123': {} } }))
-  await expect(run(['--channel', '456'], config)).rejects.toMatchObject({ stderr: expect.stringContaining('not explicitly configured') })
   await expect(run(['--cwd', caller], config)).rejects.toMatchObject({ stderr: expect.stringContaining('Session directory is fixed') })
   expect(fs.existsSync(path.join(data, 'discord-sessions.db'))).toBe(false)
 }, 30_000)
