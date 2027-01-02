@@ -33,6 +33,8 @@ export type ActivityEntry = {
   detail?: string
   /** Status notices are logged but are not agent steps. */
   step: boolean
+  /** The tool call ended in an error. */
+  failed?: boolean
 }
 
 /** Everything needed to render a card, persisted so Expand works after the run. */
@@ -74,16 +76,19 @@ export function showsAsCard(snapshot: ActivitySnapshot): boolean {
  * The card's one line, without the subtext prefix.
  * Working: `⚙️ **Agent** is working · N steps · latest: <tool> <arg>`.
  * Finished: `✓ **Agent** worked · N steps · <counts by kind> · <duration>`.
+ * Both add `· N failed` after the steps when tool calls failed.
  */
 export function activitySummary(snapshot: ActivitySnapshot): string {
   const steps = snapshot.entries.filter((entry) => entry.step)
   const agent = `**${snapshot.agentName}**`
+  const failed = steps.filter((entry) => entry.failed).length
+  const total = plural(steps.length, 'step') + (failed ? ` · ${failed} failed` : '')
   if (snapshot.finishedAt === undefined) {
     const latest = steps.at(-1) ?? snapshot.entries.at(-1)
     const latestText = latest
       ? ` · latest: ${latest.kind}${latest.detail ? ` \`${latest.detail}\`` : ''}`
       : ''
-    return `⚙️ ${agent} is working · ${plural(steps.length, 'step')}${latestText}`
+    return `⚙️ ${agent} is working · ${total}${latestText}`
   }
   const counts = new Map<string, number>()
   for (const entry of steps) {
@@ -91,7 +96,7 @@ export function activitySummary(snapshot: ActivitySnapshot): string {
   }
   const kinds = [...counts.entries()].map(([kind, count]) => `${count} ${kind}`)
   const duration = formatActivityDuration(snapshot.finishedAt - snapshot.startedAt)
-  return [`✓ ${agent} worked`, plural(steps.length, 'step'), ...kinds, duration].join(' · ')
+  return [`✓ ${agent} worked`, total, ...kinds, duration].join(' · ')
 }
 
 /**
@@ -100,7 +105,9 @@ export function activitySummary(snapshot: ActivitySnapshot): string {
  */
 export function activityLogLines(snapshot: ActivitySnapshot): string[] {
   const lines = snapshot.entries.flatMap((entry) => {
-    return entry.line.split('\n').filter((line) => line.trim())
+    const entryLines = entry.line.split('\n').filter((line) => line.trim())
+    if (entry.failed && entryLines.length > 0) entryLines[entryLines.length - 1] += ' · failed'
+    return entryLines
   })
   const last = lines.at(-1)
   if (last !== undefined) {
@@ -136,8 +143,13 @@ function basename(value: unknown): string {
   return shortArg(value.split('/').filter(Boolean).pop() ?? value)
 }
 
-/** Kind bucket and short argument for a part, for the card's status lines. */
-export function describeActivityPart(part: AgentPart): Pick<ActivityEntry, 'kind' | 'detail'> {
+/** Kind bucket, short argument and outcome of a part, for the card's status lines. */
+export function describeActivityPart(part: AgentPart): Pick<ActivityEntry, 'kind' | 'detail' | 'failed'> {
+  const described = describePart(part)
+  return part.kind === 'tool' && part.status === 'error' ? { ...described, failed: true } : described
+}
+
+function describePart(part: AgentPart): Pick<ActivityEntry, 'kind' | 'detail'> {
   if (part.kind === 'reasoning') return { kind: 'thinking' }
   if (part.kind === 'file') return { kind: 'file', detail: shortArg(part.filename) }
   if (part.kind !== 'tool') return { kind: part.kind }
@@ -244,6 +256,16 @@ export class ActivityCardController {
     }
     this.scheduleEdit(card)
     return card.messageId
+  }
+
+  /** Mark an entry of the open card as failed. Entries are added while the tool still runs. */
+  fail(key: string): void {
+    const card = this.card
+    const index = card?.entryKeys.indexOf(key) ?? -1
+    const entry = card?.snapshot.entries[index]
+    if (!card || !entry || entry.failed) return
+    card.snapshot.entries[index] = { ...entry, failed: true }
+    if (card.messageId) this.scheduleEdit(card)
   }
 
   /** Drop an entry from the open card (a thinking line promoted to text). */

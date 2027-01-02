@@ -77,6 +77,21 @@ describe('ActivityCardController', () => {
     controller.dispose()
   })
 
+  test('counts failed steps in the summary and marks them in the log', async () => {
+    const { cards, calls } = recordingCards()
+    const controller = new ActivityCardController({ chat: fakeChat(cards).chat, agentName: () => 'Franklin', editIntervalMs: 10_000 })
+    for (const key of ['a', 'b', 'c']) await controller.add(key, bash(key))
+    controller.fail('b')
+    controller.fail('b')
+    controller.fail('unknown')
+    await controller.settle()
+    const finished = calls.at(-1)!.snapshot
+    expect(activitySummary(finished)).toMatch(/worked · 3 steps · 1 failed · 3 bash · /)
+    expect(JSON.stringify(renderActivityCard(finished, { expanded: true }).components))
+      .toContain('-# ┣ bash _a_\\n-# ┣ bash _b_ · failed\\n-# ┗ bash _c_')
+    controller.dispose()
+  })
+
   test('throttles edits to one per interval', async () => {
     vi.useFakeTimers()
     const { cards, calls } = recordingCards()
