@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.116.3] - 2027-01-02
+
+### Fixed
+- route Discord thread IDs passed to send --channel
+
 ## [0.116.2] - 2027-01-02
 
 ### Fixed
