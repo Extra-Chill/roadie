@@ -1841,11 +1841,11 @@ export class ThreadSessionRuntime {
 
     if (isSubtaskEvent && subtaskInfo) {
       await this.handleSubtaskPart(part, subtaskInfo)
-      return
+    } else {
+      await this.observeWaitTool(part)
+      await this.handleMainPart(part)
     }
-
-    await this.observeWaitTool(part)
-    await this.handleMainPart(part)
+    if (part.kind === 'tool' && part.status === 'error') this.activity.fail(part.id)
   }
 
   private async deliverTurnStep(part: AgentPart): Promise<void> {

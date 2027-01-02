@@ -73,7 +73,7 @@ describe.skipIf(!findPi())('collapsed verbosity: activity cards', () => {
           parts: [
             { type: 'stream-start', warnings: [] },
             { type: 'tool-call', toolCallId: 'activity-bash-1', toolName: 'bash', input: JSON.stringify({ command: 'echo activity-one' }) },
-            { type: 'tool-call', toolCallId: 'activity-bash-2', toolName: 'bash', input: JSON.stringify({ command: 'echo activity-two' }) },
+            { type: 'tool-call', toolCallId: 'activity-bash-2', toolName: 'bash', input: JSON.stringify({ command: 'echo activity-two; exit 1' }) },
             { type: 'tool-call', toolCallId: 'activity-bash-3', toolName: 'bash', input: JSON.stringify({ command: 'echo activity-three' }) },
             { type: 'finish', finishReason: 'tool-calls', usage },
           ],
@@ -144,7 +144,7 @@ describe.skipIf(!findPi())('collapsed verbosity: activity cards', () => {
     expect(cardButtonId(firstCard)).toBe(ACTIVITY_CARD_EXPAND_ID)
     // One line: the summary, with the button beside it.
     const firstText = getMessageVisibleText(firstCard)
-    expect(firstText).toMatch(/^-# ✓ \*\*.+\*\* worked · 3 steps · 3 bash · \S+$/)
+    expect(firstText).toMatch(/^-# ✓ \*\*.+\*\* worked · 3 steps · 1 failed · 3 bash · \S+$/)
 
     const readCard = async () => (await th.getMessages()).find((message) => message.id === firstCard.id)
 
@@ -158,6 +158,7 @@ describe.skipIf(!findPi())('collapsed verbosity: activity cards', () => {
     expect(logLines).toHaveLength(3)
     expect(logLines.slice(0, 2).every((line) => line.startsWith('-# ┣ bash'))).toBe(true)
     expect(logLines[2]).toMatch(/^-# ┗ bash/)
+    expect(logLines.map((line) => line.endsWith(' · failed'))).toEqual([false, true, false])
     expect(logLines.join('\n')).toContain('activity-one')
     expect(logLines.join('\n')).toContain('activity-three')
 
