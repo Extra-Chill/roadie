@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.116.1] - 2027-01-02
+
+### Fixed
+- run sleep wakes in threads not loaded since a restart
+
 ## [0.116.0] - 2027-01-01
 
 ### Added
