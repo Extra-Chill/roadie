@@ -1,7 +1,7 @@
 {
   "name": "@extrachill/roadie",
   "type": "module",
-  "version": "0.116.1",
+  "version": "0.116.2",
   "scripts": {
     "dev": "tsx src/bin.ts",
     "build": "pnpm generate && tsc --noEmit && tsx scripts/build-release.ts",

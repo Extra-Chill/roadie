@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.116.2] - 2027-01-02
+
+### Fixed
+- survive brief REST outages without duplicate messages
+
 ## [0.116.1] - 2027-01-02
 
 ### Fixed
