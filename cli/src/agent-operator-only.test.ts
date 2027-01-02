@@ -13,10 +13,9 @@ import { setDataDir } from './config.js'
 import { mintAgentToken, AGENT_TOKEN_ENV, AGENT_TOKEN_SECRET_ENV } from './agent-token.js'
 import { AGENT_OPERATOR_ONLY_MESSAGE } from './agent-remote.js'
 import { chooseLockPort } from './test-utils.js'
+import { testCliCommand } from './test-cli.js'
 
 const cliRoot = path.resolve(import.meta.dirname, '..')
-const cliEntry = path.join(cliRoot, 'src', 'cli.ts')
-const tsxBinary = path.join(cliRoot, 'node_modules', '.bin', 'tsx')
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-agent-operator-only-'))
 const secret = 'operator-only-test-secret'
@@ -37,9 +36,6 @@ function childEnv(mode: 'agent' | 'operator'): NodeJS.ProcessEnv {
   delete env.ROADIE_VITEST
   // Logs reach stderr so assertions see the CLI's own messages.
   env.ROADIE_TEST_LOGS = '1'
-  // tsx creates its IPC pipe under TMPDIR; the checkouts here can sit inside
-  // deeply nested paths that overflow the unix socket path limit.
-  env.TMPDIR = '/tmp'
   if (mode === 'agent') {
     env[AGENT_TOKEN_ENV] = token
     env[AGENT_TOKEN_SECRET_ENV] = ''
@@ -58,7 +54,7 @@ async function runCli(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execAsync(
-      { command: tsxBinary, args: [cliEntry, ...args] },
+      testCliCommand('cli.js', ...args),
       { env: childEnv(mode), cwd: cliRoot, timeout: 30_000 },
     )
     return { code: 0, stdout, stderr }

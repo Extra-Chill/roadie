@@ -7,6 +7,7 @@
 // Run only one test file at a time to avoid overloading the machine:
 //   VITEST_CPU_PROF=1 pnpm test --run src/some-file.test.ts
 
+import { availableParallelism } from 'node:os'
 import { defineConfig } from 'vitest/config'
 
 const cpuProf = process.env.VITEST_CPU_PROF === '1'
@@ -22,19 +23,13 @@ export default defineConfig({
       // means "no remote pool" (credentials/pool-accounts.ts).
       ROADIE_POOL_URL: '',
     },
-    // Use forked workers so e2e suites that mutate process.env (ROADIE_DB_URL,
-    // ROADIE_LOCK_PORT, etc.) do not race across files. Thread workers share
-    // process-wide env state and caused flaky cross-suite failures.
-    // Cap workers to avoid CPU contention during TypeScript compilation.
+    // Use isolated forks up to the process's CPU allowance. Global setup
+    // limits runs that select e2e fixtures to one worker, as those fixtures
+    // contend for shared resources. Profiling and watch mode are also serial.
     pool: 'forks',
+    maxWorkers: cpuProf ? 1 : availableParallelism(),
     poolOptions: {
       forks: {
-        // Single fork when profiling to keep output manageable and not hang CPU
-        // External OpenCode servers now run in isolated per-worker config/data
-        // homes under vitest. The e2e suite still mutates process env, SQLite,
-        // and shared OpenCode startup paths enough that parallel forks create
-        // flaky timing-only failures. Keep a single fork for deterministic CI.
-        maxForks: 1,
         execArgv: cpuProf
           ? ['--cpu-prof', '--cpu-prof-dir=tmp/cpu-profiles']
           : [],

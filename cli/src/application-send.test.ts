@@ -1,10 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
 import { afterEach, expect, test } from 'vitest'
 import { execAsync } from './exec-async.js'
+import { testCliCommand } from './test-cli.js'
 
 const temporaryDirectories: string[] = []
 afterEach(() => {
@@ -18,10 +17,10 @@ test('real CLI fails before database or Discord mutations instead of creating a 
   const data = path.join(root, 'data')
   fs.mkdirSync(caller)
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('ROADIE_')))
-  const run = (flags: string[], config?: string) => execAsync({
-    command: process.execPath,
-    args: ['--import', createRequire(import.meta.url).resolve('tsx'), fileURLToPath(new URL('./bin.ts', import.meta.url)), 'send', '--prompt', 'test', ...flags],
-  }, { cwd: caller, env: { ...env, ROADIE_DATA_DIR: data, ...(config ? { ROADIE_CHANNELS_CONFIG: config } : {}) } })
+  const run = (flags: string[], config?: string) => execAsync(
+    testCliCommand('bin.js', 'send', '--prompt', 'test', ...flags),
+    { cwd: caller, env: { ...env, ROADIE_DATA_DIR: data, ...(config ? { ROADIE_CHANNELS_CONFIG: config } : {}) } },
+  )
 
   await expect(run([])).rejects.toMatchObject({ stderr: expect.stringContaining('configure application.channel') })
   await expect(run(['--project', caller])).rejects.toMatchObject({ stderr: expect.stringContaining('--project was removed') })

@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
+import { testCliCommand } from '../test-cli.js'
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { ChannelType, REST, type Client } from 'discord.js'
 import { DigitalDiscord } from 'discord-digital-twin/src'
@@ -513,9 +513,10 @@ describe.skipIf(!findPi())('chat platform registry', () => {
     const discordPatch = vi.spyOn(REST.prototype, 'patch')
     const token = 'host-chat-service-test'
     vi.stubEnv('ROADIE_SERVICE_TOKEN', token)
-    const send = (...args: string[]) => promisify(execFile)(process.execPath, [
-      '--import', 'tsx', fileURLToPath(new URL('../cli.ts', import.meta.url)), 'send', ...args,
-    ], { env: { ...process.env, ROADIE_SERVICE_TOKEN: token }, timeout: 45_000 })
+    const send = (...args: string[]) => {
+      const child = testCliCommand('cli.js', 'send', ...args)
+      return promisify(execFile)(child.command, child.args, { env: { ...process.env, ROADIE_SERVICE_TOKEN: token }, timeout: 45_000 })
+    }
     try {
       const delivered = await platform.deliverMessage({ channelId: hostChannelId, threadKey: 'automation', text: 'HOST_SLEEP', userId: 'UHOST1' })
       if (delivered instanceof Error) throw delivered

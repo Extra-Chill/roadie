@@ -130,7 +130,7 @@ This uses `node:inspector` `Profiler.start` / `Profiler.stop` inside the bot pro
 
 ## CPU profiling tests
 
-Set `VITEST_CPU_PROF=1` to generate `.cpuprofile` files when running vitest. Profiles land in `cli/tmp/cpu-profiles/`. Always run a single test file to avoid hanging the machine; the config forces `maxForks: 1` when profiling.
+Set `VITEST_CPU_PROF=1` to generate `.cpuprofile` files when running vitest. Profiles land in `cli/tmp/cpu-profiles/`. Always run a single test file to avoid hanging the machine; profiling is limited to one worker.
 
 ```bash
 cd cli
