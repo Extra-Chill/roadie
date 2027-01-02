@@ -9,10 +9,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { execAsync } from '../exec-async.js'
+import { testCliCommand } from '../test-cli.js'
 
 const cliRoot = path.resolve(import.meta.dirname, '..', '..')
-const cliEntry = path.join(cliRoot, 'src', 'cli.ts')
-const tsxBinary = path.join(cliRoot, 'node_modules', '.bin', 'tsx')
 
 let dataDir: string
 
@@ -27,9 +26,7 @@ afterAll(() => {
 function childEnv(): NodeJS.ProcessEnv {
   // ROADIE_VITEST must go: getDataDir() ignores ROADIE_DATA_DIR under it, so
   // the child would write to a throwaway dir instead of the one we read back.
-  // tsx also creates its IPC pipe under TMPDIR; the checkouts here can sit
-  // inside deeply nested paths that overflow the unix socket path limit.
-  const env: NodeJS.ProcessEnv = { ...process.env, ROADIE_DATA_DIR: dataDir, ROADIE_POOL_URL: '', TMPDIR: '/tmp' }
+  const env: NodeJS.ProcessEnv = { ...process.env, ROADIE_DATA_DIR: dataDir, ROADIE_POOL_URL: '' }
   delete env.ROADIE_VITEST
   // Logs reach stderr so assertions see the CLI's own messages.
   env.ROADIE_TEST_LOGS = '1'
@@ -39,7 +36,7 @@ function childEnv(): NodeJS.ProcessEnv {
 async function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execAsync(
-      { command: tsxBinary, args: [cliEntry, ...args] },
+      testCliCommand('cli.js', ...args),
       { env: childEnv(), cwd: cliRoot, timeout: 30_000 },
     )
     return { code: 0, stdout, stderr }

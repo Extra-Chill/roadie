@@ -8,6 +8,7 @@ import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setu
 import { ensureAgentTokenSecret, mintAgentToken } from './agent-token.js'
 import { getThreadSession, getThreadWorkingDirectory, getSessionTurnAttribution, setChannelDirectory } from './database.js'
 import { waitForFooterMessage } from './test-utils.js'
+import { testCliCommand } from './test-cli.js'
 
 const exec = promisify(execFile)
 const sourceChannel = '200000000000001180'
@@ -35,7 +36,8 @@ describe.skipIf(!findPi())('session fork CLI', () => {
   }
 
   function run(sessionId: string, args: string[]) {
-    return exec(process.execPath, ['--import', 'tsx', path.join(import.meta.dirname, 'cli.ts'), 'session', 'fork', ...args], {
+    const child = testCliCommand('cli.js', 'session', 'fork', ...args)
+    return exec(child.command, child.args, {
       env: { ...process.env, ROADIE_DATA_DIR: ctx.directories.dataDir, ROADIE_AGENT_SHELL: '1',
         ROADIE_AGENT_TOKEN: mintAgentToken({ secret: ensureAgentTokenSecret(), sessionId }),
         ROADIE_SESSION_ID: sessionId, ROADIE_DB_URL: '', ROADIE_DB_AUTH_TOKEN: '',

@@ -10,6 +10,7 @@ import { promisify } from 'node:util'
 import type { AddressInfo } from 'node:net'
 import { expect, test } from 'vitest'
 import { addPoolOAuthAccount, readPoolAccounts, SHARED_POOL_ID } from './store.js'
+import { testCliCommand } from '../test-cli.js'
 
 const run = promisify(execFile)
 
@@ -32,10 +33,10 @@ test('concurrent refresh from two processes refreshes once', async () => {
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const tokenUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/token`
-  const child = path.join(import.meta.dirname, 'pool-lock-child.ts')
   const env = { ...process.env, START_AT: String(Date.now() + 1500) }
+  const child = testCliCommand('credentials/pool-lock-child.js', dataDir, SHARED_POOL_ID, tokenUrl)
   const outputs = await Promise.all([0, 1].map(() =>
-    run(process.execPath, ['--import', 'tsx', child, dataDir, SHARED_POOL_ID, tokenUrl], { env, cwd: path.join(import.meta.dirname, '..', '..') }),
+    run(child.command, child.args, { env, cwd: path.join(import.meta.dirname, '..', '..') }),
   ))
   server.close()
   expect(refreshes).toBe(1)

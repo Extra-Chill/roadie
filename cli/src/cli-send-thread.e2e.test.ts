@@ -14,6 +14,8 @@
 import fs from 'node:fs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { pathToFileURL } from 'node:url'
+import { builtCliPath, testNodeCommand } from './test-cli.js'
 import { checkPromptCard } from './prompt-card-e2e-checks.js'
 import { matcherMatches } from './agent-backend/pi/fake-model-server.js'
 import path from 'node:path'
@@ -603,12 +605,13 @@ describe.skipIf(!findPi())('roadie send --channel thread creation', () => {
     const fullPrompt = `» **roadie-cli** from <#${source}> (session \`${session}\`):\n${prompt}`
     const script = `
       delete process.env.ROADIE_VITEST;
-      const { store } = await import('./src/store.ts');
+      const { store } = await import(${JSON.stringify(pathToFileURL(builtCliPath('store.js')).href)});
       store.setState({ discordBaseUrl: ${JSON.stringify(new URL(discord.restUrl).origin)} });
-      const { default: cli } = await import('./src/cli-commands/send.ts');
+      const { default: cli } = await import(${JSON.stringify(pathToFileURL(builtCliPath('cli-commands/send.js')).href)});
       await cli.parse(${JSON.stringify(['node', 'roadie', 'send', '--thread', target, '--source-session', session, '--prompt', prompt, '--file', file])});
     `
-    await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    const child = testNodeCommand('--input-type=module', '-e', script)
+    await promisify(execFile)(child.command, child.args, {
       cwd: path.resolve(import.meta.dirname, '..'),
       env: { ...process.env, ROADIE_DATA_DIR: directories.dataDir, ROADIE_BOT_TOKEN: discord.botToken },
     })

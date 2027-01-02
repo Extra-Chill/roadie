@@ -4,16 +4,15 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import net from 'node:net'
-import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import dedent from 'string-dedent'
 import * as errore from 'errore'
 import { afterEach, describe, expect, test } from 'vitest'
 import { evictExistingInstance } from './hrana-server.js'
+import { builtCliPath, testNodeCommand } from './test-cli.js'
 
-const srcDir = path.dirname(fileURLToPath(import.meta.url))
-const hranaModule = pathToFileURL(path.join(srcDir, 'hrana-server.ts')).href
-const botModule = pathToFileURL(path.join(srcDir, 'discord-bot.ts')).href
+const hranaModule = pathToFileURL(builtCliPath('hrana-server.js')).href
+const botModule = pathToFileURL(builtCliPath('discord-bot.js')).href
 
 const children: ChildProcess[] = []
 
@@ -50,7 +49,6 @@ async function isPortFree(port: number): Promise<boolean> {
   })
 }
 
-// Runs an ESM script through tsx so it can import the real .ts sources.
 function startFixture({
   script,
   port,
@@ -62,11 +60,12 @@ function startFixture({
   ipc?: boolean
   env?: Record<string, string>
 }) {
+  const { command, args } = testNodeCommand('--input-type=module', '-e', script)
   const child = spawn(
-    process.execPath,
-    ['--import', 'tsx', '--input-type=module', '-e', script],
+    command,
+    args,
     {
-      cwd: path.dirname(srcDir),
+      cwd: fileURLToPath(new URL('../', import.meta.url)),
       env: {
         ...process.env,
         ROADIE_LOCK_PORT: String(port),
@@ -109,7 +108,7 @@ function hranaScript({
     import os from 'node:os'
     import path from 'node:path'
     import fs from 'node:fs'
-    import { startHranaServer } from '${hranaModule}'
+    import { startHranaServer } from ${JSON.stringify(hranaModule)}
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-lifecycle-'))
     const result = await startHranaServer({ dbPath: path.join(dir, 'db.sqlite') })
     if (result instanceof Error) throw result
@@ -136,7 +135,7 @@ const WRAPPER_SCRIPT = dedent`
   function start() {
     child = spawn(
       process.execPath,
-      ['--import', 'tsx', '--input-type=module', '-e', process.env.CHILD_SCRIPT],
+      [...${JSON.stringify(testNodeCommand('--input-type=module', '-e').args)}, process.env.CHILD_SCRIPT],
       { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], env: { ...process.env, __ROADIE_CHILD: '1' } },
     )
     console.log('CHILD_PID=' + child.pid)
@@ -194,7 +193,7 @@ describe('bot lifecycle', () => {
     const fixture = startFixture({
       script: hranaScript({
         extra: dedent`
-          const { registerBotLifecycleHandlers } = await import('${botModule}')
+          const { registerBotLifecycleHandlers } = await import(${JSON.stringify(botModule)})
           registerBotLifecycleHandlers()
         `,
       }),
@@ -213,7 +212,7 @@ describe('bot lifecycle', () => {
     const fixture = startFixture({
       script: hranaScript({
         extra: dedent`
-          const { registerBotLifecycleHandlers } = await import('${botModule}')
+          const { registerBotLifecycleHandlers } = await import(${JSON.stringify(botModule)})
           registerBotLifecycleHandlers()
         `,
       }),
@@ -235,7 +234,7 @@ describe('bot lifecycle', () => {
       script: hranaScript({
         afterReady: dedent`
           await new Promise((resolve) => process.once('disconnect', resolve))
-          const { registerBotLifecycleHandlers } = await import('${botModule}')
+          const { registerBotLifecycleHandlers } = await import(${JSON.stringify(botModule)})
           registerBotLifecycleHandlers()
         `,
       }),

@@ -19,10 +19,9 @@ import {
 } from '../agent-backend/registry.js'
 import { addFilter, removeFilter } from '../hooks.js'
 import type { AgentBackendProvider } from '../agent-backend/types.js'
+import { testCliCommand } from '../test-cli.js'
 
 const cliRoot = path.resolve(import.meta.dirname, '../..')
-const cliEntry = path.join(cliRoot, 'src', 'cli.ts')
-const tsxBinary = path.join(cliRoot, 'node_modules', '.bin', 'tsx')
 
 const realArgv = [...process.argv]
 const savedEnv: Array<[string, string | undefined]> = []
@@ -182,20 +181,21 @@ describe('subcommand agent backend bootstrap', () => {
       '',
     ].join('\n'))
 
-    const env: NodeJS.ProcessEnv = { ...process.env }
-    delete env.ROADIE_AGENT_SHELL
-    delete env.AGENT_TOKEN
-    env.ROADIE_PLUGINS = plugin
-    delete env.ROADIE_BACKEND
-    env.ROADIE_PI_BIN = writePiVersionShim(tmp)
-    env.MARKER_FILE = marker
-    env.ROADIE_TEST_LOGS = '1'
-    env.TMPDIR = '/tmp'
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      NODE_ENV: 'test',
+      ROADIE_DATA_DIR: tmp,
+      ROADIE_PLUGINS: plugin,
+      ROADIE_PI_BIN: writePiVersionShim(tmp),
+      MARKER_FILE: marker,
+      ROADIE_TEST_LOGS: '1',
+    }
 
     // The subcommand itself has no bot token and exits early; the bootstrap
     // has already run by then.
     await execAsync(
-      { command: tsxBinary, args: [cliEntry, 'session', 'abort', 'ses_missing'] },
+      testCliCommand('cli.js', 'session', 'abort', 'ses_missing'),
       { env, cwd: cliRoot, timeout: 60_000 },
     ).catch(() => undefined)
 

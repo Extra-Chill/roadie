@@ -3,6 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, test } from 'vitest'
 import { buildRemoteSendArgs, isAuthorizedSend, remoteSendOptions, roadieCliChildExecArgv, shouldSendRemotely } from './remote-send.js'
+import { execAsync } from './exec-async.js'
+import { testCliCommand } from './test-cli.js'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-remote-send-'))
 
@@ -92,20 +94,15 @@ describe('roadieCliChildExecArgv', () => {
 
 describe('spawnRoadieSend data dir', () => {
   test('the CLI child uses the bot data dir set in memory (--data-dir), not ~/.roadie', async () => {
-    const { setDataDir, getDataDir } = await import('./config.js')
-    const { spawnRoadieSend } = await import('./remote-send.js')
-    const previous = getDataDir()
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roadie-remote-send-datadir-'))
-    delete process.env.ROADIE_DATA_DIR
-    setDataDir(dataDir)
     try {
       // The child opens (and so creates) its database in the data dir it was
       // given; without ROADIE_DATA_DIR it would open ~/.roadie instead.
-      const code = await spawnRoadieSend(['project', 'list', '--json'], () => {})
-      expect(code).toBe(0)
+      const env = { ...process.env, ROADIE_DATA_DIR: undefined }
+      await execAsync(testCliCommand('test-remote-send-child.js', dataDir), { env, timeout: 60_000 })
       expect(fs.existsSync(path.join(dataDir, 'discord-sessions.db'))).toBe(true)
     } finally {
-      setDataDir(previous)
+      fs.rmSync(dataDir, { recursive: true, force: true })
     }
   }, 60_000)
 })

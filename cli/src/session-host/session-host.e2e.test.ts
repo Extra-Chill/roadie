@@ -11,6 +11,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { testCliCommand } from '../test-cli.js'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { fakeModelsJson, startFakeModelServer } from '../agent-backend/pi/fake-model-server.js'
 import { findPi } from '../agent-backend/pi/find-pi.js'
@@ -121,13 +122,14 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     hostLog = ''
     firstSocketMode = undefined
     const script = path.join(root, 'store.sh')
+    const host = testCliCommand(
+      'bin.js', 'sessions', 'serve', '--socket', socket, '--session-dir', sessions, '--cwd', cwd, '--model', 'fake/fake-1',
+      '--session-restore-command', `${script} restore`, '--session-save-command', `${script} save`, '--session-list-command', `${script} list`,
+      ...args,
+    )
     child = spawn(
-      process.execPath,
-      [
-        '--import', 'tsx', 'src/bin.ts', 'sessions', 'serve', '--socket', socket, '--session-dir', sessions, '--cwd', cwd, '--model', 'fake/fake-1',
-        '--session-restore-command', `${script} restore`, '--session-save-command', `${script} save`, '--session-list-command', `${script} list`,
-        ...args,
-      ],
+      host.command,
+      host.args,
       {
         cwd: cliDir,
         // A bot plugin the host must never load (#513).
@@ -253,7 +255,7 @@ describe.skipIf(!bin)('session host over a real pi', () => {
     expect(second.records).toEqual([OK])
     // The second model request carries the first turn: one shared session.
     expect(lastRequest()).toContain('MARK_ALPHA')
-    // The turn started no lasting process (the host's own helpers, like tsx's esbuild, predate it).
+    // The turn started no lasting child process.
     await flush()
     expect(hostChildren()).toEqual(childrenBefore)
   }, 60_000)

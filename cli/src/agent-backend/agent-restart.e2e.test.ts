@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { chooseAvailableLockPort } from '../test-utils.js'
-import { fork, spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ChannelType } from 'discord.js'
@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { findPi } from './pi/find-pi.js'
 import { fakeModelsJson, startFakeModelServer, type FakeMatcher, type FakePart } from './pi/fake-model-server.js'
 import { agentRequest, agentSockets, type AgentStatusSnapshot } from './agent-wire.js'
+import { testCliCommand } from '../test-cli.js'
 
 const bin = findPi()
 const installed = process.env.ROADIE_PACKED_INSTALL
@@ -18,7 +19,6 @@ const botId = '200000000000001062'
 const botToken = `${Buffer.from(botId).toString('base64url')}.test.token`
 const channel = '200000000000001060'
 const user = '200000000000001061'
-const cli = fileURLToPath(new URL('../../', import.meta.url))
 const finish = (finishReason: 'stop' | 'tool-calls'): FakePart => ({ type: 'finish', finishReason, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } })
 function reply(text: string, until?: Promise<void>): FakeMatcher['then'] {
   return { parts: [{ type: 'text-start', id: 'answer' }, { type: 'text-delta', id: 'answer', delta: text }, { type: 'text-end', id: 'answer' }, finish('stop')], ...(until && { pause: { beforePart: 2, until } }) }
@@ -47,14 +47,13 @@ describe.skipIf(!bin)('agent service survives a real Discord bot restart', () =>
     log = ''
     const env = { ...process.env, ROADIE_DATA_DIR: root, ROADIE_PI_BIN: bin, ROADIE_PI_MODEL: 'fake/fake-1', PI_CODING_AGENT_DIR: root, PI_OFFLINE: '1',
       ROADIE_TEST_LOGS: '1', TEST_PROTOCOL: String(protocol), TEST_REST: discord.restUrl, TEST_APP: discord.botUserId, TEST_TOKEN: discord.botToken, TEST_PROJECT: root, TEST_CHANNEL: channel }
+    const fixture = testCliCommand('agent-backend/agent-bot-fixture.js')
     const child = bot = installed
       ? spawn(path.join(installed, 'node_modules/.bin/roadie'), ['--no-auto-upgrade', '--data-dir', root, '--channels-config', path.join(root, 'channels.json')], {
         cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...env, HOME: root, ROADIE_VITEST: undefined, ROADIE_NO_DEFAULT_CHANNEL: '1', ROADIE_LOCK_PORT: String(lockPort), ROADIE_BOT_TOKEN: botToken, ROADIE_CREDENTIAL_POOLS: '0', ROADIE_PLUGINS: path.join(root, 'plugin.mjs') },
       })
-      : fork('src/agent-backend/agent-bot-fixture.ts', [], {
-        cwd: cli, execArgv: ['--import', 'tsx'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env,
-      })
+      : spawn(fixture.command, fixture.args, { cwd: fileURLToPath(new URL('../../', import.meta.url)), stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env })
     child.stdout!.on('data', chunk => { log += String(chunk) })
     child.stderr!.on('data', chunk => { log += String(chunk) })
     const readyFile = path.join(root, 'ready')
