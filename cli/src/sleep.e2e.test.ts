@@ -9,6 +9,7 @@ import type { FakeMatcher } from './agent-backend/pi/fake-model-server.js'
 import { setupQueueAdvancedSuite, TEST_USER_ID } from './queue-advanced-e2e-setup.js'
 import { getMessageVisibleText, waitForBotMessageContaining, waitForFooterMessage } from './test-utils.js'
 import { getPromptCard, getSessionSleep, getThreadSession, upsertSessionSleep } from './database.js'
+import { disposeRuntime } from './session-handler/runtime-registry.js'
 import { wakeDueSessionSleeps } from './task-runner.js'
 import { sendPromptCard } from './prompt-cards.js'
 import { checkPromptCard } from './prompt-card-e2e-checks.js'
@@ -258,6 +259,20 @@ describe.skipIf(!findPi())('roadie_sleep', () => {
     const deliveryId = await upsertSessionSleep({ sessionId, wakeAt, reason })
     return { threadId: thread.id, sessionId, wakeAt, deliveryId }
   }
+
+  test('resumes the same session when the first wake arrives after a restart', async () => {
+    const { threadId, sessionId } = await armSleep('wake after restart', 'waiting through a restart')
+    disposeRuntime(threadId)
+
+    await wakeDueSessionSleeps({ rest: ctx.botClient.rest, now: AFTER_SLEEP_UNTIL })
+    await waitForBotMessageContaining({
+      discord: ctx.discord,
+      threadId,
+      text: 'sleep-wake-done',
+      timeout: 8_000,
+    })
+    expect(await getThreadSession(threadId)).toBe(sessionId)
+  }, 30_000)
 
   test.each(oversizedReasons)(
     'delivers $name losslessly and deduplicates a repeated post',
