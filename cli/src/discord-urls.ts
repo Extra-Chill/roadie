@@ -10,6 +10,7 @@
 
 import { REST } from 'discord.js'
 import { store } from './store.js'
+import { discordRestRetryOptions, installDiscordMessageNonces } from './chat-platform/discord/rest-retry.js'
 
 // Named exports survive the bundle's lazy boundary; importing discord.js
 // itself dynamically gives esbuild a CommonJS namespace with only default.
@@ -52,10 +53,13 @@ export function discordApiUrl(path: string): string {
   return new URL(`/api/v10${path}`, getDiscordRestBaseUrl()).toString()
 }
 
-/**
- * Create a discord.js REST client pointed at the configured base URL.
- * Centralizes the REST instantiation so all call sites use the override.
- */
+export function getDiscordRestOptions() {
+  return { api: getDiscordRestApiUrl(), ...discordRestRetryOptions() }
+}
+
+/** Create a discord.js REST client with the bot's endpoint and retry policy. */
 export function createDiscordRest(token: string): REST {
-  return new REST({ api: getDiscordRestApiUrl() }).setToken(token)
+  const rest = new REST(getDiscordRestOptions()).setToken(token)
+  installDiscordMessageNonces(rest)
+  return rest
 }

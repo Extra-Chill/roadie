@@ -100,7 +100,8 @@ import { rawShellRefusal, runShellCommand } from './commands/run-command.js'
 import { getRoadieMetadata } from './discord-utils.js'
 import { registerInteractionHandler } from './interaction-handler.js'
 import { reportInterruptedOperatorRequests, subscribeToOperatorRequests } from './commands/operator-request.js'
-import { getDiscordRestApiUrl } from './discord-urls.js'
+import { getDiscordRestOptions } from './discord-urls.js'
+import { installDiscordMessageNonces } from './chat-platform/discord/rest-retry.js'
 import { markDiscordGatewayReady, stopHranaServer } from './hrana-server.js'
 import { notifyError } from './sentry.js'
 import { flushDebouncedProcessCallbacks } from './debounced-process-flush.js'
@@ -307,9 +308,8 @@ type StartOptions = {
 export async function createDiscordClient() {
   // Read REST API URL lazily so tests can point store.discordBaseUrl at a
   // mock Discord after module import but before client creation.
-  const restApiUrl = getDiscordRestApiUrl()
   const { allowedMentions } = store.getState()
-  return new Client({
+  const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
       GatewayIntentBits.GuildMessages,
@@ -323,9 +323,11 @@ export async function createDiscordClient() {
       Partials.User,
       Partials.ThreadMember,
     ],
-    rest: { api: restApiUrl },
+    rest: getDiscordRestOptions(),
     allowedMentions: { parse: allowedMentions },
   })
+  installDiscordMessageNonces(client.rest)
+  return client
 }
 
 /**

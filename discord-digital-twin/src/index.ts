@@ -29,6 +29,8 @@ import {
   startServer,
   stopServer,
   type ServerComponents,
+  type MessageCreateFault,
+  type RequestFault,
   type TypingEventRecord,
 } from './server.js'
 import type { GatewayState } from './gateway.js'
@@ -132,6 +134,10 @@ export interface DigitalDiscordOptions {
   // Override the gateway URL returned by GET /gateway/bot.
   // Useful when a proxy sits between the client and this server.
   gatewayUrlOverride?: string
+  // Inject a 503 before or after the message is stored.
+  messageCreateFault?: MessageCreateFault
+  // Inject a 503 or leave a request unanswered before it reaches the API handler.
+  requestFault?: RequestFault
 }
 
 export type DigitalDiscordCommandOption = {
@@ -238,6 +244,8 @@ export class DigitalDiscord {
       botToken: this.botToken,
       loadGatewayState: () => this.loadGatewayState(),
       gatewayUrlOverride: this.options.gatewayUrlOverride,
+      messageCreateFault: this.options.messageCreateFault,
+      requestFault: this.options.requestFault,
     })
 
     const port = await startServer(this.server)
