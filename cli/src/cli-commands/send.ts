@@ -107,9 +107,17 @@ type SendContext = {
   botToken: string
 }
 
-/** `--thread`/`--session`: schedule, plain-post to the caller's own thread, or prompt an existing thread. */
-async function sendToThread(ctx: SendContext): Promise<void> {
-  const { options, prompt, notifyOnly, threadId, sessionId, channelId, name, filePaths, parsedSchedule, waitStartedAtMs, rest, botToken } = ctx
+type SendChannelData = {
+  id: string
+  name: string
+  type: number
+  parent_id?: string
+  guild_id: string
+}
+
+/** Schedule, plain-post a notification or self-send, or prompt an existing thread. */
+async function sendToThread(ctx: SendContext, fetchedChannel?: SendChannelData): Promise<void> {
+  const { options, prompt, notifyOnly, threadId, sessionId, filePaths, parsedSchedule, waitStartedAtMs, rest, botToken } = ctx
   const targetThreadId = await (async (): Promise<string> => {
     if (threadId) {
       return threadId
@@ -126,15 +134,7 @@ async function sendToThread(ctx: SendContext): Promise<void> {
     return resolvedThreadId
   })()
 
-  const threadData = (await rest.get(
-    Routes.channel(targetThreadId),
-  )) as {
-    id: string
-    name: string
-    type: number
-    parent_id?: string
-    guild_id: string
-  }
+  const threadData = fetchedChannel ?? ((await rest.get(Routes.channel(targetThreadId))) as SendChannelData)
 
   if (!isThreadChannelType(threadData.type)) {
     throw new Error(`Channel is not a thread: ${targetThreadId}`)
@@ -145,6 +145,23 @@ async function sendToThread(ctx: SendContext): Promise<void> {
   }
   const destination = resolveSendChannel(threadData.parent_id)
   if (destination instanceof Error) throw destination
+
+  if (notifyOnly) {
+    if (parsedSchedule) {
+      throw new Error('Cannot use --notify-only with --send-at for a thread: scheduled thread sends start a turn')
+    }
+    const { id } = await sendDiscordMessageWithOptionalAttachment({
+      channelId: targetThreadId,
+      prompt,
+      botToken,
+      rest,
+      files: filePaths,
+    })
+    const messageUrl = `https://discord.com/channels/${threadData.guild_id}/${targetThreadId}/${id}`
+    note(`Posted to thread: ${threadData.name}\n\nURL: ${messageUrl}`, '✅ Message Sent')
+    process.stdout.write(`${messageUrl}\n`)
+    return
+  }
 
   // Adding the user as a thread member is what makes the thread appear
   // in their Discord left sidebar. Without it a scheduled reminder posts
@@ -216,7 +233,7 @@ async function sendToThread(ctx: SendContext): Promise<void> {
       '✅ Task Scheduled',
     )
     cliLogger.log(threadUrl)
-    process.exit(0)
+    return
   }
 
   // An agent's own replies already reach its thread, so a send to that
@@ -294,20 +311,25 @@ async function sendToThread(ctx: SendContext): Promise<void> {
 
 /** `--channel` (or the configured channel): post a starter message and open a thread the bot picks up. */
 async function sendToChannel(ctx: SendContext): Promise<void> {
-  const { options, prompt, notifyOnly, threadId, sessionId, channelId, name, filePaths, parsedSchedule, waitStartedAtMs, rest, botToken } = ctx
+  const { options, prompt, notifyOnly, channelId, name, filePaths, parsedSchedule, waitStartedAtMs, rest, botToken } = ctx
   cliLogger.log('Fetching channel info...')
 
   if (!channelId) {
     throw new Error('Channel ID not resolved')
   }
 
-  // Get channel info to extract directory from topic
-  const channelData = (await rest.get(Routes.channel(channelId))) as {
-    id: string
-    name: string
-    topic?: string
-    guild_id: string
+  // Explicit targets can be threads: check their parent's policy, not the thread ID.
+  const channelData = (await rest.get(Routes.channel(channelId))) as SendChannelData
+  if (isThreadChannelType(channelData.type)) {
+    if (name !== undefined) throw new Error('Cannot use --name when --channel targets a thread')
+    if (options.cwd !== undefined) throw new Error('Cannot use --cwd when --channel targets a thread')
+    return sendToThread({ ...ctx, threadId: channelId }, channelData)
   }
+
+  const directoryError = validateApplicationDirectory(options.cwd)
+  if (directoryError) throw directoryError
+  const destination = resolveSendChannel(channelId)
+  if (destination instanceof Error) throw destination
 
   // channelConfig is optional: in CI/headless environments the local DB
   // has no channel_directories rows because the bot hasn't synced yet.
@@ -605,9 +627,7 @@ cli
         process.exit(exitCode)
       }
       try {
-        // `--name` / `--app-id` are optional-value flags: `undefined` when
-        // omitted, `''` when passed bare, a real string when given a value.
-        // `||` collapses `''` to `undefined` for downstream consumers.
+        // Optional-value flags are undefined when omitted and '' when passed bare.
         const optionAppId = options.appId || undefined
         let {
           channel: channelId,
@@ -616,7 +636,7 @@ cli
           thread: threadId,
           session: sessionId,
         } = options
-        let name: string | undefined = options.name || undefined
+        const name: string | undefined = options.name
         const sendAt = options.sendAt
 
         const existingThreadMode = Boolean(threadId || sessionId)
@@ -638,11 +658,13 @@ cli
           process.exit(EXIT_NO_RESTART)
         }
 
-        const directoryError = validateApplicationDirectory(options.cwd)
-        if (directoryError) throw directoryError
+        if (existingThreadMode || !channelId) {
+          const directoryError = validateApplicationDirectory(options.cwd)
+          if (directoryError) throw directoryError
+        }
         if (!existingThreadMode && channelId?.startsWith('#')) {
-          // `--channel '#name'`: resolve through Discord before the channel
-          // policy check, which is keyed by ID. Ambiguous names fail.
+          // `--channel '#name'`: resolve through Discord before checking the
+          // target type and policy. Ambiguous names fail.
           await initDatabase()
           const { token } = await resolveBotCredentials({ appIdOverride: optionAppId })
           const resolved = await lookupChannelIdByName({ rest: createDiscordRest(token), name: channelId })
@@ -652,8 +674,8 @@ cli
           }
           channelId = resolved
         }
-        if (!existingThreadMode) {
-          const destination = resolveSendChannel(channelId)
+        if (!existingThreadMode && !channelId) {
+          const destination = resolveSendChannel()
           if (destination instanceof Error) throw destination
           channelId = destination
         }
